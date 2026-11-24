@@ -1,0 +1,99 @@
+pub mod ast;
+pub mod cli;
+pub mod codegen;
+pub mod diagnostics;
+pub mod error;
+pub mod parser;
+pub mod sourcemap;
+
+use std::path::Path;
+
+use cli::Options;
+use diagnostics::DiagnosticCollector;
+use error::TranspileError;
+use sourcemap::SourceMap;
+
+/// Transpile a CFML source string to PHP.
+/// Returns `(php_source, optional_source_map)`.
+/// Diagnostics (errors, warnings, info) are appended to `diag`.
+pub fn transpile_str(
+    source: &str,
+    file_name: &str,
+    opts: &Options,
+    diag: &mut DiagnosticCollector,
+) -> Result<(String, Option<SourceMap>), TranspileError> {
+    let doc = parser::parse(source, file_name, diag)?;
+    Ok(codegen::generate(&doc, file_name, opts, diag))
+}
+
+/// Transpile a single `.cfm` or `.cfc` file, writing PHP to `output_path`.
+pub fn transpile_file(
+    input_path: &Path,
+    output_path: &Path,
+    opts: &Options,
+    diag: &mut DiagnosticCollector,
+) -> Result<(), TranspileError> {
+    let source = std::fs::read_to_string(input_path)?;
+    let file_name = input_path.to_string_lossy();
+
+    let (php, source_map) = transpile_str(&source, &file_name, opts, diag)?;
+
+    if !opts.dry_run {
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(output_path, &php)?;
+
+        if let (true, Some(sm)) = (opts.source_map, source_map) {
+            let map_path = output_path.with_extension("php.map");
+            std::fs::write(map_path, sm.to_json())?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Transpile all `.cfm`/`.cfc` files under `input_dir` into `output_dir`.
+pub fn transpile_dir(
+    input_dir: &Path,
+    output_dir: &Path,
+    opts: &Options,
+    diag: &mut DiagnosticCollector,
+) -> Result<(), TranspileError> {
+    let walker = build_walker(input_dir, opts.recursive);
+    let mut found = false;
+
+    for entry in walker {
+        found = true;
+        let rel = entry.strip_prefix(input_dir).unwrap_or(&entry);
+        let out = output_dir.join(rel).with_extension("php");
+        transpile_file(&entry, &out, opts, diag)?;
+    }
+
+    if !found {
+        return Err(TranspileError::NoInputFiles {
+            pattern: input_dir.to_string_lossy().into(),
+        });
+    }
+
+    Ok(())
+}
+
+fn build_walker(dir: &Path, recursive: bool) -> Vec<std::path::PathBuf> {
+    let mut result = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && recursive {
+                result.extend(build_walker(&path, recursive));
+            } else if path.is_file() {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if ext.eq_ignore_ascii_case("cfm") || ext.eq_ignore_ascii_case("cfc") {
+                        result.push(path);
+                    }
+                }
+            }
+        }
+    }
+    result
+}

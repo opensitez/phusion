@@ -1,0 +1,623 @@
+use serde::{Deserialize, Serialize};
+
+// ─── Source Location ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceLocation {
+    pub file: String,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+impl SourceLocation {
+    pub fn new(file: &str, start_line: u32, start_col: u32, end_line: u32, end_col: u32) -> Self {
+        Self {
+            file: file.to_string(),
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+        }
+    }
+
+    pub fn synthetic(file: &str) -> Self {
+        Self {
+            file: file.to_string(),
+            start_line: 0,
+            start_col: 0,
+            end_line: 0,
+            end_col: 0,
+        }
+    }
+}
+
+// ─── Operators ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BinaryOperator {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    IntDiv,
+    Mod,
+    Pow,
+    Concat,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Is,
+    IsNot,
+    And,
+    Or,
+    Contains,
+    NotContains,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UnaryOperator {
+    Neg,
+    Pos,
+    Not,
+}
+
+// ─── Path Segments & Interpolation ───────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum PathSegment {
+    Field(String),
+    Index(Box<Expression>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum InterpolatedPart {
+    Literal(String),
+    Expr(Box<Expression>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Argument {
+    Positional(Expression),
+    Named { name: String, value: Expression },
+}
+
+// ─── Expressions ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Expression {
+    StringLiteral {
+        value: String,
+        loc: SourceLocation,
+    },
+    NumberLiteral {
+        value: f64,
+        loc: SourceLocation,
+    },
+    BoolLiteral {
+        value: bool,
+        loc: SourceLocation,
+    },
+    NullLiteral {
+        loc: SourceLocation,
+    },
+    Variable {
+        scope: Option<String>,
+        name: String,
+        path: Vec<PathSegment>,
+        loc: SourceLocation,
+    },
+    BinaryOp {
+        op: BinaryOperator,
+        lhs: Box<Expression>,
+        rhs: Box<Expression>,
+        loc: SourceLocation,
+    },
+    UnaryOp {
+        op: UnaryOperator,
+        expr: Box<Expression>,
+        loc: SourceLocation,
+    },
+    FunctionCall {
+        name: String,
+        args: Vec<Argument>,
+        loc: SourceLocation,
+    },
+    MethodCall {
+        object: Box<Expression>,
+        method: String,
+        args: Vec<Argument>,
+        loc: SourceLocation,
+    },
+    FieldAccess {
+        object: Box<Expression>,
+        field: String,
+        loc: SourceLocation,
+    },
+    Subscript {
+        base: Box<Expression>,
+        index: Box<Expression>,
+        loc: SourceLocation,
+    },
+    ArrayLiteral {
+        elements: Vec<Expression>,
+        loc: SourceLocation,
+    },
+    StructLiteral {
+        entries: Vec<(Expression, Expression)>,
+        loc: SourceLocation,
+    },
+    Ternary {
+        cond: Box<Expression>,
+        then_expr: Box<Expression>,
+        else_expr: Box<Expression>,
+        loc: SourceLocation,
+    },
+    Interpolated {
+        parts: Vec<InterpolatedPart>,
+        loc: SourceLocation,
+    },
+    New {
+        class_name: String,
+        args: Vec<Argument>,
+        loc: SourceLocation,
+    },
+}
+
+impl Expression {
+    pub fn loc(&self) -> &SourceLocation {
+        match self {
+            Expression::StringLiteral { loc, .. } => loc,
+            Expression::NumberLiteral { loc, .. } => loc,
+            Expression::BoolLiteral { loc, .. } => loc,
+            Expression::NullLiteral { loc } => loc,
+            Expression::Variable { loc, .. } => loc,
+            Expression::BinaryOp { loc, .. } => loc,
+            Expression::UnaryOp { loc, .. } => loc,
+            Expression::FunctionCall { loc, .. } => loc,
+            Expression::MethodCall { loc, .. } => loc,
+            Expression::FieldAccess { loc, .. } => loc,
+            Expression::Subscript { loc, .. } => loc,
+            Expression::ArrayLiteral { loc, .. } => loc,
+            Expression::StructLiteral { loc, .. } => loc,
+            Expression::Ternary { loc, .. } => loc,
+            Expression::Interpolated { loc, .. } => loc,
+            Expression::New { loc, .. } => loc,
+        }
+    }
+}
+
+// ─── Loop Kinds ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum LoopKind {
+    Index {
+        var: String,
+        from: Expression,
+        to: Expression,
+        step: Option<Expression>,
+    },
+    List {
+        var: String,
+        list: Expression,
+        delim: Option<Expression>,
+    },
+    Array {
+        var: String,
+        array: Expression,
+    },
+    Query {
+        query_name: String,
+    },
+    Condition {
+        cond: Expression,
+    },
+}
+
+// ─── Access Modifiers & Action Enums ─────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AccessModifier {
+    Public,
+    Private,
+    Protected,
+    Remote,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TransactionAction {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FileAction {
+    Read,
+    Write,
+    Append,
+    Delete,
+    Move,
+    Copy,
+    Upload,
+    Rename,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DirectoryAction {
+    List,
+    Create,
+    Delete,
+    Rename,
+}
+
+// ─── Supporting Structs ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArgumentDecl {
+    pub name: String,
+    pub type_hint: Option<String>,
+    pub required: bool,
+    pub default: Option<Expression>,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PropertyDecl {
+    pub name: String,
+    pub type_hint: Option<String>,
+    pub default: Option<Expression>,
+    pub hint: Option<String>,
+    pub loc: SourceLocation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ElseIf {
+    pub condition: Expression,
+    pub body: Vec<Statement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CatchClause {
+    pub cf_type: String,
+    pub var_name: String,
+    pub body: Vec<Statement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueryParamNode {
+    pub value: Expression,
+    pub cf_sql_type: String,
+    pub null: bool,
+    pub list: bool,
+    pub separator: Option<String>,
+    pub loc: SourceLocation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum QueryBodyNode {
+    SqlLiteral(String),
+    QueryParam(QueryParamNode),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HttpParamNode {
+    pub param_type: String,
+    pub name: Option<String>,
+    pub value: Expression,
+    pub loc: SourceLocation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MailParamNode {
+    pub name: Option<Expression>,
+    pub value: Option<Expression>,
+    pub file: Option<Expression>,
+    pub loc: SourceLocation,
+}
+
+// ─── Statements ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Statement {
+    Set {
+        target: Expression,
+        value: Expression,
+        loc: SourceLocation,
+    },
+    Param {
+        name: String,
+        type_hint: Option<String>,
+        default: Option<Expression>,
+        required: bool,
+        loc: SourceLocation,
+    },
+    Output {
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    If {
+        condition: Expression,
+        consequent: Vec<Statement>,
+        alternates: Vec<ElseIf>,
+        else_body: Option<Vec<Statement>>,
+        loc: SourceLocation,
+    },
+    Loop {
+        kind: LoopKind,
+        body: Vec<Statement>,
+        loc: SourceLocation,
+    },
+    Break {
+        loc: SourceLocation,
+    },
+    Continue {
+        loc: SourceLocation,
+    },
+    Return {
+        value: Option<Expression>,
+        loc: SourceLocation,
+    },
+    FunctionDecl {
+        name: String,
+        access: AccessModifier,
+        return_type: Option<String>,
+        output: bool,
+        args: Vec<ArgumentDecl>,
+        body: Vec<Statement>,
+        loc: SourceLocation,
+    },
+    ComponentDecl {
+        name: String,
+        extends: Option<String>,
+        implements: Vec<String>,
+        hint: Option<String>,
+        display_name: Option<String>,
+        properties: Vec<PropertyDecl>,
+        functions: Vec<Statement>,
+        loc: SourceLocation,
+    },
+    Return_ {
+        value: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Try {
+        body: Vec<Statement>,
+        catches: Vec<CatchClause>,
+        finally: Option<Vec<Statement>>,
+        loc: SourceLocation,
+    },
+    Throw {
+        cf_type: String,
+        message: Option<Expression>,
+        detail: Option<Expression>,
+        error_code: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Query {
+        name: Option<String>,
+        datasource: Option<Expression>,
+        result: Option<String>,
+        body: Vec<QueryBodyNode>,
+        loc: SourceLocation,
+    },
+    Include {
+        template: Expression,
+        loc: SourceLocation,
+    },
+    Invoke {
+        component: Option<Expression>,
+        method: String,
+        arg_collection: Option<Expression>,
+        named_args: Vec<(String, Expression)>,
+        return_var: Option<String>,
+        loc: SourceLocation,
+    },
+    Module {
+        template: Expression,
+        name: Option<String>,
+        attribute_collection: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Abort {
+        status_code: Option<Expression>,
+        message: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Location {
+        url: Expression,
+        add_token: bool,
+        loc: SourceLocation,
+    },
+    Lock {
+        name: Option<Expression>,
+        scope: Option<String>,
+        timeout: Option<Expression>,
+        lock_type: String,
+        body: Vec<Statement>,
+        loc: SourceLocation,
+    },
+    Transaction {
+        action: TransactionAction,
+        body: Vec<Statement>,
+        loc: SourceLocation,
+    },
+    Application {
+        name: String,
+        session_management: bool,
+        session_timeout: Option<Expression>,
+        application_timeout: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Http {
+        method: String,
+        url: Expression,
+        username: Option<Expression>,
+        password: Option<Expression>,
+        timeout: Option<Expression>,
+        result: Option<String>,
+        params: Vec<HttpParamNode>,
+        loc: SourceLocation,
+    },
+    File {
+        action: FileAction,
+        file: Option<Expression>,
+        output: Option<Expression>,
+        source: Option<Expression>,
+        destination: Option<Expression>,
+        variable: Option<String>,
+        filefield: Option<String>,
+        nameconflict: Option<String>,
+        loc: SourceLocation,
+    },
+    Directory {
+        action: DirectoryAction,
+        directory: Expression,
+        name: Option<String>,
+        filter: Option<Expression>,
+        new_directory: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Mail {
+        to: Expression,
+        from: Expression,
+        subject: Expression,
+        mail_type: String,
+        server: Option<Expression>,
+        port: Option<Expression>,
+        body: Vec<TemplateNode>,
+        params: Vec<MailParamNode>,
+        loc: SourceLocation,
+    },
+    Header {
+        name: Option<String>,
+        value: Option<Expression>,
+        status_code: Option<Expression>,
+        status_text: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Cookie {
+        name: Expression,
+        value: Expression,
+        expires: Option<Expression>,
+        domain: Option<Expression>,
+        path: Option<Expression>,
+        secure: bool,
+        httponly: bool,
+        loc: SourceLocation,
+    },
+    Content {
+        content_type: Option<Expression>,
+        reset: bool,
+        file: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Log {
+        text: Expression,
+        log_type: String,
+        file: Option<Expression>,
+        application: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Dump {
+        var: Expression,
+        label: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Flush {
+        interval: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Expr {
+        expr: Expression,
+        loc: SourceLocation,
+    },
+    UnsupportedTag {
+        name: String,
+        raw: String,
+        loc: SourceLocation,
+    },
+    ErrorNode {
+        message: String,
+        raw: String,
+        loc: SourceLocation,
+    },
+}
+
+impl Statement {
+    pub fn loc(&self) -> &SourceLocation {
+        match self {
+            Statement::Set { loc, .. } => loc,
+            Statement::Param { loc, .. } => loc,
+            Statement::Output { loc, .. } => loc,
+            Statement::If { loc, .. } => loc,
+            Statement::Loop { loc, .. } => loc,
+            Statement::Break { loc } => loc,
+            Statement::Continue { loc } => loc,
+            Statement::Return { loc, .. } => loc,
+            Statement::Return_ { loc, .. } => loc,
+            Statement::FunctionDecl { loc, .. } => loc,
+            Statement::ComponentDecl { loc, .. } => loc,
+            Statement::Try { loc, .. } => loc,
+            Statement::Throw { loc, .. } => loc,
+            Statement::Query { loc, .. } => loc,
+            Statement::Include { loc, .. } => loc,
+            Statement::Invoke { loc, .. } => loc,
+            Statement::Module { loc, .. } => loc,
+            Statement::Abort { loc, .. } => loc,
+            Statement::Location { loc, .. } => loc,
+            Statement::Lock { loc, .. } => loc,
+            Statement::Transaction { loc, .. } => loc,
+            Statement::Application { loc, .. } => loc,
+            Statement::Http { loc, .. } => loc,
+            Statement::File { loc, .. } => loc,
+            Statement::Directory { loc, .. } => loc,
+            Statement::Mail { loc, .. } => loc,
+            Statement::Header { loc, .. } => loc,
+            Statement::Cookie { loc, .. } => loc,
+            Statement::Content { loc, .. } => loc,
+            Statement::Log { loc, .. } => loc,
+            Statement::Dump { loc, .. } => loc,
+            Statement::Flush { loc, .. } => loc,
+            Statement::Expr { loc, .. } => loc,
+            Statement::UnsupportedTag { loc, .. } => loc,
+            Statement::ErrorNode { loc, .. } => loc,
+        }
+    }
+}
+
+// ─── Template Nodes ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum TemplateNode {
+    HtmlLiteral {
+        text: String,
+        loc: SourceLocation,
+    },
+    CfTag {
+        stmt: Box<Statement>,
+        loc: SourceLocation,
+    },
+    ScriptBlock {
+        stmts: Vec<Statement>,
+        loc: SourceLocation,
+    },
+}
+
+// ─── Top-Level Document ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Document {
+    Template {
+        nodes: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    Component {
+        decl: Box<Statement>,
+        loc: SourceLocation,
+    },
+}

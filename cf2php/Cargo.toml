@@ -1,0 +1,12 @@
+[package]
+name = "cf2php"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "cf2php"
+path = "src/main.rs"
+
+[dependencies]
+cf2php-core = { path = "../cf2php-core" }
+clap = { version = "4", features = ["derive"] }

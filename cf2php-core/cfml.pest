@@ -1,0 +1,242 @@
+// ColdFusion Markup Language (CFML) PEG Grammar
+// Grammar for cf2php transpiler — Pest 2.x
+
+// ─── Section 1: Whitespace & Comments ────────────────────────────────────────
+
+WHITESPACE    = _{ " " | "\t" | "\r" | "\n" }
+line_comment  = _{ "//" ~ (!"\n" ~ ANY)* ~ ("\n" | EOI) }
+block_comment = _{ "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
+COMMENT       = _{ line_comment | block_comment }
+
+// ─── Section 8: Literals & Identifiers (referenced early) ────────────────────
+
+identifier = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
+scoped_name = @{ identifier ~ ("." ~ identifier)* }
+
+integer_literal = @{ ASCII_DIGIT+ }
+float_literal   = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
+boolean_literal = @{ ^"true" | ^"false" | ^"yes" | ^"no" }
+null_literal    = @{ ^"null" }
+
+string_dq_char   = _{ (!("\"" | "#") ~ ANY) | "##" | ("\"\"") }
+string_sq_char   = _{ (!("'" | "#") ~ ANY) | "##" | ("''") }
+string_literal_dq = @{ "\"" ~ string_dq_char* ~ "\"" }
+string_literal_sq = @{ "'" ~ string_sq_char* ~ "'" }
+
+literal = { float_literal | integer_literal | boolean_literal | null_literal
+          | string_literal_dq | string_literal_sq }
+
+// ─── Section 7: Expressions ───────────────────────────────────────────────────
+
+compare_op = { "IS NOT" | "IS" | "DOES NOT CONTAIN" | "CONTAINS"
+             | "EQ" | "NEQ" | "LTE" | "LT" | "GTE" | "GT"
+             | ">=" | "<=" | "!=" | "==" | ">" | "<" }
+
+expression   =  { expr_ternary }
+expr_ternary =  { expr_or ~ ("?" ~ expression ~ ":" ~ expression)? }
+expr_or      =  { expr_and ~ (("OR" | "||") ~ expr_and)* }
+expr_and     =  { expr_not ~ (("AND" | "&&") ~ expr_not)* }
+expr_not     =  { (("NOT" | "!") ~ expr_not) | expr_compare }
+expr_compare =  { expr_concat ~ (compare_op ~ expr_concat)* }
+expr_concat  =  { expr_add ~ ("&" ~ expr_add)* }
+expr_add     =  { expr_mul ~ (("+" | "-") ~ expr_mul)* }
+expr_mul     =  { expr_unary ~ (("*" | "/" | "\\" | "MOD") ~ expr_unary)* }
+expr_unary   =  { (("-" | "+") ~ expr_unary) | expr_power }
+expr_power   =  { expr_postfix ~ ("^" ~ expr_unary)? }
+expr_postfix =  { expr_primary ~ postfix_op* }
+postfix_op   =  { method_call | subscript | field_access }
+subscript    =  { "[" ~ expression ~ "]" }
+method_call  =  { "." ~ identifier ~ "(" ~ arg_list ~ ")" }
+field_access =  { "." ~ identifier }
+
+arg_list     =  { (argument ~ ("," ~ argument)*)? }
+argument     =  { named_arg | expression }
+named_arg    =  { identifier ~ "=" ~ expression }
+
+function_call  = { identifier ~ "(" ~ arg_list ~ ")" }
+new_expression = { ^"new" ~ identifier ~ "(" ~ arg_list ~ ")" }
+variable       = { scoped_name }
+
+expr_primary = { literal | function_call | new_expression | variable
+               | "(" ~ expression ~ ")" }
+
+// ─── Section 3: HTML & Interpolation ─────────────────────────────────────────
+
+interpolation     = { "#" ~ expression ~ "#" }
+html_char         = { !("<" ~ (ASCII_ALPHA | "/")) ~ !"#" ~ ANY }
+html_literal      = { (html_char | "##")+ }
+interp_html_char  = { !("<" ~ (ASCII_ALPHA | "/")) ~ !"#" ~ ANY }
+interpolated_part = { interpolation | interp_html_char+ }
+interpolated_text = { interpolated_part* }
+
+// ─── Section 4: Attributes ────────────────────────────────────────────────────
+
+attr_char_dq    = { !"\"" ~ !"#" ~ ANY }
+attr_char_sq    = { !"'" ~ !"#" ~ ANY }
+attr_interp_dq  = { (interpolation | attr_char_dq)* }
+attr_interp_sq  = { (interpolation | attr_char_sq)* }
+
+attr_value = { ("\"" ~ attr_interp_dq ~ "\"")
+             | ("'" ~ attr_interp_sq ~ "'")
+             | ("#" ~ expression ~ "#") }
+
+attribute      = { identifier ~ ("=" ~ attr_value)? }
+attribute_list = { attribute* }
+
+// ─── Section 5: CF Tags ───────────────────────────────────────────────────────
+
+tag_open_start  = _{ "<" ~ ASCII_ALPHA }
+cf_tag_name     = @{ ^"cf" ~ identifier }
+
+// Output & Variable Tags
+cf_output = { "<cfoutput" ~ attribute_list ~ ">" ~ interpolated_text ~ "</cfoutput>" }
+cf_set    = { "<cfset" ~ attribute_list ~ (">" ~ "</cfset>" | "/>") }
+cf_param  = { "<cfparam" ~ attribute_list ~ (">" ~ "</cfparam>" | "/>") }
+
+// Control Flow Tags
+cf_body    = { template_node* }
+cf_if      = { "<cfif" ~ attribute_list ~ ">" ~ cf_body
+               ~ cf_elseif* ~ cf_else? ~ "</cfif>" }
+cf_elseif  = { "<cfelseif" ~ attribute_list ~ ">" ~ cf_body }
+cf_else    = { "<cfelse" ~ ">" ~ cf_body }
+
+// Loop Tags
+cf_loop     = { "<cfloop" ~ attribute_list ~ ">" ~ cf_body ~ "</cfloop>" }
+cf_break    = { "<cfbreak" ~ (">" | "/>") }
+cf_continue = { "<cfcontinue" ~ (">" | "/>") }
+
+// Function & Component Tags
+cf_function  = { "<cffunction" ~ attribute_list ~ ">" ~ cf_body ~ "</cffunction>" }
+cf_argument  = { "<cfargument" ~ attribute_list ~ (">" ~ "</cfargument>" | "/>") }
+cf_return    = { "<cfreturn" ~ attribute_list ~ (">" ~ "</cfreturn>" | "/>") }
+cf_component = { "<cfcomponent" ~ attribute_list ~ ">" ~ cf_body ~ "</cfcomponent>" }
+cf_property  = { "<cfproperty" ~ attribute_list ~ (">" ~ "</cfproperty>" | "/>") }
+
+// Exception Handling Tags
+cf_try     = { "<cftry" ~ ">" ~ cf_body ~ cf_catch* ~ cf_finally? ~ "</cftry>" }
+cf_catch   = { "<cfcatch" ~ attribute_list ~ ">" ~ cf_body ~ "</cfcatch>" }
+cf_finally = { "<cffinally" ~ ">" ~ cf_body ~ "</cffinally>" }
+cf_throw   = { "<cfthrow" ~ attribute_list ~ (">" ~ "</cfthrow>" | "/>") }
+
+// Include & Invocation Tags
+cf_include       = { "<cfinclude" ~ attribute_list ~ (">" | "/>") }
+cf_module        = { "<cfmodule" ~ attribute_list ~ (">" ~ cf_body ~ "</cfmodule>" | "/>") }
+cf_invoke        = { "<cfinvoke" ~ attribute_list ~ (">" ~ cf_invokeargument* ~ "</cfinvoke>" | "/>") }
+cf_invokeargument = { "<cfinvokeargument" ~ attribute_list ~ (">" | "/>") }
+
+// Database Tags
+cf_query      = { "<cfquery" ~ attribute_list ~ ">" ~ query_body ~ "</cfquery>" }
+cf_queryparam = { "<cfqueryparam" ~ attribute_list ~ (">" | "/>") }
+cf_transaction = { "<cftransaction" ~ attribute_list ~ (">" ~ cf_body ~ "</cftransaction>" | "/>") }
+query_body_part = { cf_queryparam | query_sql_text }
+query_sql_text  = { (!("<cfqueryparam" | "</cfquery>") ~ ANY)+ }
+query_body      = { query_body_part* }
+
+// Scope & Application Tags
+cf_lock        = { "<cflock" ~ attribute_list ~ ">" ~ cf_body ~ "</cflock>" }
+cf_application = { "<cfapplication" ~ attribute_list ~ (">" ~ "</cfapplication>" | "/>") }
+
+// HTTP & Redirect Tags
+cf_http      = { "<cfhttp" ~ attribute_list ~ (">" ~ cf_httpparam* ~ "</cfhttp>" | "/>") }
+cf_httpparam = { "<cfhttpparam" ~ attribute_list ~ (">" | "/>") }
+cf_location  = { "<cflocation" ~ attribute_list ~ (">" | "/>") }
+
+// File & Directory Tags
+cf_file      = { "<cffile" ~ attribute_list ~ (">" ~ "</cffile>" | "/>") }
+cf_directory = { "<cfdirectory" ~ attribute_list ~ (">" ~ "</cfdirectory>" | "/>") }
+
+// Email Tags
+cf_mail      = { "<cfmail" ~ attribute_list ~ ">" ~ cf_body ~ "</cfmail>" }
+cf_mailparam = { "<cfmailparam" ~ attribute_list ~ (">" | "/>") }
+
+// Utility & Response Tags
+cf_abort   = { "<cfabort" ~ attribute_list ~ (">" ~ "</cfabort>" | "/>") }
+cf_dump    = { "<cfdump" ~ attribute_list ~ (">" ~ "</cfdump>" | "/>") }
+cf_log     = { "<cflog" ~ attribute_list ~ (">" ~ "</cflog>" | "/>") }
+cf_flush   = { "<cfflush" ~ attribute_list ~ (">" ~ "</cfflush>" | "/>") }
+cf_header  = { "<cfheader" ~ attribute_list ~ (">" ~ "</cfheader>" | "/>") }
+cf_cookie  = { "<cfcookie" ~ attribute_list ~ (">" ~ "</cfcookie>" | "/>") }
+cf_content = { "<cfcontent" ~ attribute_list ~ (">" ~ "</cfcontent>" | "/>") }
+
+// CFScript Block
+cf_script = { "<cfscript" ~ ">" ~ script_statement_list ~ "</cfscript>" }
+
+// Catch-all for unrecognised CF tags
+cf_unknown_tag = { "<" ~ cf_tag_name ~ attribute_list ~ (">" ~ cf_body ~ "</" ~ cf_tag_name ~ ">" | "/>") }
+
+// General CF tag dispatcher
+cf_tag = { cf_output | cf_set | cf_param
+         | cf_if | cf_loop | cf_break | cf_continue
+         | cf_function | cf_argument | cf_return | cf_component | cf_property
+         | cf_try | cf_throw
+         | cf_include | cf_module | cf_invoke
+         | cf_query | cf_transaction
+         | cf_lock | cf_application
+         | cf_http | cf_location
+         | cf_file | cf_directory
+         | cf_mail
+         | cf_abort | cf_dump | cf_log | cf_flush | cf_header | cf_cookie | cf_content
+         | cf_script
+         | cf_unknown_tag }
+
+// ─── Section 6: CFScript Statements ──────────────────────────────────────────
+
+script_block   = { "{" ~ script_statement_list ~ "}" }
+script_statement_list = { script_statement* }
+script_statement = { stmt_component_decl | stmt_function_decl | stmt_if
+                   | stmt_for_in | stmt_for_index | stmt_while | stmt_do_while
+                   | stmt_switch | stmt_try | stmt_return | stmt_break | stmt_continue
+                   | stmt_throw | stmt_param | stmt_property | stmt_include | stmt_abort
+                   | stmt_var | stmt_set | stmt_expr }
+
+stmt_var    = { ^"var" ~ identifier ~ "=" ~ expression ~ ";" }
+stmt_set    = { expression ~ "=" ~ expression ~ ";" }
+stmt_expr   = { expression ~ ";" }
+
+stmt_if     = { ^"if" ~ "(" ~ expression ~ ")" ~ script_block
+                ~ (^"else" ~ ^"if" ~ "(" ~ expression ~ ")" ~ script_block)*
+                ~ (^"else" ~ script_block)? }
+
+stmt_for_index = { ^"for" ~ "(" ~ (^"var")? ~ identifier ~ "=" ~ expression ~ ";"
+                   ~ expression ~ ";" ~ expression ~ ")" ~ script_block }
+stmt_for_in    = { ^"for" ~ "(" ~ (^"var")? ~ identifier ~ ^"in" ~ expression ~ ")" ~ script_block }
+stmt_while     = { ^"while" ~ "(" ~ expression ~ ")" ~ script_block }
+stmt_do_while  = { ^"do" ~ script_block ~ ^"while" ~ "(" ~ expression ~ ")" ~ ";" }
+
+stmt_switch  = { ^"switch" ~ "(" ~ expression ~ ")" ~ "{"
+                ~ switch_case* ~ switch_default? ~ "}" }
+switch_case    = { ^"case" ~ expression ~ ":" ~ script_statement* }
+switch_default = { ^"default" ~ ":" ~ script_statement* }
+
+stmt_return   = { ^"return" ~ expression? ~ ";" }
+stmt_break    = { ^"break" ~ ";" }
+stmt_continue = { ^"continue" ~ ";" }
+
+stmt_try     = { ^"try" ~ script_block
+                 ~ (^"catch" ~ "(" ~ catch_type_script ~ identifier ~ ")" ~ script_block)*
+                 ~ (^"finally" ~ script_block)? }
+catch_type_script = { (identifier ~ ".")* ~ identifier }
+stmt_throw   = { ^"throw" ~ expression ~ ";" }
+
+fn_access_mod = { ^"public" | ^"private" | ^"protected" | ^"remote" }
+fn_param      = { (^"required")? ~ identifier? ~ identifier ~ ("=" ~ expression)? }
+fn_param_list = { (fn_param ~ ("," ~ fn_param)*)? }
+stmt_function_decl = { fn_access_mod? ~ ^"function" ~ identifier
+                       ~ "(" ~ fn_param_list ~ ")"
+                       ~ (":" ~ identifier)?
+                       ~ script_block }
+
+component_attr = { identifier ~ "=" ~ ("\"" ~ attr_interp_dq ~ "\"" | "'" ~ attr_interp_sq ~ "'") }
+stmt_component_decl = { ^"component" ~ component_attr* ~ script_block }
+
+stmt_property = { ^"property" ~ attribute_list ~ ";" }
+stmt_param    = { ^"param" ~ attribute_list ~ ";" }
+stmt_include  = { ^"include" ~ (string_literal_dq | string_literal_sq) ~ ";" }
+stmt_abort    = { ^"abort" ~ ";" }
+
+// ─── Section 2: Document Structure ───────────────────────────────────────────
+
+template_node = { cf_tag | html_literal }
+template_document  = { template_node* }
+component_document = { cf_component | stmt_component_decl }
+document           = { SOI ~ (component_document | template_document) ~ EOI }
