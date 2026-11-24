@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "cf2php",
+    "cf2php-core",
+]
+resolver = "2"
