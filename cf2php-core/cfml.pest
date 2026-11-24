@@ -76,9 +76,13 @@ attr_char_sq    = { !"'" ~ !"#" ~ ANY }
 attr_interp_dq  = { (interpolation | attr_char_dq)* }
 attr_interp_sq  = { (interpolation | attr_char_sq)* }
 
+// Unquoted bare values: numbers, identifiers, and expressions like #expr#
+attr_value_bare = { (!(">" | "/>" | "\"" | "'" | WHITESPACE) ~ ANY)+ }
+
 attr_value = { ("\"" ~ attr_interp_dq ~ "\"")
              | ("'" ~ attr_interp_sq ~ "'")
-             | ("#" ~ expression ~ "#") }
+             | ("#" ~ expression ~ "#")
+             | attr_value_bare }
 
 attribute      = { identifier ~ ("=" ~ attr_value)? }
 attribute_list = { attribute* }
