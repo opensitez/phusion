@@ -421,6 +421,12 @@ fn lower_cf_output(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
     let pair_start = pair.as_span().start();
     let children: Vec<Pair<Rule>> = pair.into_inner().collect();
 
+    let attrs = children
+        .iter()
+        .find(|p| p.as_rule() == Rule::attribute_list)
+        .map(|p| lower_attribute_list(p.clone(), file))
+        .unwrap_or_default();
+
     let attr_end_rel = children
         .iter()
         .find(|p| p.as_rule() == Rule::attribute_list)
@@ -446,7 +452,14 @@ fn lower_cf_output(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
             )
         })
         .unwrap_or_default();
-    Statement::Output { body, loc: l }
+    Statement::Output {
+        body,
+        query: get_attr(&attrs, "query"),
+        group: get_attr(&attrs, "group"),
+        start_row: get_attr_expr(&attrs, "startrow"),
+        max_rows: get_attr_expr(&attrs, "maxrows"),
+        loc: l,
+    }
 }
 
 fn parse_tag_expr_body(pair: &Pair<Rule>, file: &str, l: &SourceLocation) -> Expression {
@@ -622,7 +635,11 @@ fn lower_cf_loop(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l
 
     } else if get_attr(&attrs, "query").is_some() {
         let query_name = get_attr(&attrs, "query").unwrap_or_default();
-        LoopKind::Query { query_name }
+        LoopKind::Query {
+            query_name,
+            start_row: get_attr_expr(&attrs, "startrow"),
+            end_row: get_attr_expr(&attrs, "endrow"),
+        }
 
     } else if get_attr_expr(&attrs, "condition").is_some() {
         // CF evaluates condition as an expression each iteration; quoted attr

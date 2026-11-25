@@ -56,7 +56,18 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_expression(d);
             }
         }
-        Statement::Output { body, .. } => {
+        Statement::Output {
+            body,
+            start_row,
+            max_rows,
+            ..
+        } => {
+            if let Some(e) = start_row {
+                v.visit_expression(e);
+            }
+            if let Some(e) = max_rows {
+                v.visit_expression(e);
+            }
             for node in body {
                 v.visit_template_node(node);
             }
@@ -122,7 +133,18 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 }
                 LoopKind::Array { array, .. } => v.visit_expression(array),
                 LoopKind::Collection { collection, .. } => v.visit_expression(collection),
-                LoopKind::Query { .. } => {}
+                LoopKind::Query {
+                    start_row,
+                    end_row,
+                    ..
+                } => {
+                    if let Some(e) = start_row {
+                        v.visit_expression(e);
+                    }
+                    if let Some(e) = end_row {
+                        v.visit_expression(e);
+                    }
+                }
                 LoopKind::Condition { cond } | LoopKind::DoWhile { cond } => {
                     v.visit_expression(cond)
                 }

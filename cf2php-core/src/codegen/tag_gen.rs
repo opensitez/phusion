@@ -265,8 +265,29 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             );
         }
 
-        Statement::Output { body, loc } => {
-            emit_template_nodes(body, w, file, diag, loc);
+        Statement::Output {
+            body,
+            query,
+            group,
+            start_row,
+            max_rows,
+            loc,
+        } => {
+            if let Some(qn) = query {
+                emit_cf_output_query(
+                    qn,
+                    group.as_deref(),
+                    start_row.as_ref(),
+                    max_rows.as_ref(),
+                    body,
+                    w,
+                    file,
+                    diag,
+                    loc,
+                );
+            } else {
+                emit_template_nodes(body, w, file, diag, loc);
+            }
         }
 
         Statement::If { condition, consequent, alternates, else_body, loc } => {
@@ -1437,6 +1458,61 @@ fn emit_script_cfinvoke(
     }
 }
 
+fn emit_cf_output_query(
+    query_name: &str,
+    group: Option<&str>,
+    start_row: Option<&Expression>,
+    max_rows: Option<&Expression>,
+    body: &[TemplateNode],
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    loc: &SourceLocation,
+) {
+    let qn = query_name.to_lowercase();
+    let qvar = format!("${}", qn);
+    let start = start_row
+        .map(|e| expr_gen::emit_expr(e, file, diag))
+        .unwrap_or_else(|| "1".to_string());
+    let max = max_rows
+        .map(|e| expr_gen::emit_expr(e, file, diag))
+        .unwrap_or_else(|| "-1".to_string());
+    w.writeln(&format!("$__cf_q_start = max(1, (int)({}));", start), Some(loc));
+    w.writeln(&format!("$__cf_q_max = (int)({});", max), Some(loc));
+    w.writeln("$__cf_q_emitted = 0;", None);
+    if let Some(g) = group {
+        let g_esc = g.replace('\\', "\\\\").replace('\'', "\\'");
+        w.writeln(
+            &format!("$__cf_q_group_key = '{}'; $__cf_q_prev_group = null; $__cf_q_have_prev = false;", g_esc),
+            None,
+        );
+    }
+    w.writeln(
+        &format!(
+            "foreach (({q}['data'] ?? []) as $__cf_qi => $__cf_q_row) {{",
+            q = qvar
+        ),
+        None,
+    );
+    w.indent();
+    w.writeln("$__cf_row = $__cf_qi + 1;", None);
+    w.writeln("if ($__cf_row < $__cf_q_start) continue;", None);
+    w.writeln("if ($__cf_q_max >= 0 && $__cf_q_emitted >= $__cf_q_max) break;", None);
+    if group.is_some() {
+        w.writeln(
+            &format!(
+                "$__cf_gval = $__cf_q_row[\\strtolower($__cf_q_group_key)] ?? null; if ($__cf_q_have_prev && \\Cf\\Value::equals($__cf_gval, $__cf_q_prev_group)) {{ continue; }} $__cf_q_prev_group = $__cf_gval; $__cf_q_have_prev = true;"
+            ),
+            None,
+        );
+    }
+    w.writeln(&format!("{q}['currentrow'] = $__cf_row;", q = qvar), None);
+    emit_template_nodes(body, w, file, diag, loc);
+    w.writeln("$__cf_q_emitted++;", None);
+    w.dedent();
+    w.writeln("}", None);
+}
+
 fn emit_template_nodes(nodes: &[TemplateNode], w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector, _parent_loc: &SourceLocation) {
     for node in nodes {
         match node {
@@ -1595,13 +1671,28 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
             );
             emit_loop_var_bind(w, item, &driver);
         }
-        LoopKind::Query { query_name } => {
+        LoopKind::Query {
+            query_name,
+            start_row,
+            end_row,
+        } => {
             let qn = query_name.to_lowercase();
+            let qvar = format!("${}", qn);
+            let start = start_row
+                .as_ref()
+                .map(|e| expr_gen::emit_expr(e, file, diag))
+                .unwrap_or_else(|| "1".to_string());
+            let end = end_row
+                .as_ref()
+                .map(|e| expr_gen::emit_expr(e, file, diag));
             w.writeln(
                 &format!(
-                    "foreach (({}['data'] ?? []) as $i => $row) {{ ${}['currentrow'] = $i + 1; extract($row, EXTR_OVERWRITE);",
-                    format!("${}", qn),
-                    qn
+                    "foreach (({q}['data'] ?? []) as $__cf_qi => $row) {{ $__cf_row = $__cf_qi + 1; if ($__cf_row < (int)({start})) continue;{end_check} {q}['currentrow'] = $__cf_row; extract($row, EXTR_OVERWRITE);",
+                    q = qvar,
+                    start = start,
+                    end_check = end
+                        .map(|e| format!(" if ($__cf_row > (int)({})) break;", e))
+                        .unwrap_or_default(),
                 ),
                 Some(loc),
             );

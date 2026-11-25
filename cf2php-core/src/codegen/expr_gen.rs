@@ -262,6 +262,53 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         },
 
         Expression::FunctionCall { name, args, loc } => {
+            // valueList(q.col[, delim]) / quotedValueList(q.col) — rewrite column ref.
+            let upper_name = name.to_uppercase();
+            if matches!(upper_name.as_str(), "VALUELIST" | "QUOTEDVALUELIST") {
+                if let Some(Argument::Positional(col_expr)) = args.first() {
+                    if let Some((q, col_name)) =
+                        extract_query_column_php(col_expr, file, diag)
+                    {
+                        let col_lit = format!(
+                            "'{}'",
+                            col_name.replace('\\', "\\\\").replace('\'', "\\'")
+                        );
+                        let delim = args.get(1).map(|a| match a {
+                            Argument::Positional(e) => emit_expr(e, file, diag),
+                            Argument::Named { value: v, .. } => emit_expr(v, file, diag),
+                        });
+                        let fn_php = if upper_name == "QUOTEDVALUELIST" {
+                            "\\Cf\\quoted_value_list"
+                        } else {
+                            "\\Cf\\value_list"
+                        };
+                        let call = if let Some(d) = delim {
+                            format!("{}({}, {}, {})", fn_php, q, col_lit, d)
+                        } else {
+                            format!("{}({}, {})", fn_php, q, col_lit)
+                        };
+                        let n = name.to_lowercase();
+                        let raw: Vec<String> = args
+                            .iter()
+                            .map(|a| match a {
+                                Argument::Positional(e) => emit_expr(e, file, diag),
+                                Argument::Named { name: n, value: v } => format!(
+                                    "{}: {}",
+                                    n.to_lowercase(),
+                                    emit_expr(v, file, diag)
+                                ),
+                            })
+                            .collect();
+                        return format!(
+                            "(isset(${0}) && is_callable(${0}) ? ${0}({1}) : {2})",
+                            n,
+                            raw.join(", "),
+                            call
+                        );
+                    }
+                }
+            }
+
             // CF argumentCollection → lowercase keys then PHP 8 named unpacking.
             let only_collection = args.len() == 1
                 && matches!(
@@ -661,6 +708,38 @@ fn emit_inline_component(
     w.write("}");
     let (code, _) = w.finish();
     format!("({})", code.trim())
+}
+
+/// `q.col` as a query-column reference for valueList / quotedValueList.
+fn extract_query_column_php(
+    expr: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Option<(String, String)> {
+    match expr {
+        Expression::FieldAccess { object, field, .. } => {
+            Some((emit_expr(object, file, diag), field.clone()))
+        }
+        Expression::Variable {
+            scope,
+            name,
+            path,
+            loc,
+        } if path.len() == 1 => {
+            if let PathSegment::Field(field) = &path[0] {
+                let base = Expression::Variable {
+                    scope: scope.clone(),
+                    name: name.clone(),
+                    path: vec![],
+                    loc: loc.clone(),
+                };
+                Some((emit_expr(&base, file, diag), field.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Public l-value emitter for assignments into struct/object paths.

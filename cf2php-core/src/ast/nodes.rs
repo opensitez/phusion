@@ -254,6 +254,8 @@ pub enum LoopKind {
     },
     Query {
         query_name: String,
+        start_row: Option<Expression>,
+        end_row: Option<Expression>,
     },
     Condition {
         cond: Expression,
@@ -437,6 +439,16 @@ pub enum Statement {
     },
     Output {
         body: Vec<TemplateNode>,
+        /// `<cfoutput query="q">` — iterate query rows while emitting.
+        #[serde(default)]
+        query: Option<String>,
+        /// Adjacent-group column name (`group="region"`).
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        start_row: Option<Expression>,
+        #[serde(default)]
+        max_rows: Option<Expression>,
         loc: SourceLocation,
     },
     If {

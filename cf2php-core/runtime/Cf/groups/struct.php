@@ -294,7 +294,37 @@ function struct_find($s, $k) { $k = (string)$k; $cs = struct_is_case_sensitive($
 function struct_insert(&$s, $k, $v, $overwrite = true) { $k = (string)$k; $overwrite = to_bool($overwrite); $cs = struct_is_case_sensitive($s); $found = null; foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) { $found = $sk; break; } } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) { $found = $sk; break; } } if ($found !== null) { if (!$overwrite) return false; $s[$found] = $v; return true; } $s[$k] = $v; return true; }
 function struct_update(&$s, $k, $v) { $k = (string)$k; $cs = struct_is_case_sensitive($s); foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) { $s[$sk] = $v; return true; } } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) { $s[$sk] = $v; return true; } } throw new ExpressionException('Cannot find ' . $k . ' key in struct'); }
 function struct_copy($s) { $out = struct_new(struct_is_case_sensitive($s) ? 'casesensitive' : (($s instanceof Struct && !empty($s->ordered)) ? 'ordered' : null)); foreach (as_array($s) as $k => $v) { $out[$k] = $v; } return $out; }
-function duplicate($v) { if ($v instanceof Struct) { $out = struct_copy($v); foreach (as_array($out) as $k => $sv) { $out[$k] = duplicate($sv); } return $out; } if ($v instanceof \ArrayObject) { $out = new \ArrayObject([]); foreach ($v as $k => $sv) { $out[$k] = duplicate($sv); } return $out; } if (\is_array($v)) { $out = []; foreach ($v as $k => $sv) { $out[$k] = duplicate($sv); } return $out; } if (\is_object($v) && !($v instanceof \Closure) && !($v instanceof \Throwable) && \strncmp(\get_class($v), 'Cf\\', 3) !== 0) { $c = clone $v; foreach (\get_object_vars($c) as $pk => $pv) { $c->$pk = duplicate($pv); } return $c; } return $v; }
+function duplicate($v) {
+    if ($v instanceof Struct) {
+        $out = struct_copy($v);
+        foreach (as_array($out) as $k => $sv) { $out[$k] = duplicate($sv); }
+        return $out;
+    }
+    if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($v)) {
+        $copy = [];
+        foreach ($v as $k => $sv) { $copy[$k] = duplicate($sv); }
+        if (\is_array($copy['data'] ?? null)) {
+            $copy['data'] = \array_map(static function ($row) { return duplicate($row); }, $copy['data']);
+        }
+        return query_wrap($copy);
+    }
+    if ($v instanceof \ArrayObject) {
+        $out = new \ArrayObject([]);
+        foreach ($v as $k => $sv) { $out[$k] = duplicate($sv); }
+        return $out;
+    }
+    if (\is_array($v)) {
+        $out = [];
+        foreach ($v as $k => $sv) { $out[$k] = duplicate($sv); }
+        return $out;
+    }
+    if (\is_object($v) && !($v instanceof \Closure) && !($v instanceof \Throwable) && \strncmp(\get_class($v), 'Cf\\', 3) !== 0) {
+        $c = clone $v;
+        foreach (\get_object_vars($c) as $pk => $pv) { $c->$pk = duplicate($pv); }
+        return $c;
+    }
+    return $v;
+}
 function is_structish($v) { return ($v instanceof Struct) || ($v instanceof \stdClass) || (\is_array($v) && !\array_is_list($v)) || ($v instanceof \ArrayObject && !($v instanceof Struct) && !\array_is_list($v->getArrayCopy())); }
 function struct_find_key($s, $key, $scope = 'one') { $key = (string)$key; $all = (\strtolower((string)$scope) === 'all'); $cs = struct_is_case_sensitive($s); $out = new \ArrayObject([]); $walk = null; $walk = function($node, $path) use (&$walk, &$out, $key, $all, $cs) { foreach (as_array($node) as $k => $v) { $match = $cs ? ((string)$k === $key) : (\is_string($k) && \strcasecmp($k, $key) === 0); if ($match) { $out[] = new Struct(['key' => (string)$k, 'path' => $path . '.' . $k, 'owner' => $node]); if (!$all) return true; } if (is_structish($v)) { if ($walk($v, $path . '.' . $k)) return true; } } return false; }; $walk($s, ''); return $out; }
 function struct_find_value($s, $val, $scope = 'one') { $all = (\strtolower((string)$scope) === 'all'); $out = new \ArrayObject([]); $walk = null; $walk = function($node, $path) use (&$walk, &$out, $val, $all) { foreach (as_array($node) as $k => $v) { if (equals($v, $val)) { $out[] = new Struct(['key' => (string)$k, 'path' => $path . '.' . $k, 'owner' => $node, 'value' => $v]); if (!$all) return true; } if (is_structish($v)) { if ($walk($v, $path . '.' . $k)) return true; } } return false; }; $walk($s, ''); return $out; }

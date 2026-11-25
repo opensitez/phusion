@@ -1388,6 +1388,20 @@ function component_metadata(\ReflectionClass $rc): Struct
 /** getMetaData(obj) / getComponentMetaData("pkg.Name") via reflection. */
 function get_metadata($objOrName)
 {
+    if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($objOrName)) {
+        $out = [];
+        $types = $objOrName['types'] ?? [];
+        foreach (($objOrName['columns'] ?? []) as $c) {
+            $type = $types[\strtolower($c)] ?? 'varchar';
+            $out[] = new Struct([
+                'name' => $c,
+                'typeName' => \strtoupper((string)$type),
+                'isCaseSensitive' => !query_type_is_numeric($type),
+            ]);
+        }
+        // Plain list so serializeJSON / json_encode emits a JSON array (not a keyed object).
+        return $out;
+    }
     if (\is_object($objOrName)) {
         if ($objOrName instanceof \ArrayObject || $objOrName instanceof \Closure) {
             // Non-component values: minimal struct so callers can still read .name

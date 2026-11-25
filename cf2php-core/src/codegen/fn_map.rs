@@ -900,6 +900,13 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 get(args, 1)
             )
         }
+        "QUERYDELETECOLUMN" => {
+            format!(
+                "\\Cf\\query_delete_column({}, {})",
+                get(args, 0),
+                get(args, 1)
+            )
+        }
         "QUERYCLEAR" => format!("\\Cf\\query_clear({})", get(args, 0)),
         "QUERYCOLUMNDATA" => {
             format!(
@@ -914,6 +921,71 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 get(args, 0),
                 get(args, 1)
             )
+        }
+        "QUERYSORT" => {
+            if args.len() >= 3 {
+                format!(
+                    "\\Cf\\query_sort({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\query_sort({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "QUERYEACH" => {
+            format!("\\Cf\\query_each({}, {})", get(args, 0), get(args, 1))
+        }
+        "QUERYFILTER" => {
+            format!("\\Cf\\query_filter({}, {})", get(args, 0), get(args, 1))
+        }
+        "QUERYMAP" => {
+            format!("\\Cf\\query_map({}, {})", get(args, 0), get(args, 1))
+        }
+        "QUERYREDUCE" => {
+            if args.len() >= 3 {
+                format!(
+                    "\\Cf\\query_reduce({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\query_reduce({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "VALUELIST" => {
+            if args.len() >= 3 {
+                format!(
+                    "\\Cf\\value_list({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() == 2 {
+                format!("\\Cf\\value_list({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\value_list({})", get(args, 0))
+            }
+        }
+        "QUOTEDVALUELIST" => {
+            if args.len() >= 3 {
+                format!(
+                    "\\Cf\\quoted_value_list({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() == 2 {
+                format!(
+                    "\\Cf\\quoted_value_list({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\quoted_value_list({})", get(args, 0))
+            }
         }
         "STRUCTINSERT" => {
             if args.len() > 3 {
@@ -1182,6 +1254,11 @@ fn builtin_param_names(name: &str) -> Option<&'static [&'static str]> {
         "QUERYNEW" => &["columnlist", "columntypelist", "data"],
         "QUERYSETCELL" => &["query", "column", "value", "row"],
         "QUERYGETCELL" | "QUERYCELL" => &["query", "column", "row"],
+        "QUERYDELETECOLUMN" => &["query", "column"],
+        "QUERYSORT" => &["query", "column", "direction"],
+        "QUERYEACH" | "QUERYFILTER" | "QUERYMAP" => &["query", "callback"],
+        "QUERYREDUCE" => &["query", "callback", "initialvalue"],
+        "VALUELIST" | "QUOTEDVALUELIST" => &["column", "delimiter"],
         _ => return None,
     })
 }
