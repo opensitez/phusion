@@ -593,6 +593,38 @@ function cf2php_bin(): string
     return 'cf2php';
 }
 
+/**
+ * Resolve a CF include template to a PHP file path (absolute .cfm → transpile).
+ * Caller must `include` the result in its own scope so variables are shared.
+ */
+function resolve_include_php($template): string
+{
+    $path = expand_path((string) $template);
+    if ($path === '') {
+        throw new MissingIncludeException('Missing template');
+    }
+    if (\preg_match('/\.php$/i', $path)) {
+        if (!\is_file($path)) {
+            throw new MissingIncludeException('Missing template: ' . $path);
+        }
+        return $path;
+    }
+    $sibling = \preg_replace('/\.(cfm|cfc)$/i', '.php', $path);
+    if (\is_string($sibling) && \is_file($sibling)) {
+        return $sibling;
+    }
+    if (!\is_file($path)) {
+        throw new MissingIncludeException('Missing template: ' . $path);
+    }
+    return transpile_template($path);
+}
+
+/** @deprecated Prefer resolve_include_php + include at call site for shared scope. */
+function include_template($template): void
+{
+    include resolve_include_php($template);
+}
+
 /** Transpile a .cfm/.cfc to a cached .php without re-embedding the Cf runtime. */
 function transpile_template($path): string
 {

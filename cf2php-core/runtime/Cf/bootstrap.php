@@ -12,7 +12,7 @@ if (\defined('CF_RUNTIME_LOADED')) {
 
 $cfGroups = $GLOBALS['cf_runtime_groups'] ?? $GLOBALS['__cf_runtime_groups'] ?? null;
 $dir = __DIR__ . '/groups';
-$all = ['core','struct','array','date','query','sql','app'];
+$all = ['core','struct','array','date','query','sql','xml','app'];
 $want = $cfGroups === null ? $all : $cfGroups;
 foreach ($all as $g) {
     if (!\in_array($g, $want, true)) {

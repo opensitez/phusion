@@ -229,7 +229,8 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     }
                 }
                 Expression::FieldAccess { object, field, .. } => {
-                    let obj = expr_gen::emit_expr(object, file, diag);
+                    // Intermediate parents auto-vivify structs (CF deep assignment).
+                    let obj = emit_ensure_lvalue_base(object, file, diag);
                     // Preserve declared key spelling; \\Cf\\Access::setProperty applies case policy.
                     w.writeln(
                         &format!(
@@ -874,15 +875,14 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
 
         Statement::Include { template, loc } => {
             let path = expr_gen::emit_expr(template, file, diag);
-            // Strip outer quotes and replace extension if it's a plain string
-            let php_path = strip_string_quotes(&path)
+            // Resolve then `include` here (not inside a helper) so the included
+            // template shares this PHP scope — CF include semantics.
+            let resolved = strip_string_quotes(&path)
+                .filter(|p| !p.starts_with('/') && !p.contains(":\\") && !p.contains(":/"))
                 .map(|p| replace_cfm_extension(p))
-                .map(|p| format!("require_once __DIR__ . '/{}'", p))
-                .unwrap_or_else(|| {
-                    diag.warning(codes::W002, file, loc.start_line, loc.start_col, "Dynamic include path");
-                    format!("require_once __DIR__ . '/' . {}", path)
-                });
-            w.writeln(&format!("{};", php_path), Some(loc));
+                .map(|p| format!("\\Cf\\resolve_include_php(__DIR__ . '/{}')", p))
+                .unwrap_or_else(|| format!("\\Cf\\resolve_include_php({})", path));
+            w.writeln(&format!("include {};", resolved), Some(loc));
         }
 
         Statement::Abort { status_code, message: _, loc } => {
@@ -1008,49 +1008,128 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             let dst = destination.as_ref().map(|e| expr_gen::emit_expr(e, file, diag));
             match action {
                 FileAction::Read => {
-                    let var = variable.as_deref().unwrap_or("__file_content");
-                    w.writeln(&format!("${} = file_get_contents({});", var, fp.unwrap_or_default()), Some(loc));
+                    let var = variable.as_deref().unwrap_or("__file_content").to_lowercase();
+                    w.writeln(
+                        &format!("${} = \\Cf\\file_read({});", var, fp.unwrap_or_default()),
+                        Some(loc),
+                    );
+                    w.writeln(
+                        &format!("$GLOBALS['variables']['{0}'] = &${0};", var),
+                        None,
+                    );
                 }
                 FileAction::Write => {
-                    w.writeln(&format!("file_put_contents({}, {});", fp.unwrap_or_default(), out.unwrap_or_default()), Some(loc));
+                    w.writeln(
+                        &format!(
+                            "\\Cf\\file_write({}, {});",
+                            fp.unwrap_or_default(),
+                            out.unwrap_or_default()
+                        ),
+                        Some(loc),
+                    );
                 }
                 FileAction::Append => {
-                    w.writeln(&format!("file_put_contents({}, {}, FILE_APPEND);", fp.unwrap_or_default(), out.unwrap_or_default()), Some(loc));
+                    w.writeln(
+                        &format!(
+                            "\\Cf\\file_append({}, {});",
+                            fp.unwrap_or_default(),
+                            out.unwrap_or_default()
+                        ),
+                        Some(loc),
+                    );
                 }
                 FileAction::Delete => {
-                    w.writeln(&format!("unlink({});", fp.unwrap_or_default()), Some(loc));
+                    w.writeln(
+                        &format!("\\Cf\\file_delete({});", fp.unwrap_or_default()),
+                        Some(loc),
+                    );
                 }
                 FileAction::Move | FileAction::Rename => {
-                    w.writeln(&format!("rename({}, {});", src.unwrap_or_default(), dst.unwrap_or_default()), Some(loc));
+                    w.writeln(
+                        &format!(
+                            "\\Cf\\file_move({}, {});",
+                            src.unwrap_or_default(),
+                            dst.unwrap_or_default()
+                        ),
+                        Some(loc),
+                    );
                 }
                 FileAction::Copy => {
-                    w.writeln(&format!("copy({}, {});", src.unwrap_or_default(), dst.unwrap_or_default()), Some(loc));
+                    w.writeln(
+                        &format!(
+                            "\\Cf\\file_copy({}, {});",
+                            src.unwrap_or_default(),
+                            dst.unwrap_or_default()
+                        ),
+                        Some(loc),
+                    );
                 }
                 FileAction::Upload => {
                     let ff = filefield.as_deref().unwrap_or("file");
                     let nc = nameconflict.as_deref().unwrap_or("overwrite");
                     w.writeln(&format!("/* cffile upload: nameconflict={} */", nc), Some(loc));
-                    w.writeln(&format!("move_uploaded_file($_FILES['{}']['tmp_name'], {} . '/' . $_FILES['{}']['name']);", ff, dst.unwrap_or_default(), ff), None);
+                    w.writeln(
+                        &format!(
+                            "move_uploaded_file($_FILES['{}']['tmp_name'], {} . '/' . $_FILES['{}']['name']);",
+                            ff,
+                            dst.unwrap_or_default(),
+                            ff
+                        ),
+                        None,
+                    );
                 }
             }
         }
 
-        Statement::Directory { action, directory, name, filter: _, new_directory, loc } => {
+        Statement::Directory {
+            action,
+            directory,
+            name,
+            filter,
+            new_directory,
+            recurse,
+            loc,
+        } => {
             let dir = expr_gen::emit_expr(directory, file, diag);
             match action {
                 DirectoryAction::List => {
-                    let var = name.as_deref().unwrap_or("__dir_list");
-                    w.writeln(&format!("${} = scandir({});", var, dir), Some(loc));
+                    let var = name.as_deref().unwrap_or("__dir_list").to_lowercase();
+                    let filt = filter
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_else(|| "''".to_string());
+                    let rec = if *recurse { "true" } else { "false" };
+                    w.writeln(
+                        &format!(
+                            "${} = \\Cf\\directory_list({}, {}, 'query', {});",
+                            var, dir, rec, filt
+                        ),
+                        Some(loc),
+                    );
+                    w.writeln(
+                        &format!("$GLOBALS['variables']['{0}'] = &${0};", var),
+                        None,
+                    );
                 }
                 DirectoryAction::Create => {
-                    w.writeln(&format!("mkdir({}, 0755, true);", dir), Some(loc));
+                    w.writeln(
+                        &format!("\\Cf\\directory_create({}, true);", dir),
+                        Some(loc),
+                    );
                 }
                 DirectoryAction::Delete => {
-                    w.writeln(&format!("rmdir({});", dir), Some(loc));
+                    let rec = if *recurse { "true" } else { "false" };
+                    w.writeln(
+                        &format!("\\Cf\\directory_delete({}, {});", dir, rec),
+                        Some(loc),
+                    );
                 }
                 DirectoryAction::Rename => {
-                    let nd = new_directory.as_ref().map(|e| expr_gen::emit_expr(e, file, diag)).unwrap_or_default();
-                    w.writeln(&format!("rename({}, {});", dir, nd), Some(loc));
+                    let nd = new_directory
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_default();
+                    w.writeln(&format!("\\Cf\\file_move({}, {});", dir, nd), Some(loc));
                 }
             }
         }
@@ -2614,6 +2693,24 @@ fn emit_stored_proc(
     }
 }
 
+/// Emit the base of a nested FieldAccess assignment, auto-vivifying structs along the way.
+fn emit_ensure_lvalue_base(
+    expr: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    match expr {
+        Expression::FieldAccess { object, field, .. } => {
+            format!(
+                "\\Cf\\Access::ensureProperty({}, '{}')",
+                emit_ensure_lvalue_base(object, file, diag),
+                field.replace('\\', "\\\\").replace('\'', "\\'")
+            )
+        }
+        other => expr_gen::emit_expr(other, file, diag),
+    }
+}
+
 /// Assign through `var.field` / `var[i].field` using `\\Cf\\Access::setProperty` / `\\Cf\\Access::set`
 /// so case-insensitive and case-sensitive structs both behave correctly.
 fn emit_path_assignment(
@@ -2700,14 +2797,14 @@ fn emit_path_assignment(
         }
     }
 
-    // Navigate to parent of the last segment (rvalue reads for intermediates).
+    // Navigate to parent of the last segment; Field intermediates auto-vivify.
     let last = path.len() - 1;
     let mut parent = base;
     for seg in path.iter().take(last) {
         match seg {
             PathSegment::Field(f) => {
                 parent = format!(
-                    "\\Cf\\Access::property({}, '{}')",
+                    "\\Cf\\Access::ensureProperty({}, '{}')",
                     parent,
                     f.replace('\\', "\\\\").replace('\'', "\\'")
                 );

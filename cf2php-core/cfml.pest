@@ -5,10 +5,12 @@
 // ─── Section 1: Whitespace & Comments ────────────────────────────────────────
 
 WHITESPACE    = _{ " " | "\t" | "\r" | "\n" }
-line_comment  = _{ "//" ~ (!"\n" ~ ANY)* ~ ("\n" | EOI) }
+// NOTE: `//` line comments are NOT global silent COMMENTs — Pest would skip them
+// inside `"//xpath"` string literals. They are explicit script_statement alternatives.
+line_comment  = { "//" ~ (!"\n" ~ ANY)* ~ ("\n" | EOI) }
 block_comment = _{ "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
 cf_comment    = _{ "<!---" ~ (!"--->" ~ ANY)* ~ "--->" }
-COMMENT       = _{ cf_comment | line_comment | block_comment }
+COMMENT       = _{ cf_comment | block_comment }
 
 // ─── Section 8: Literals & Identifiers (referenced early) ────────────────────
 
@@ -436,7 +438,8 @@ script_body    = { script_block | script_statement }
 script_statement_list = { script_statement* }
 // Guard so optional-`;` statements don't swallow switch/if/try continuation keywords.
 script_statement = { !kw_case ~ !kw_default ~ !kw_else ~ !kw_catch ~ !kw_finally
-                   ~ (stmt_component_decl | stmt_interface_decl | stmt_function_decl | stmt_if
+                   ~ (line_comment
+                   | stmt_component_decl | stmt_interface_decl | stmt_function_decl | stmt_if
                    | stmt_for_in | stmt_for_index | stmt_while | stmt_do_while
                    | stmt_switch | stmt_try | stmt_return | stmt_break | stmt_continue
                    | stmt_throw | stmt_rethrow | stmt_param | stmt_property | stmt_include

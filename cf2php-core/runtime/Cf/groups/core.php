@@ -1012,14 +1012,48 @@ function get_temp_directory(): string
     return $d;
 }
 
-function file_write($path, $data): bool
+function file_write($path, $data, $charset = null): bool
 {
     $path = (string) $path;
     $dir = \dirname($path);
     if ($dir !== '' && $dir !== '.' && !\is_dir($dir)) {
         @\mkdir($dir, 0777, true);
     }
-    return \file_put_contents($path, (string) $data) !== false;
+    $bytes = file_to_bytes($data, $charset);
+    return \file_put_contents($path, $bytes) !== false;
+}
+
+function file_append($path, $data, $charset = null): bool
+{
+    $path = (string) $path;
+    $dir = \dirname($path);
+    if ($dir !== '' && $dir !== '.' && !\is_dir($dir)) {
+        @\mkdir($dir, 0777, true);
+    }
+    $bytes = file_to_bytes($data, $charset);
+    return \file_put_contents($path, $bytes, FILE_APPEND) !== false;
+}
+
+function file_read($path, $charset = null): string
+{
+    $raw = \file_get_contents((string) $path);
+    if ($raw === false) {
+        throw new ExpressionException('Unable to read file: ' . $path);
+    }
+    if ($charset !== null && $charset !== '' && !\preg_match('/^utf-?8$/i', (string) $charset)) {
+        $converted = @\mb_convert_encoding($raw, 'UTF-8', (string) $charset);
+        return $converted === false ? $raw : $converted;
+    }
+    return $raw;
+}
+
+function file_read_binary($path): string
+{
+    $raw = \file_get_contents((string) $path);
+    if ($raw === false) {
+        throw new ExpressionException('Unable to read binary file: ' . $path);
+    }
+    return $raw;
 }
 
 function file_exists_cf($path): bool
@@ -1036,6 +1070,204 @@ function file_delete($path): bool
     return false;
 }
 
+function file_copy($source, $destination): bool
+{
+    $source = (string) $source;
+    $destination = (string) $destination;
+    $dir = \dirname($destination);
+    if ($dir !== '' && $dir !== '.' && !\is_dir($dir)) {
+        @\mkdir($dir, 0777, true);
+    }
+    return @\copy($source, $destination);
+}
+
+function file_move($source, $destination): bool
+{
+    $source = (string) $source;
+    $destination = (string) $destination;
+    $dir = \dirname($destination);
+    if ($dir !== '' && $dir !== '.' && !\is_dir($dir)) {
+        @\mkdir($dir, 0777, true);
+    }
+    return @\rename($source, $destination);
+}
+
+/** CF fileInfo / getFileInfo — struct with name, size, path, type, lastmodified, … */
+function file_info($path)
+{
+    $path = (string) $path;
+    if (!\file_exists($path)) {
+        throw new ExpressionException('File not found: ' . $path);
+    }
+    $isDir = \is_dir($path);
+    $mtime = @\filemtime($path);
+    $info = new Struct([
+        'name' => \basename($path),
+        'size' => $isDir ? 0 : (int) @\filesize($path),
+        'path' => $path,
+        'type' => $isDir ? 'directory' : 'file',
+        'lastmodified' => $mtime ? \date('Y-m-d H:i:s', $mtime) : '',
+        'canread' => \is_readable($path),
+        'canwrite' => \is_writable($path),
+        'isdirectory' => $isDir,
+        'isfile' => \is_file($path),
+        'ishidden' => \basename($path) !== '' && \basename($path)[0] === '.',
+    ]);
+    return $info;
+}
+
+function directory_exists($path): bool
+{
+    return \is_dir((string) $path);
+}
+
+function directory_create($path, $createPath = true): bool
+{
+    $path = (string) $path;
+    if ($path === '' || \is_dir($path)) {
+        return true;
+    }
+    return @\mkdir($path, 0777, to_bool($createPath));
+}
+
+function directory_delete($path, $recurse = false): bool
+{
+    $path = (string) $path;
+    if (!\is_dir($path)) {
+        return false;
+    }
+    if (to_bool($recurse)) {
+        $items = @\scandir($path) ?: [];
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $full = $path . DIRECTORY_SEPARATOR . $item;
+            if (\is_dir($full)) {
+                directory_delete($full, true);
+            } else {
+                @\unlink($full);
+            }
+        }
+    }
+    return @\rmdir($path);
+}
+
+/**
+ * directoryList(path [, recurse [, listInfo [, filter [, sort]]]])
+ * listInfo: "name" | "path" | "query"
+ */
+function directory_list($path, $recurse = false, $listInfo = 'path', $filter = '', $sort = 'name')
+{
+    $path = \rtrim((string) $path, '/\\');
+    $recurse = to_bool($recurse);
+    $listInfo = \strtolower((string) $listInfo);
+    $filter = (string) $filter;
+    $entries = [];
+    directory_list_collect($path, $path, $recurse, $filter, $entries);
+    $sortKey = \strtolower((string) $sort);
+    \usort($entries, static function ($a, $b) use ($sortKey) {
+        $ka = $a[$sortKey] ?? $a['name'];
+        $kb = $b[$sortKey] ?? $b['name'];
+        return \strcasecmp((string) $ka, (string) $kb);
+    });
+    if ($listInfo === 'name') {
+        return new \ArrayObject(\array_map(static function ($e) { return $e['name']; }, $entries));
+    }
+    if ($listInfo === 'path') {
+        return new \ArrayObject(\array_map(static function ($e) { return $e['path']; }, $entries));
+    }
+    // query
+    if (!\function_exists(__NAMESPACE__.'\\query_new')) {
+        return new \ArrayObject($entries);
+    }
+    $rows = [];
+    foreach ($entries as $e) {
+        $rows[] = [
+            'name' => $e['name'],
+            'size' => $e['size'],
+            'type' => $e['type'],
+            'directory' => $e['directory'],
+            'datelastmodified' => $e['datelastmodified'],
+        ];
+    }
+    return query_new('name,size,type,directory,datelastmodified', 'varchar,bigint,varchar,varchar,varchar', $rows);
+}
+
+function directory_list_collect(string $root, string $dir, bool $recurse, string $filter, array &$out): void
+{
+    $items = @\scandir($dir);
+    if ($items === false) {
+        return;
+    }
+    foreach ($items as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $full = $dir . DIRECTORY_SEPARATOR . $item;
+        $isDir = \is_dir($full);
+        if ($filter !== '') {
+            // Simple CF-style wildcard (*, ?) against the basename.
+            $rx = '/^' . \str_replace(['\\*', '\\?'], ['.*', '.'], \preg_quote($filter, '/')) . '$/i';
+            if (!\preg_match($rx, $item)) {
+                if ($isDir && $recurse) {
+                    directory_list_collect($root, $full, true, $filter, $out);
+                }
+                continue;
+            }
+        }
+        $mtime = @\filemtime($full);
+        $out[] = [
+            'name' => $item,
+            'path' => $full,
+            'directory' => $dir,
+            'size' => $isDir ? 0 : (int) @\filesize($full),
+            'type' => $isDir ? 'Dir' : 'File',
+            'datelastmodified' => $mtime ? \date('Y-m-d H:i:s', $mtime) : '',
+        ];
+        if ($isDir && $recurse) {
+            directory_list_collect($root, $full, true, $filter, $out);
+        }
+    }
+}
+
+function get_file_from_path($path): string
+{
+    return \basename((string) $path);
+}
+
+function get_directory_from_path($path): string
+{
+    $path = (string) $path;
+    if ($path === '') {
+        return '';
+    }
+    // CF keeps the trailing separator when the path ends with a file name.
+    $dir = \dirname($path);
+    if ($dir === '/' || $dir === '\\' || $dir === '.') {
+        return $dir === '.' ? '' : $dir . (\str_contains($path, '\\') ? '\\' : '/');
+    }
+    $sep = \str_contains($path, '\\') && !\str_contains($path, '/') ? '\\' : '/';
+    return \rtrim($dir, '/\\') . $sep;
+}
+
+function file_to_bytes($data, $charset = null): string
+{
+    if (\is_object($data) && \method_exists($data, '__toString')) {
+        $data = (string) $data;
+    }
+    if (!\is_string($data)) {
+        $data = (string) $data;
+    }
+    if ($charset !== null && $charset !== '' && !\preg_match('/^utf-?8$/i', (string) $charset)) {
+        $converted = @\mb_convert_encoding($data, (string) $charset, 'UTF-8');
+        if ($converted !== false) {
+            return $converted;
+        }
+    }
+    return $data;
+}
+
 function expand_path($path): string
 {
     $path = (string) $path;
@@ -1047,4 +1279,122 @@ function expand_path($path): string
     }
     $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : \getcwd());
     return \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . \ltrim($path, '/\\');
+}
+
+/**
+ * CF unscoped variable read inside a function: local → arguments → variables.
+ * Page-level code should keep using bare `$name`.
+ */
+function var_get(string $name, $local = null, $arguments = null)
+{
+    $n = \strtolower($name);
+    if (\is_array($local) || $local instanceof \ArrayObject) {
+        foreach ($local as $k => $v) {
+            if (\is_string($k) && \strcasecmp($k, $n) === 0) {
+                return $v;
+            }
+        }
+    }
+    if ($arguments !== null && arg_has($arguments, $n)) {
+        return $arguments[$n] ?? $arguments[\strtolower($n)] ?? null;
+    }
+    if (isset($GLOBALS['variables']) && \is_array($GLOBALS['variables'])) {
+        foreach ($GLOBALS['variables'] as $k => $v) {
+            if (\is_string($k) && \strcasecmp($k, $n) === 0) {
+                return $v;
+            }
+        }
+    }
+    return null;
+}
+
+/** CF `chr(n)` — Unicode code point as UTF-8 (not Latin-1 `chr`). */
+function chr_cf($n): string
+{
+    $n = (int) $n;
+    if (\function_exists('mb_chr')) {
+        $s = \mb_chr($n, 'UTF-8');
+        return $s === false ? '' : $s;
+    }
+    if ($n <= 0x7F) {
+        return \chr($n);
+    }
+    return \html_entity_decode('&#' . $n . ';', ENT_QUOTES | ENT_XML1, 'UTF-8');
+}
+
+/** Prepare CF values for json_encode (lists → arrays, structs → objects). */
+function json_ready($v)
+{
+    if (\is_object($v) && \is_a($v, __NAMESPACE__.'\\Struct')) {
+        $out = [];
+        foreach ($v as $k => $sv) {
+            $out[(string) $k] = json_ready($sv);
+        }
+        // Empty PHP arrays encode as `[]`; CF empty structs must be `{}`.
+        return $out === [] ? new \stdClass() : (object) $out;
+    }
+    if ($v instanceof \ArrayObject) {
+        $copy = $v->getArrayCopy();
+        if (\array_is_list($copy)) {
+            return \array_map(__NAMESPACE__.'\\json_ready', $copy);
+        }
+        if ($copy === []) {
+            return [];
+        }
+        $out = [];
+        foreach ($copy as $k => $sv) {
+            $out[(string) $k] = json_ready($sv);
+        }
+        return (object) $out;
+    }
+    if (\is_array($v)) {
+        if (\array_is_list($v)) {
+            return \array_map(__NAMESPACE__.'\\json_ready', $v);
+        }
+        if ($v === []) {
+            return new \stdClass();
+        }
+        $out = [];
+        foreach ($v as $k => $sv) {
+            $out[(string) $k] = json_ready($sv);
+        }
+        return (object) $out;
+    }
+    if ($v instanceof \DateTimeInterface) {
+        return $v->format('Y-m-d\\TH:i:s.vO');
+    }
+    return $v;
+}
+
+function serialize_json($v): string
+{
+    $flags = JSON_UNESCAPED_UNICODE;
+    if (\defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+    }
+    $json = \json_encode(json_ready($v), $flags);
+    return $json === false ? 'null' : $json;
+}
+
+function json_hydrate($v)
+{
+    if ($v instanceof \stdClass) {
+        $cls = __NAMESPACE__.'\\Struct';
+        $s = \class_exists($cls, false) ? new $cls([]) : new \ArrayObject([]);
+        foreach ((array) $v as $k => $sv) {
+            $s[$k] = json_hydrate($sv);
+        }
+        return $s;
+    }
+    if (\is_array($v)) {
+        return new \ArrayObject(\array_map(__NAMESPACE__.'\\json_hydrate', $v));
+    }
+    return $v;
+}
+
+function deserialize_json($s)
+{
+    // Decode as objects so `{}` stays distinct from `[]`.
+    $v = \json_decode((string) $s, false, 512, JSON_BIGINT_AS_STRING);
+    return json_hydrate($v);
 }

@@ -691,6 +691,7 @@ pub enum Statement {
         name: Option<String>,
         filter: Option<Expression>,
         new_directory: Option<Expression>,
+        recurse: bool,
         loc: SourceLocation,
     },
     Mail {

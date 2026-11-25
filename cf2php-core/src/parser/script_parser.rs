@@ -19,16 +19,21 @@ pub fn lower_script_statement_list(
 ) -> Vec<Statement> {
     pair.into_inner()
         .filter(|p| p.as_rule() == Rule::script_statement)
-        .map(|s| lower_script_statement(s, file, diag))
+        .filter_map(|s| lower_script_statement(s, file, diag))
         .collect()
 }
 
-/// Lower a single `script_statement` pair.
-fn lower_script_statement(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Statement {
+/// Lower a single `script_statement` pair. Returns `None` for line comments.
+fn lower_script_statement(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Option<Statement> {
     let inner = pair.into_inner().next().unwrap();
     let l = loc_of(&inner, file);
 
-    match inner.as_rule() {
+    Some(match inner.as_rule() {
+        Rule::line_comment => return None,
         Rule::stmt_var => lower_stmt_var(inner, file, l),
         Rule::stmt_compound_set => lower_stmt_compound_set(inner, file, l),
         Rule::stmt_inc_dec => lower_stmt_inc_dec(inner, file, l),
@@ -88,7 +93,7 @@ fn lower_script_statement(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCol
             raw: inner.as_str().to_string(),
             loc: l,
         },
-    }
+    })
 }
 
 fn parse_script_tag_attr(pair: Pair<Rule>, file: &str, l: &SourceLocation) -> (String, Option<Expression>) {
@@ -446,7 +451,7 @@ pub(crate) fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut Diagno
             .find(|p| p.as_rule() == Rule::script_statement_list)
             .map(|p| lower_script_statement_list(p, file, diag))
             .unwrap_or_default(),
-        Rule::script_statement => vec![lower_script_statement(pair, file, diag)],
+        Rule::script_statement => lower_script_statement(pair, file, diag).into_iter().collect(),
         Rule::script_statement_list => lower_script_statement_list(pair, file, diag),
         _ => pair
             .into_inner()
@@ -737,7 +742,7 @@ fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
                         let stmts: Vec<Statement> = inner
                             .into_iter()
                             .filter(|p| p.as_rule() == Rule::script_statement)
-                            .map(|s| lower_script_statement(s, file, diag))
+                            .filter_map(|s| lower_script_statement(s, file, diag))
                             .collect();
                         // Empty body enables CFScript fall-through (`case 1: case 2: …`).
                         cases.push(SwitchCase {
@@ -749,7 +754,7 @@ fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
                         let stmts = section
                             .into_inner()
                             .filter(|p| p.as_rule() == Rule::script_statement)
-                            .map(|s| lower_script_statement(s, file, diag))
+                            .filter_map(|s| lower_script_statement(s, file, diag))
                             .collect();
                         default_body = Some(stmts);
                     }
@@ -767,7 +772,7 @@ fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
                 let stmts = inner
                     .into_iter()
                     .filter(|p| p.as_rule() == Rule::script_statement)
-                    .map(|s| lower_script_statement(s, file, diag))
+                    .filter_map(|s| lower_script_statement(s, file, diag))
                     .collect();
                 cases.push(SwitchCase {
                     values: vec![val],
@@ -778,7 +783,7 @@ fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
                 let stmts = child
                     .into_inner()
                     .filter(|p| p.as_rule() == Rule::script_statement)
-                    .map(|s| lower_script_statement(s, file, diag))
+                    .filter_map(|s| lower_script_statement(s, file, diag))
                     .collect();
                 default_body = Some(stmts);
             }
@@ -1337,13 +1342,9 @@ fn lower_stmt_property(pair: Pair<Rule>, file: &str, l: SourceLocation) -> State
 }
 
 fn lower_stmt_include(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    // stmt_include = "include" string_literal ";"
+    // stmt_include = "include" (string_literal | expression) ";"
+    // string_literal goes through lower_expr so include "#p#" interpolates.
     let path_pair = pair.into_inner().next().unwrap();
-    let raw = path_pair.as_str();
-    let content = &raw[1..raw.len() - 1]; // strip quotes
-    let template = Expression::StringLiteral {
-        value: content.to_string(),
-        loc: l.clone(),
-    };
+    let template = lower_expr(path_pair, file);
     Statement::Include { template, loc: l }
 }

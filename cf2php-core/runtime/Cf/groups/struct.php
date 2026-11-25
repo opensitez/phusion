@@ -229,8 +229,25 @@ final class Access
         return null;
     }
 
+    /**
+     * Read a property, creating an empty Struct when missing/non-struct.
+     * Used for deep assignment chains (`request.item.detail.name = …`).
+     */
+    public static function ensureProperty($object, string $name)
+    {
+        $v = self::property($object, $name);
+        if ($v === null || (!\is_array($v) && !($v instanceof \ArrayObject) && !($v instanceof \stdClass))) {
+            $v = new Struct([]);
+            self::setProperty($object, $name, $v);
+        }
+        return $v;
+    }
+
     public static function setProperty($object, string $name, $value): void
     {
+        if ($object === null) {
+            throw new ExpressionException('Cannot set property on null');
+        }
         if (\is_object($object) && !($object instanceof \ArrayObject) && !($object instanceof \stdClass)) {
             if ($object instanceof \ArrayAccess) {
                 $object->offsetSet(\strtolower($name), $value);

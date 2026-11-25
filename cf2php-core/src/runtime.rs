@@ -15,7 +15,7 @@ use include_dir::{include_dir, Dir, File};
 pub static CF_RUNTIME: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/runtime/Cf");
 
 /// Load order for groups (dependencies first).
-pub const GROUP_ORDER: &[&str] = &["core", "struct", "array", "date", "query", "sql", "app"];
+pub const GROUP_ORDER: &[&str] = &["core", "struct", "array", "date", "query", "sql", "xml", "app"];
 
 /// How generated PHP obtains the Cf runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

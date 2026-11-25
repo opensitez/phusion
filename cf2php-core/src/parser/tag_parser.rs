@@ -1499,7 +1499,18 @@ fn lower_cf_directory(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
     let name = get_attr(&attrs, "name");
     let filter = get_attr_expr(&attrs, "filter");
     let new_directory = get_attr_expr(&attrs, "newdirectory");
-    Statement::Directory { action, directory, name, filter, new_directory, loc: l }
+    let recurse = get_attr(&attrs, "recurse")
+        .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+        .unwrap_or(false);
+    Statement::Directory {
+        action,
+        directory,
+        name,
+        filter,
+        new_directory,
+        recurse,
+        loc: l,
+    }
 }
 
 fn lower_cf_mail(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {

@@ -319,7 +319,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "HTMLCODEFORMAT" => format!("'<pre>' . htmlspecialchars({}) . '</pre>'", get(args, 0)),
         "URLENCODEDFORMAT" | "URLENCODE" => format!("urlencode({})", get(args, 0)),
         "ASC" => format!("ord({})", get(args, 0)),
-        "CHR" => format!("chr({})", get(args, 0)),
+        "CHR" => format!("\\Cf\\chr_cf({})", get(args, 0)),
         "COMPARE" => format!("strcmp({}, {})", get(args, 0), get(args, 1)),
         "COMPARENOCASE" => format!("strcasecmp({}, {})", get(args, 0), get(args, 1)),
         "PARAGRAPHFORMAT" => format!("nl2br({})", get(args, 0)),
@@ -340,10 +340,102 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "GETBASETAGDATA" => format!("\\Cf\\get_base_tag_data({})", args.join(", ")),
         "GETTEMPDIRECTORY" => "\\Cf\\get_temp_directory()".to_string(),
         "EXPANDPATH" => format!("\\Cf\\expand_path({})", get(args, 0)),
-        "FILEWRITE" => format!("\\Cf\\file_write({}, {})", get(args, 0), get(args, 1)),
+        "GETFILEFROMPATH" => format!("\\Cf\\get_file_from_path({})", get(args, 0)),
+        "GETDIRECTORYFROMPATH" => format!("\\Cf\\get_directory_from_path({})", get(args, 0)),
+        "FILEWRITE" => {
+            if args.len() >= 3 {
+                format!(
+                    "\\Cf\\file_write({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\file_write({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "FILEAPPEND" => {
+            if args.len() >= 3 {
+                format!(
+                    "\\Cf\\file_append({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\file_append({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "FILEREAD" => {
+            if args.len() >= 2 {
+                format!("\\Cf\\file_read({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\file_read({})", get(args, 0))
+            }
+        }
+        "FILEREADBINARY" => format!("\\Cf\\file_read_binary({})", get(args, 0)),
         "FILEEXISTS" => format!("\\Cf\\file_exists_cf({})", get(args, 0)),
         "FILEDELETE" => format!("\\Cf\\file_delete({})", get(args, 0)),
-        "FILEREAD" => format!("file_get_contents({})", get(args, 0)),
+        "FILECOPY" => format!("\\Cf\\file_copy({}, {})", get(args, 0), get(args, 1)),
+        "FILEMOVE" | "FILERENAME" => {
+            format!("\\Cf\\file_move({}, {})", get(args, 0), get(args, 1))
+        }
+        "FILEINFO" | "GETFILEINFO" => format!("\\Cf\\file_info({})", get(args, 0)),
+        "DIRECTORYEXISTS" => format!("\\Cf\\directory_exists({})", get(args, 0)),
+        "DIRECTORYCREATE" => {
+            if args.len() >= 2 {
+                format!(
+                    "\\Cf\\directory_create({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\directory_create({})", get(args, 0))
+            }
+        }
+        "DIRECTORYDELETE" => {
+            if args.len() >= 2 {
+                format!(
+                    "\\Cf\\directory_delete({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\directory_delete({})", get(args, 0))
+            }
+        }
+        "DIRECTORYLIST" => {
+            match args.len() {
+                0 => "\\Cf\\directory_list('')".to_string(),
+                1 => format!("\\Cf\\directory_list({})", get(args, 0)),
+                2 => format!(
+                    "\\Cf\\directory_list({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                ),
+                3 => format!(
+                    "\\Cf\\directory_list({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                ),
+                4 => format!(
+                    "\\Cf\\directory_list({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                ),
+                _ => format!(
+                    "\\Cf\\directory_list({}, {}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3),
+                    get(args, 4)
+                ),
+            }
+        }
         "BINARYENCODE" => {
             let enc = get(args, 1).to_lowercase();
             if enc.contains("hex") {
@@ -360,6 +452,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("base64_decode({})", get(args, 0))
             }
         }
+        // CF binary values are byte strings in PHP.
         "ISBINARY" => format!("is_string({})", get(args, 0)),
         "CHARSETENCODE" => format!("{}", get(args, 0)),
         "CHARSETDECODE" => format!("{}", get(args, 0)),
@@ -1185,8 +1278,18 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         // ─── Utility Functions ────────────────────────────────────────────────
         "WRITELOG" => format!("error_log({})", get(args, 0)),
         "WRITEOUTPUT" => format!("\\Cf\\write_output({})", get(args, 0)),
-        "SERIALIZEJSON" => format!("json_encode({})", get(args, 0)),
-        "DESERIALIZEJSON" => format!("json_decode({}, true)", get(args, 0)),
+        "SERIALIZEJSON" => format!("\\Cf\\serialize_json({})", get(args, 0)),
+        "DESERIALIZEJSON" => format!("\\Cf\\deserialize_json({})", get(args, 0)),
+        "XMLPARSE" => format!("\\Cf\\xml_parse({})", get(args, 0)),
+        "XMLFORMAT" => format!("\\Cf\\xml_format({})", get(args, 0)),
+        "XMLSEARCH" => format!(
+            "\\Cf\\xml_search({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "ISXML" | "ISXMLDOC" | "ISXMLELEM" | "ISXMLNODE" => {
+            format!("({} instanceof \\Cf\\Xml)", get(args, 0))
+        }
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
         "TOBINARY" => format!("base64_decode({})", get(args, 0)),
         "HASH" => format!("hash({}, {})", get(args, 1), get(args, 0)),
