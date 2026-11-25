@@ -56,15 +56,15 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_cookie => lower_cf_cookie(inner, file, diag, l),
         Rule::cf_content => lower_cf_content(inner, file, diag, l),
         Rule::cf_script => lower_cf_script(inner, file, diag, l),
+        Rule::cf_switch => lower_cf_switch(inner, file, diag, l),
+        Rule::cf_savecontent => lower_cf_savecontent(inner, file, diag, l),
+        Rule::cf_silent => lower_cf_silent(inner, file, diag, l),
+        Rule::cf_setting => lower_cf_setting(inner, file, diag, l),
+        Rule::cf_exit => lower_cf_exit(inner, file, l),
+        Rule::cf_rethrow => Statement::Rethrow { loc: l },
         Rule::cf_unknown_tag => unsupported_tag_stmt(inner, file, diag, l),
-        // Newly recognized tags: parse successfully; AST/codegen mapping follows later.
-        Rule::cf_switch
-        | Rule::cf_savecontent
-        | Rule::cf_silent
-        | Rule::cf_setting
-        | Rule::cf_exit
-        | Rule::cf_rethrow
-        | Rule::cf_interface
+        // Recognized but not yet codegen-mapped
+        Rule::cf_interface
         | Rule::cf_import
         | Rule::cf_object
         | Rule::cf_storedproc
@@ -286,66 +286,68 @@ fn cf_body_pair(pair: Pair<Rule>) -> Option<Pair<Rule>> {
 
 fn lower_cf_set(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let raw = pair.as_str().to_string();
-    let children: Vec<Pair<Rule>> = pair.into_inner().collect();
+    let body = pair
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::cf_set_body)
+        .map(|p| p.as_str().trim().to_string())
+        .unwrap_or_default();
 
-    let lhs_pair = children.iter().find(|p| p.as_rule() == Rule::cf_set_lhs).cloned();
-    let rhs_pair = children.iter().find(|p| p.as_rule() == Rule::expression).cloned();
-
-    match (lhs_pair, rhs_pair) {
-        (Some(lhs_p), Some(rhs_p)) => {
-            let mut target: Option<Expression> = None;
-            for child in lhs_p.into_inner() {
-                let cl = loc_of(&child, file);
-                match child.as_rule() {
-                    Rule::scoped_name => {
-                        target = Some(lower_variable(child, file));
-                    }
-                    Rule::expression => {
-                        if let Some(base) = target {
-                            target = Some(Expression::Subscript {
-                                base: Box::new(base),
-                                index: Box::new(lower_expr(child, file)),
-                                loc: cl,
-                            });
-                        }
-                    }
-                    Rule::identifier => {
-                        if let Some(base) = target {
-                            target = Some(Expression::FieldAccess {
-                                object: Box::new(base),
-                                field: child.as_str().to_string(),
-                                loc: cl,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let target = target.unwrap_or(Expression::NullLiteral { loc: l.clone() });
-            let value = lower_expr(rhs_p, file);
-            Statement::Set { target, value, loc: l }
-        }
-        (None, Some(expr_p)) => Statement::Expr {
-            expr: lower_expr(expr_p, file),
-            loc: l,
-        },
-        _ => Statement::ErrorNode {
-            message: "cfset: could not parse lhs or rhs".to_string(),
+    if body.is_empty() {
+        return Statement::ErrorNode {
+            message: "cfset: empty body".to_string(),
             raw,
             loc: l,
-        },
+        };
+    }
+
+    // Prefer `lhs = expr`; fall back to expression statement.
+    if let Some(eq) = find_assignment_eq(&body) {
+        let lhs = body[..eq].trim();
+        let rhs = body[eq + 1..].trim();
+        if let (Some(target), Some(value)) = (
+            parse_cf_set_lhs(lhs, file, &l),
+            crate::parser::parse_expression_str(rhs, file),
+        ) {
+            return Statement::Set {
+                target,
+                value,
+                loc: l,
+            };
+        }
+    }
+
+    if let Some(expr) = crate::parser::parse_expression_str(&body, file) {
+        return Statement::Expr { expr, loc: l };
+    }
+
+    Statement::ErrorNode {
+        message: format!("cfset: could not parse body: {}", body),
+        raw,
+        loc: l,
     }
 }
 
 fn lower_cf_param(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let attrs = attrs_of(&pair, file);
+    let name_expr = get_attr_expr(&attrs, "name");
     let name = get_attr(&attrs, "name").unwrap_or_default();
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");
     let required = get_attr(&attrs, "required")
         .map(|v| v.to_lowercase() == "true")
         .unwrap_or(false);
-    Statement::Param { name, type_hint, default, required, loc: l }
+    let name_expr = match &name_expr {
+        Some(Expression::StringLiteral { .. }) | None => None,
+        other => other.clone(),
+    };
+    Statement::Param {
+        name,
+        name_expr,
+        type_hint,
+        default,
+        required,
+        loc: l,
+    }
 }
 
 fn lower_cf_output(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -381,14 +383,73 @@ fn lower_cf_output(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
     Statement::Output { body, loc: l }
 }
 
+fn parse_tag_expr_body(pair: &Pair<Rule>, file: &str, l: &SourceLocation) -> Expression {
+    let raw = pair.as_str().trim();
+    if raw.is_empty() {
+        return Expression::BoolLiteral {
+            value: false,
+            loc: l.clone(),
+        };
+    }
+    crate::parser::parse_expression_str(raw, file).unwrap_or(Expression::BoolLiteral {
+        value: false,
+        loc: l.clone(),
+    })
+}
+
+fn find_assignment_eq(s: &str) -> Option<usize> {
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut depth = 0i32;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c == '"' && !in_sq {
+            in_dq = !in_dq;
+        } else if c == '\'' && !in_dq {
+            in_sq = !in_sq;
+        } else if !in_dq && !in_sq {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '=' if depth == 0 => {
+                    let prev = if i > 0 { bytes[i - 1] as char } else { '\0' };
+                    let next = bytes.get(i + 1).map(|b| *b as char).unwrap_or('\0');
+                    if prev != '<' && prev != '>' && prev != '!' && next != '=' {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_cf_set_lhs(lhs: &str, file: &str, l: &SourceLocation) -> Option<Expression> {
+    crate::parser::parse_expression_str(lhs, file).or_else(|| {
+        Some(Expression::Variable {
+            scope: None,
+            name: lhs.to_string(),
+            path: vec![],
+            loc: l.clone(),
+        })
+    })
+}
+
 fn lower_cf_if(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let children: Vec<_> = pair.into_inner().collect();
 
-    // First child is now an `expression` node directly (grammar changed from attribute_list)
-    let condition = children.iter()
-        .find(|p| p.as_rule() == Rule::expression)
-        .map(|p| lower_expr(p.clone(), file))
-        .unwrap_or(Expression::BoolLiteral { value: false, loc: l.clone() });
+    let condition = children
+        .iter()
+        .find(|p| p.as_rule() == Rule::cf_tag_expr_body)
+        .map(|p| parse_tag_expr_body(p, file, &l))
+        .unwrap_or(Expression::BoolLiteral {
+            value: false,
+            loc: l.clone(),
+        });
 
     // cf_body is the consequent
     let consequent_body = children.iter()
@@ -404,10 +465,14 @@ fn lower_cf_if(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: 
         match child.as_rule() {
             Rule::cf_elseif => {
                 let inner: Vec<_> = child.clone().into_inner().collect();
-                let elseif_cond = inner.iter()
-                    .find(|p| p.as_rule() == Rule::expression)
-                    .map(|p| lower_expr(p.clone(), file))
-                    .unwrap_or(Expression::BoolLiteral { value: false, loc: l.clone() });
+                let elseif_cond = inner
+                    .iter()
+                    .find(|p| p.as_rule() == Rule::cf_tag_expr_body)
+                    .map(|p| parse_tag_expr_body(p, file, &l))
+                    .unwrap_or(Expression::BoolLiteral {
+                        value: false,
+                        loc: l.clone(),
+                    });
                 let elseif_body = inner.iter()
                     .find(|p| p.as_rule() == Rule::cf_body)
                     .cloned()
@@ -454,24 +519,72 @@ fn lower_cf_loop(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l
         LoopKind::List { var, list, delim }
 
     } else if get_attr_expr(&attrs, "array").is_some() {
-        // Array loop
-        let var = get_attr(&attrs, "index").unwrap_or_else(|| "item".to_string());
+        // Array loop — modern CF: item=element, index=1-based position.
+        let has_item = get_attr(&attrs, "item").is_some();
+        let has_index = get_attr(&attrs, "index").is_some();
+        let (var, index_var) = if has_item && has_index {
+            (
+                get_attr(&attrs, "item").unwrap(),
+                Some(get_attr(&attrs, "index").unwrap()),
+            )
+        } else {
+            (
+                get_attr(&attrs, "item")
+                    .or_else(|| get_attr(&attrs, "index"))
+                    .unwrap_or_else(|| "item".to_string()),
+                None,
+            )
+        };
         let array = get_attr_expr(&attrs, "array")
             .unwrap_or(Expression::ArrayLiteral { elements: vec![], loc: l.clone() });
-        LoopKind::Array { var, array }
+        LoopKind::Array {
+            var,
+            index_var,
+            array,
+        }
+
+    } else if get_attr_expr(&attrs, "collection").is_some() {
+        // Struct/collection loop — `item` receives each key
+        let item = get_attr(&attrs, "item")
+            .or_else(|| get_attr(&attrs, "index"))
+            .unwrap_or_else(|| "key".to_string());
+        let collection = get_attr_expr(&attrs, "collection").unwrap_or(Expression::StructLiteral {
+            entries: vec![],
+            loc: l.clone(),
+        });
+        LoopKind::Collection { item, collection }
 
     } else if get_attr(&attrs, "query").is_some() {
         let query_name = get_attr(&attrs, "query").unwrap_or_default();
         LoopKind::Query { query_name }
 
     } else if get_attr_expr(&attrs, "condition").is_some() {
-        let cond = get_attr_expr(&attrs, "condition")
-            .unwrap_or(Expression::BoolLiteral { value: false, loc: l.clone() });
+        // CF evaluates condition as an expression each iteration; quoted attr
+        // bodies like `condition="i LT 3"` arrive as StringLiteral and need re-parse.
+        let cond = match get_attr_expr(&attrs, "condition") {
+            Some(Expression::StringLiteral { value, .. }) => crate::parser::parse_expression_str(
+                &value, file,
+            )
+            .unwrap_or(Expression::BoolLiteral {
+                value: false,
+                loc: l.clone(),
+            }),
+            Some(e) => e,
+            None => Expression::BoolLiteral {
+                value: false,
+                loc: l.clone(),
+            },
+        };
         LoopKind::Condition { cond }
 
     } else {
         // Fallback: treat as while(true)
-        LoopKind::Condition { cond: Expression::BoolLiteral { value: true, loc: l.clone() } }
+        LoopKind::Condition {
+            cond: Expression::BoolLiteral {
+                value: true,
+                loc: l.clone(),
+            },
+        }
     };
 
     Statement::Loop { kind, body, loc: l }
@@ -498,7 +611,7 @@ fn lower_cf_function(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     let mut body = Vec::new();
     for stmt in body_stmts {
         match stmt {
-            Statement::Param { name, type_hint, default, required, loc } => {
+            Statement::Param { name, type_hint, default, required, .. } => {
                 args.push(ArgumentDecl { name, type_hint, required, default, hint: None });
             }
             other => body.push(other),
@@ -517,14 +630,28 @@ fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
         .unwrap_or(false);
     let default = get_attr_expr(&attrs, "default");
     // Reuse Param to carry argument info — tag_gen converts these back to ArgumentDecl
-    Statement::Param { name, type_hint, default, required, loc: l }
+    Statement::Param {
+        name,
+        name_expr: None,
+        type_hint,
+        default,
+        required,
+        loc: l,
+    }
 }
 
 fn lower_cf_return(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let value = pair
         .into_inner()
-        .find(|p| p.as_rule() == Rule::expression)
-        .map(|p| lower_expr(p, file));
+        .find(|p| p.as_rule() == Rule::cf_tag_expr_body)
+        .and_then(|p| {
+            let raw = p.as_str().trim();
+            if raw.is_empty() {
+                None
+            } else {
+                crate::parser::parse_expression_str(raw, file)
+            }
+        });
     Statement::Return { value, loc: l }
 }
 
@@ -568,7 +695,14 @@ fn lower_cf_property(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");
     // Reuse Param to carry property info
-    Statement::Param { name, type_hint, default, required: false, loc: l }
+    Statement::Param {
+        name,
+        name_expr: None,
+        type_hint,
+        default,
+        required: false,
+        loc: l,
+    }
 }
 
 fn lower_cf_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -585,7 +719,7 @@ fn lower_cf_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l:
                     file,
                 );
                 let cf_type = get_attr(&attrs, "type").unwrap_or_else(|| "Any".to_string());
-                let var_name = get_attr(&attrs, "name").unwrap_or_else(|| "e".to_string());
+                let var_name = get_attr(&attrs, "name").unwrap_or_else(|| "cfcatch".to_string());
                 let catch_body = child.into_inner()
                     .find(|p| p.as_rule() == Rule::cf_body)
                     .map(|p| lower_body(p, file, diag))
@@ -612,7 +746,15 @@ fn lower_cf_throw(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector,
     let message = get_attr_expr(&attrs, "message");
     let detail = get_attr_expr(&attrs, "detail");
     let error_code = get_attr_expr(&attrs, "errorcode");
-    Statement::Throw { cf_type, message, detail, error_code, loc: l }
+    let extended_info = get_attr_expr(&attrs, "extendedinfo");
+    Statement::Throw {
+        cf_type,
+        message,
+        detail,
+        error_code,
+        extended_info,
+        loc: l,
+    }
 }
 
 fn lower_cf_include(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -903,15 +1045,10 @@ fn lower_cf_script(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
     let stmts = stmts_pair
         .map(|p| crate::parser::script_parser::lower_script_statement_list(p, file, diag))
         .unwrap_or_default();
-    // Return first statement if only one, else wrap in a synthetic block
-    // We use the Output node as a transparent container
     if stmts.len() == 1 {
         stmts.into_iter().next().unwrap()
     } else {
-        // Multiple statements from a cfscript block — wrap in a ComponentDecl placeholder
-        // Actually the right thing: return all stmts; caller merges into template nodes.
-        // For now return the first and emit the rest as individual statements through Expr wrapper.
-        // A better approach: define a Block statement. We'll use Try { body } as a passthrough.
+        // Transparent multi-statement container (no catch/finally → codegen emits body only)
         Statement::Try {
             body: stmts,
             catches: vec![],
@@ -919,4 +1056,221 @@ fn lower_cf_script(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
             loc: l,
         }
     }
+}
+
+fn lower_cf_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let disc = get_attr_expr(&attrs, "expression").unwrap_or_else(|| {
+        get_attr(&attrs, "expression")
+            .map(|s| Expression::StringLiteral {
+                value: s,
+                loc: l.clone(),
+            })
+            .unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            })
+    });
+
+    let mut cases: Vec<(Expression, Vec<Statement>)> = Vec::new();
+    let mut default_body: Option<Vec<Statement>> = None;
+
+    let switch_body = pair
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::cf_switch_body);
+    if let Some(body) = switch_body {
+        for child in body.into_inner() {
+            match child.as_rule() {
+                Rule::cf_case => {
+                    let case_attrs = attrs_of(&child, file);
+                    let delim = get_attr(&case_attrs, "delimiters").unwrap_or_else(|| ",".to_string());
+                    let case_body = child
+                        .into_inner()
+                        .find(|p| p.as_rule() == Rule::cf_body)
+                        .map(|p| lower_body(p, file, diag))
+                        .unwrap_or_default();
+                    let cond = match get_attr_expr(&case_attrs, "value") {
+                        Some(Expression::StringLiteral { value, .. }) => {
+                            switch_case_condition(&disc, &value, &delim, &l)
+                        }
+                        Some(expr) => switch_case_expr_condition(&disc, expr, &l),
+                        None => switch_case_condition(&disc, "", &delim, &l),
+                    };
+                    cases.push((cond, case_body));
+                }
+                Rule::cf_defaultcase => {
+                    default_body = Some(
+                        child
+                            .into_inner()
+                            .find(|p| p.as_rule() == Rule::cf_body)
+                            .map(|p| lower_body(p, file, diag))
+                            .unwrap_or_default(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if cases.is_empty() {
+        return Statement::If {
+            condition: Expression::BoolLiteral {
+                value: false,
+                loc: l.clone(),
+            },
+            consequent: vec![],
+            alternates: vec![],
+            else_body: default_body,
+            loc: l,
+        };
+    }
+
+    let (first_cond, first_body) = cases.remove(0);
+    let alternates = cases
+        .into_iter()
+        .map(|(condition, body)| ElseIf { condition, body })
+        .collect();
+    Statement::If {
+        condition: first_cond,
+        consequent: first_body,
+        alternates,
+        else_body: default_body,
+        loc: l,
+    }
+}
+
+/// Case match when `value` is a dynamic expression (e.g. `value="#target#"`).
+fn switch_case_expr_condition(
+    disc: &Expression,
+    value: Expression,
+    loc: &SourceLocation,
+) -> Expression {
+    Expression::BinaryOp {
+        op: BinaryOperator::Eq,
+        lhs: Box::new(Expression::FunctionCall {
+            name: "LCase".to_string(),
+            args: vec![Argument::Positional(disc.clone())],
+            loc: loc.clone(),
+        }),
+        rhs: Box::new(Expression::FunctionCall {
+            name: "LCase".to_string(),
+            args: vec![Argument::Positional(value)],
+            loc: loc.clone(),
+        }),
+        loc: loc.clone(),
+    }
+}
+
+/// Build a CF-like case match: case-insensitive string equality, with optional
+/// delimiter-separated value lists (`value="a,b"` + `delimiters=","`).
+fn switch_case_condition(
+    disc: &Expression,
+    value_str: &str,
+    delim: &str,
+    loc: &SourceLocation,
+) -> Expression {
+    let parts: Vec<&str> = value_str
+        .split(delim)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let parts = if parts.is_empty() {
+        vec![value_str]
+    } else {
+        parts
+    };
+
+    let make_eq = |v: &str| -> Expression {
+        let lit = Expression::StringLiteral {
+            value: v.to_string(),
+            loc: loc.clone(),
+        };
+        // LCase(disc) EQ LCase(value) — mirrors CF case-insensitive switch matching
+        Expression::BinaryOp {
+            op: BinaryOperator::Eq,
+            lhs: Box::new(Expression::FunctionCall {
+                name: "LCase".to_string(),
+                args: vec![Argument::Positional(disc.clone())],
+                loc: loc.clone(),
+            }),
+            rhs: Box::new(Expression::FunctionCall {
+                name: "LCase".to_string(),
+                args: vec![Argument::Positional(lit)],
+                loc: loc.clone(),
+            }),
+            loc: loc.clone(),
+        }
+    };
+
+    let mut iter = parts.into_iter();
+    let first = make_eq(iter.next().unwrap_or(""));
+    iter.fold(first, |acc, part| Expression::BinaryOp {
+        op: BinaryOperator::Or,
+        lhs: Box::new(acc),
+        rhs: Box::new(make_eq(part)),
+        loc: loc.clone(),
+    })
+}
+
+fn lower_cf_savecontent(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let variable = get_attr_expr(&attrs, "variable").unwrap_or_else(|| {
+        Expression::StringLiteral {
+            value: get_attr(&attrs, "variable").unwrap_or_else(|| "cfsavecontent".to_string()),
+            loc: l.clone(),
+        }
+    });
+    let body = pair
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::cf_body)
+        .map(|p| lower_body_as_template(p, file, diag))
+        .unwrap_or_default();
+    Statement::SaveContent {
+        variable,
+        body,
+        loc: l,
+    }
+}
+
+fn lower_cf_silent(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let body = pair
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::cf_body)
+        .map(|p| lower_body_as_template(p, file, diag))
+        .unwrap_or_default();
+    Statement::Silent { body, loc: l }
+}
+
+fn lower_cf_setting(
+    pair: Pair<Rule>,
+    file: &str,
+    _diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let parse_bool = |name: &str| {
+        get_attr(&attrs, name).map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+    };
+    Statement::Setting {
+        enable_cfoutput_only: parse_bool("enablecfoutputonly"),
+        show_debug_output: parse_bool("showdebugoutput"),
+        request_timeout: get_attr_expr(&attrs, "requesttimeout"),
+        loc: l,
+    }
+}
+
+fn lower_cf_exit(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let method = get_attr(&attrs, "method");
+    Statement::Exit { method, loc: l }
 }

@@ -46,10 +46,12 @@ pub fn map_scope(
     diag: &mut DiagnosticCollector,
 ) -> String {
     match scope.to_lowercase().as_str() {
-        // These all resolve to a plain local/page variable
-        "" | "variables" | "local" | "arguments" => {
-            format!("${}", name)
-        }
+        // Page/variables scope is a real array so structKeyExists(variables, ...) works.
+        // Identifiers are lowercased to mirror CF case-insensitive lookup.
+        "" => format!("${}", name.to_lowercase()),
+        "variables" => format!("$GLOBALS['variables']['{}']", name.to_lowercase()),
+        "local" => format!("$local['{}']", name.to_lowercase()),
+        "arguments" => format!("$arguments['{}']", name.to_lowercase()),
 
         "url" => format!("$_GET['{}']", name),
         "form" => format!("$_POST['{}']", name),
@@ -130,7 +132,7 @@ mod tests {
 
     #[test]
     fn variables_scope() {
-        assert_eq!(map("variables", "x"), "$x");
+        assert_eq!(map("variables", "x"), "$GLOBALS['variables']['x']");
     }
 
     #[test]

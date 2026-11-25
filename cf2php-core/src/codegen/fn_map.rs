@@ -7,40 +7,67 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
     let result = match upper.as_str() {
         // ─── Array Functions ──────────────────────────────────────────────────
         "ARRAYNEW" => {
-            // ArrayNew(1) → [] (n-dimensional beyond 1 is a stub)
+            // ArrayNew(1) → ArrayObject list (n-dimensional beyond 1 is a stub)
             if args.get(0).map(|a| a.trim()) == Some("1") {
-                "[]".to_string()
+                "new \\ArrayObject([])".to_string()
             } else {
-                format!("/* ArrayNew({}) stub */ []", args.join(", "))
+                format!("/* ArrayNew({}) stub */ new \\ArrayObject([])", args.join(", "))
             }
         }
-        "ARRAYAPPEND" => format!("array_push({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYAPPEND" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_array_append({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_array_append({}, {})", get(args, 0), get(args, 1))
+            }
+        }
         "ARRAYPREPEND" => format!("array_unshift({}, {})", get(args, 0), get(args, 1)),
         "ARRAYLEN" | "ARRAYLENGTH" => format!("count({})", get(args, 0)),
         "ARRAYISEMPTY" => format!("empty({})", get(args, 0)),
         "ARRAYDELETEAT" => {
-            // ArrayDeleteAt(a, i) → array_splice($a, $i-1, 1)
             format!("array_splice({}, {} - 1, 1)", get(args, 0), get(args, 1))
         }
-        "ARRAYFIND" => format!("array_search({}, {})", get(args, 1), get(args, 0)),
+        "ARRAYDELETE" => format!("__cf_array_delete({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYDELETENOCASE" => {
+            format!("__cf_array_delete({}, {}, true)", get(args, 0), get(args, 1))
+        }
+        "ARRAYFIND" => format!(
+            "((($__i = array_search({}, {}, true)) === false) ? 0 : $__i + 1)",
+            get(args, 1),
+            get(args, 0)
+        ),
         "ARRAYFINDNOCASE" => {
             format!(
-                "/* ArrayFindNoCase stub */ array_search(strtolower({}), array_map('strtolower', {}))",
+                "((($__i = array_search(strtolower({}), array_map('strtolower', {}))) === false) ? 0 : $__i + 1)",
                 get(args, 1),
                 get(args, 0)
             )
         }
         "ARRAYSORT" => {
-            format!(
-                "/* ArraySort({}, {}, {}) stub — use usort() */ {}",
-                get(args, 0),
-                get(args, 1),
-                get(args, 2),
-                get(args, 0)
-            )
+            if args.len() > 2 {
+                format!(
+                    "__cf_array_sort({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() > 1 {
+                format!("__cf_array_sort({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("__cf_array_sort({})", get(args, 0))
+            }
         }
         "ARRAYTOLIST" => {
-            let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
+            let delim = if args.len() > 1 {
+                get(args, 1)
+            } else {
+                "\",\"".to_string()
+            };
             format!("implode({}, {})", delim, get(args, 0))
         }
         "ARRAYINSERTAT" => {
@@ -51,14 +78,58 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 get(args, 2)
             )
         }
-        "ARRAYSLICE" => format!("array_slice({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
-        "ARRAYCONTAINS" => format!("in_array({}, {})", get(args, 1), get(args, 0)),
-        "ARRAYCLEAR" => format!("{} = []", get(args, 0)),
-        "ARRAYAVG" => format!("(array_sum({}) / count({}))", get(args, 0), get(args, 0)),
-        "ARRAYSUM" => format!("array_sum({})", get(args, 0)),
-        "ARRAYMIN" => format!("min({})", get(args, 0)),
-        "ARRAYMAX" => format!("max({})", get(args, 0)),
-        "ARRAYREVERSE" => format!("array_reverse({})", get(args, 0)),
+        "ARRAYSLICE" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_array_slice({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_array_slice({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "ARRAYCONTAINS" => format!(
+            "in_array({}, __cf_as_array({}), true)",
+            get(args, 1),
+            get(args, 0)
+        ),
+        "ARRAYCONTAINSNOCASE" => {
+            format!("__cf_array_contains_nocase({}, {})", get(args, 0), get(args, 1))
+        }
+        "ARRAYCLEAR" => format!("{} = new \\ArrayObject([])", get(args, 0)),
+        "ARRAYAVG" => format!(
+            "(array_sum(__cf_as_array({0})) / count({0}))",
+            get(args, 0)
+        ),
+        "ARRAYSUM" => format!("array_sum(__cf_as_array({}))", get(args, 0)),
+        "ARRAYMIN" => format!("min(__cf_as_array({}))", get(args, 0)),
+        "ARRAYMAX" => format!("max(__cf_as_array({}))", get(args, 0)),
+        "ARRAYREVERSE" => format!(
+            "new \\ArrayObject(array_reverse(__cf_as_array({})))",
+            get(args, 0)
+        ),
+        "ARRAYRESIZE" => format!("__cf_array_resize({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYSET" => {
+            // ArraySet(array, start, end, value) — inclusive 1-based range
+            format!(
+                "__cf_array_set({}, {}, {}, {})",
+                get(args, 0),
+                get(args, 1),
+                get(args, 2),
+                get(args, 3)
+            )
+        }
+        "ARRAYSWAP" => {
+            format!(
+                "__cf_array_swap({}, {}, {})",
+                get(args, 0),
+                get(args, 1),
+                get(args, 2)
+            )
+        }
+        "ARRAYEACH" => format!("__cf_array_each({}, {})", get(args, 0), get(args, 1)),
 
         // ─── String Functions ─────────────────────────────────────────────────
         "LEN" | "LENGTH" => format!("strlen({})", get(args, 0)),
@@ -71,34 +142,152 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "TRIM" => format!("trim({})", get(args, 0)),
         "LTRIM" => format!("ltrim({})", get(args, 0)),
         "RTRIM" => format!("rtrim({})", get(args, 0)),
-        "UCASE" => format!("strtoupper({})", get(args, 0)),
-        "LCASE" => format!("strtolower({})", get(args, 0)),
+        "UCASE" => format!("strtoupper(__cf_str({}))", get(args, 0)),
+        "LCASE" => format!("strtolower(__cf_str({}))", get(args, 0)),
         "FIND" => {
-            // Find(sub, str, start) — CF is 1-based, returns 0 if not found
             if args.len() > 2 {
-                format!("(strpos({}, {}, {} - 1) + 1) ?: 0", get(args, 1), get(args, 0), get(args, 2))
+                format!(
+                    "__cf_find({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
             } else {
-                format!("(strpos({}, {}) + 1) ?: 0", get(args, 1), get(args, 0))
+                format!("__cf_find({}, {})", get(args, 0), get(args, 1))
             }
         }
         "FINDNOCASE" => {
             if args.len() > 2 {
-                format!("(stripos({}, {}, {} - 1) + 1) ?: 0", get(args, 1), get(args, 0), get(args, 2))
+                format!(
+                    "__cf_find_nocase({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
             } else {
-                format!("(stripos({}, {}) + 1) ?: 0", get(args, 1), get(args, 0))
+                format!("__cf_find_nocase({}, {})", get(args, 0), get(args, 1))
             }
         }
-        "REPLACE" => format!("str_replace({}, {}, {})", get(args, 1), get(args, 2), get(args, 0)),
-        "REPLACENOCASE" => format!("str_ireplace({}, {}, {})", get(args, 1), get(args, 2), get(args, 0)),
-        "REPLACELIST" => format!("strtr({}, {})", get(args, 0), get(args, 1)),
-        "REFIND" | "REFINDNOCASE" => {
-            let flags = if upper == "REFINDNOCASE" { "i" } else { "" };
-            format!("preg_match('/' . {} . '/{}', {})", get(args, 0), flags, get(args, 1))
+        "FINDONEOF" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_find_oneof({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_find_oneof({}, {})", get(args, 0), get(args, 1))
+            }
         }
-        "REREPLACE" | "REREPLACENOCASE" => {
-            let flags = if upper == "REREPLACENOCASE" { "i" } else { "" };
-            format!("preg_replace('/' . {} . '/{}', {}, {})", get(args, 0), flags, get(args, 1), get(args, 2))
+        "REPLACE" => {
+            if args.len() > 3 {
+                format!(
+                    "__cf_replace({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else {
+                format!(
+                    "__cf_replace({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            }
         }
+        "REPLACENOCASE" => {
+            if args.len() > 3 {
+                format!(
+                    "__cf_replace_nocase({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else {
+                format!(
+                    "__cf_replace_nocase({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            }
+        }
+        "REPLACELIST" => {
+            format!(
+                "__cf_replace_list({}, {}, {})",
+                get(args, 0),
+                get(args, 1),
+                get(args, 2)
+            )
+        }
+        "REFIND" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_refind({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_refind({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "REFINDNOCASE" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_refind({}, {}, {}, true)",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_refind({}, {}, 1, true)", get(args, 0), get(args, 1))
+            }
+        }
+        "REREPLACE" => {
+            if args.len() > 3 {
+                format!(
+                    "__cf_rereplace({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else {
+                format!(
+                    "__cf_rereplace({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            }
+        }
+        "REREPLACENOCASE" => {
+            if args.len() > 3 {
+                format!(
+                    "__cf_rereplace({}, {}, {}, {}, true)",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else {
+                format!(
+                    "__cf_rereplace({}, {}, {}, 'all', true)",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            }
+        }
+        "REMATCH" => format!("__cf_rematch({}, {})", get(args, 0), get(args, 1)),
+        "REMATCHNOCASE" => format!("__cf_rematch({}, {}, true)", get(args, 0), get(args, 1)),
+        "SPANEXCLUDING" => format!("__cf_span_excluding({}, {})", get(args, 0), get(args, 1)),
+        "SPANINCLUDING" => format!("__cf_span_including({}, {})", get(args, 0), get(args, 1)),
         "REVERSE" => format!("strrev({})", get(args, 0)),
         "REPEATSTRING" => format!("str_repeat({}, {})", get(args, 0), get(args, 1)),
         "STRIPCR" => format!("str_replace(\"\\r\", \"\", {})", get(args, 0)),
@@ -113,7 +302,35 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "WRAP" => format!("wordwrap({}, {}, PHP_EOL, true)", get(args, 0), get(args, 1)),
         "TOSTRING" | "CSTR" => format!("strval({})", get(args, 0)),
         "STRINGLEN" => format!("strlen({})", get(args, 0)),
-        "NUMBERFORMAT" => format!("number_format({}) /* mask stub */", get(args, 0)),
+        "NUMBERFORMAT" => {
+            if args.len() > 1 {
+                format!("__cf_number_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("__cf_number_format({})", get(args, 0))
+            }
+        }
+        "PRECISIONEVALUATE" => format!("__cf_precision_evaluate({})", get(args, 0)),
+        "ISVALID" => format!("__cf_is_valid({}, {})", get(args, 0), get(args, 1)),
+        "CREATEUUID" => "strtoupper(sprintf('%04X%04X-%04X-%04X-%04X-%04X%04X%04X', random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0x0fff) | 0x4000, random_int(0, 0x3fff) | 0x8000, random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff)))".to_string(),
+        "BINARYENCODE" => {
+            let enc = get(args, 1).to_lowercase();
+            if enc.contains("hex") {
+                format!("bin2hex({})", get(args, 0))
+            } else {
+                format!("base64_encode({})", get(args, 0))
+            }
+        }
+        "BINARYDECODE" => {
+            let enc = get(args, 1).to_lowercase();
+            if enc.contains("hex") {
+                format!("hex2bin({})", get(args, 0))
+            } else {
+                format!("base64_decode({})", get(args, 0))
+            }
+        }
+        "ISBINARY" => format!("is_string({})", get(args, 0)),
+        "CHARSETENCODE" => format!("{}", get(args, 0)),
+        "CHARSETDECODE" => format!("{}", get(args, 0)),
         "DOLLARFORMAT" => format!("'$' . number_format({}, 2)", get(args, 0)),
         "DECIMALFORMAT" => format!("number_format({}, 2)", get(args, 0)),
         "FORMATBASEN" => format!("base_convert({}, 10, {})", get(args, 0), get(args, 1)),
@@ -131,7 +348,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("round({})", get(args, 0))
             }
         }
-        "INT" | "FIX" => format!("intval({})", get(args, 0)),
+        // CF Int() floors; Fix() truncates toward zero
+        "INT" => format!("(int)floor({})", get(args, 0)),
+        "FIX" => format!("(int)({})", get(args, 0)),
         "SQR" | "SQRT" => format!("sqrt({})", get(args, 0)),
         "LOG" => format!("log({})", get(args, 0)),
         "LOG10" => format!("log10({})", get(args, 0)),
@@ -163,19 +382,48 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "NOW" => "new \\DateTime()".to_string(),
         "DATE" => "date('Y-m-d')".to_string(),
         "TIME" => "date('H:i:s')".to_string(),
-        "YEAR" => format!("(int)(new \\DateTime({}))->format('Y')", get(args, 0)),
-        "MONTH" => format!("(int)(new \\DateTime({}))->format('m')", get(args, 0)),
-        "DAY" => format!("(int)(new \\DateTime({}))->format('d')", get(args, 0)),
-        "HOUR" => format!("(int)(new \\DateTime({}))->format('H')", get(args, 0)),
-        "MINUTE" => format!("(int)(new \\DateTime({}))->format('i')", get(args, 0)),
-        "SECOND" => format!("(int)(new \\DateTime({}))->format('s')", get(args, 0)),
-        "DATEADD" => format!("/* DateAdd stub */ date_add(new \\DateTime({}), new \\DateInterval('P1D'))", get(args, 2)),
-        "DATEDIFF" => format!("/* DateDiff stub */ (new \\DateTime({}))->diff(new \\DateTime({}))", get(args, 1), get(args, 2)),
-        "DATEFORMAT" => format!("/* DateFormat mask stub */ (new \\DateTime({}))->format('Y-m-d')", get(args, 0)),
-        "TIMEFORMAT" => format!("/* TimeFormat mask stub */ (new \\DateTime({}))->format('H:i:s')", get(args, 0)),
-        "ISDATE" => format!("/* IsDate stub */ (strtotime({}) !== false)", get(args, 0)),
-        "PARSEDATETIME" | "CREATEDATETIME" => format!("new \\DateTime({})", get(args, 0)),
-        "CREATEDATE" => format!("new \\DateTime('{}-{}-{}')", get(args, 0), get(args, 1), get(args, 2)),
+        "YEAR" => format!("(int)__cf_dt({})->format('Y')", get(args, 0)),
+        "MONTH" => format!("(int)__cf_dt({})->format('m')", get(args, 0)),
+        "DAY" => format!("(int)__cf_dt({})->format('d')", get(args, 0)),
+        "HOUR" => format!("(int)__cf_dt({})->format('H')", get(args, 0)),
+        "MINUTE" => format!("(int)__cf_dt({})->format('i')", get(args, 0)),
+        "SECOND" => format!("(int)__cf_dt({})->format('s')", get(args, 0)),
+        "DAYSINMONTH" => format!("(int)__cf_dt({})->format('t')", get(args, 0)),
+        "DATEADD" => format!("__cf_date_add({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
+        "DATEDIFF" => format!("__cf_date_diff({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
+        "DATEFORMAT" => {
+            if args.len() > 1 {
+                format!("__cf_date_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("__cf_date_format({})", get(args, 0))
+            }
+        }
+        "TIMEFORMAT" => format!("__cf_dt({})->format('H:i:s')", get(args, 0)),
+        "ISDATE" => format!("__cf_is_date({})", get(args, 0)),
+        "PARSEDATETIME" => format!("__cf_dt({})", get(args, 0)),
+        "CREATEDATETIME" => {
+            if args.len() >= 6 {
+                format!(
+                    "(new \\DateTime(sprintf('%04d-%02d-%02d %02d:%02d:%02d', {}, {}, {}, {}, {}, {})))",
+                    get(args, 0), get(args, 1), get(args, 2), get(args, 3), get(args, 4), get(args, 5)
+                )
+            } else {
+                format!("__cf_dt({})", get(args, 0))
+            }
+        }
+        "CREATEDATE" => format!(
+            "(new \\DateTime(sprintf('%04d-%02d-%02d', {}, {}, {})))",
+            get(args, 0), get(args, 1), get(args, 2)
+        ),
+        "JAVACAST" => {
+            // javacast("null", "") → null; other types fall through as value
+            let ty = get(args, 0);
+            if ty.contains("null") {
+                "null".to_string()
+            } else {
+                get(args, 1)
+            }
+        }
         "CREATETIMESPAN" => {
             // CreateTimeSpan(days, hours, minutes, seconds) → seconds
             format!(
@@ -199,12 +447,128 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             format!("explode({}, {})[{} - 1]", delim, get(args, 0), get(args, 1))
         }
         "LISTFIND" => {
-            let delim = if args.len() > 2 { get(args, 2) } else { "\",\"".to_string() };
-            format!("(array_search({}, explode({}, {})) + 1) ?: 0", get(args, 1), delim, get(args, 0))
+            if args.len() > 2 {
+                format!(
+                    "__cf_list_find({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_list_find({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTFINDNOCASE" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_list_find({}, {}, {}, true)",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "__cf_list_find({}, {}, ',', true)",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "LISTCONTAINS" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_list_contains({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_list_contains({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTPREPEND" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_list_prepend({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_list_prepend({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTSETAT" => {
+            if args.len() > 3 {
+                format!(
+                    "__cf_list_set_at({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else {
+                format!(
+                    "__cf_list_set_at({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            }
+        }
+        "LISTQUALIFY" => {
+            if args.len() > 2 {
+                format!(
+                    "__cf_list_qualify({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("__cf_list_qualify({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTSORT" => {
+            if args.len() > 3 {
+                format!(
+                    "__cf_list_sort({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() > 2 {
+                format!(
+                    "__cf_list_sort({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() > 1 {
+                format!("__cf_list_sort({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("__cf_list_sort({})", get(args, 0))
+            }
         }
         "LISTTOARRAY" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
-            format!("explode({}, {})", delim, get(args, 0))
+            // Third arg includeEmptyFields: default false in CF (skip empties)
+            if args.len() > 2 {
+                format!(
+                    "(({}) ? explode({}, {}) : array_values(array_filter(explode({}, {}), function($__p) {{ return $__p !== ''; }})))",
+                    get(args, 2),
+                    delim,
+                    get(args, 0),
+                    delim,
+                    get(args, 0)
+                )
+            } else {
+                format!(
+                    "array_values(array_filter(explode({}, {}), function($__p) {{ return $__p !== ''; }}))",
+                    delim,
+                    get(args, 0)
+                )
+            }
         }
         "LISTFIRST" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
@@ -219,7 +583,22 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             format!("implode({1}, array_slice(explode({1}, {0}), 1))", get(args, 0), delim)
         }
         "LISTCHANGEDELIMS" => {
-            format!("str_replace({}, {}, {})", get(args, 1), get(args, 2), get(args, 0))
+            // ListChangeDelims(list, newDelim [, oldDelim = ","])
+            let old = if args.len() > 2 {
+                get(args, 2)
+            } else {
+                "\",\"".to_string()
+            };
+            format!("str_replace({}, {}, {})", old, get(args, 1), get(args, 0))
+        }
+        "LISTDELETEAT" => {
+            let delim = if args.len() > 2 { get(args, 2) } else { "\",\"".to_string() };
+            format!(
+                "(function($__list, $__pos, $__d) {{ $__a = explode($__d, $__list); array_splice($__a, ((int)$__pos) - 1, 1); return implode($__d, $__a); }})({}, {}, {})",
+                get(args, 0),
+                get(args, 1),
+                delim
+            )
         }
         "LISTREMOVEDUPLICATES" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
@@ -227,11 +606,15 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
 
         // ─── Struct Functions ─────────────────────────────────────────────────
-        "STRUCTNEW" => "[]".to_string(),
+        "STRUCTNEW" => "new \\ArrayObject([])".to_string(),
         "STRUCTINSERT" => format!("{0}[{1}] = {2}", get(args, 0), get(args, 1), get(args, 2)),
-        "STRUCTDELETE" => format!("unset({0}[{1}])", get(args, 0), get(args, 1)),
-        "STRUCTFIND" => format!("{0}[{1}]", get(args, 0), get(args, 1)),
-        "STRUCTKEYEXISTS" | "STRUCTHASKEY" => format!("isset({0}[{1}])", get(args, 0), get(args, 1)),
+        "STRUCTDELETE" => format!("__cf_struct_delete({0}, {1})", get(args, 0), get(args, 1)),
+        "STRUCTFIND" => format!("{0}[__cf_i({1})]", get(args, 0), get(args, 1)),
+        "STRUCTKEYEXISTS" | "STRUCTHASKEY" => format!(
+            "(function($__s, $__k) {{ $__k = is_string($__k) ? strtolower($__k) : $__k; foreach ($__s as $__sk => $__sv) {{ if ((is_string($__sk) && strcasecmp($__sk, (string)$__k) === 0) || $__sk === $__k) return true; }} return false; }})({0}, {1})",
+            get(args, 0),
+            get(args, 1)
+        ),
         "STRUCTKEYLIST" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
             format!("implode({}, array_keys({}))", delim, get(args, 0))
@@ -245,8 +628,11 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "DUPLICATE" => format!("unserialize(serialize({})) /* deep copy */", get(args, 0)),
 
         // ─── Type-Check Functions ─────────────────────────────────────────────
-        "ISARRAY" => format!("is_array({})", get(args, 0)),
-        "ISSTRUCT" => format!("is_array({})", get(args, 0)),
+        "ISARRAY" => format!("__cf_is_list({})", get(args, 0)),
+        "ISSTRUCT" => format!(
+            "((is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass)",
+            get(args, 0)
+        ),
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
         "ISBOOLEAN" => format!("is_bool({}) /* CF boolean stub */", get(args, 0)),
         "ISSIMPLEVALUE" => format!("(!is_array({}) && !is_object({}))", get(args, 0), get(args, 0)),
@@ -259,11 +645,20 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 let var_name = &trimmed[1..trimmed.len() - 1];
                 if var_name.contains('.') {
                     let mut parts = var_name.split('.');
-                    let root = parts.next().unwrap_or("");
-                    let rest: String = parts.map(|p| format!("['{}']", p)).collect();
-                    format!("isset(${}{})", root, rest)
+                    let root = parts.next().unwrap_or("").to_lowercase();
+                    if root == "variables" {
+                        let rest: String = parts
+                            .map(|p| format!("['{}']", p.to_lowercase()))
+                            .collect();
+                        format!("isset($variables{})", rest)
+                    } else {
+                        let rest: String = parts
+                            .map(|p| format!("['{}']", p.to_lowercase()))
+                            .collect();
+                        format!("isset(${}{})", root, rest)
+                    }
                 } else {
-                    format!("isset(${})", var_name)
+                    format!("isset(${})", var_name.to_lowercase())
                 }
             } else {
                 format!("isset(${{{}}})", arg)
@@ -278,7 +673,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 
         // ─── Utility Functions ────────────────────────────────────────────────
         "WRITELOG" => format!("error_log({})", get(args, 0)),
-        "WRITEOUTPUT" => format!("echo {}", get(args, 0)),
+        "WRITEOUTPUT" => format!("__cf_write_output({})", get(args, 0)),
         "SERIALIZEJSON" => format!("json_encode({})", get(args, 0)),
         "DESERIALIZEJSON" => format!("json_decode({}, true)", get(args, 0)),
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
@@ -302,20 +697,12 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 pub fn is_known_unmapped_builtin(name: &str) -> bool {
     matches!(
         name.to_uppercase().as_str(),
-        "SPANEXCLUDING"
-            | "SPANINCLUDING"
-            | "GETTOKEN"
+        "GETTOKEN"
             | "DAYOFWEEK"
             | "DAYOFYEAR"
             | "WEEKOFYEAR"
             | "GETTIMEZONEINFO"
             | "DATEPART"
-            | "LISTPREPEND"
-            | "LISTSETAT"
-            | "LISTDELETEAT"
-            | "LISTFINDNOCASE"
-            | "LISTCONTAINS"
-            | "LISTSORT"
             | "LISTVALUECOUNT"
             | "STRUCTFINDKEY"
             | "STRUCTFINDVALUE"
@@ -334,7 +721,7 @@ mod tests {
     #[test]
     fn array_append() {
         let r = map_function("ArrayAppend", &["$arr".to_string(), "$val".to_string()]);
-        assert_eq!(r, Some("array_push($arr, $val)".to_string()));
+        assert_eq!(r, Some("__cf_array_append($arr, $val)".to_string()));
     }
 
     #[test]

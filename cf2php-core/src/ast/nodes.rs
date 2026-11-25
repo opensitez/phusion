@@ -70,6 +70,10 @@ pub enum UnaryOperator {
     Neg,
     Pos,
     Not,
+    PreIncrement,
+    PreDecrement,
+    PostIncrement,
+    PostDecrement,
 }
 
 // ─── Path Segments & Interpolation ───────────────────────────────────────────
@@ -172,6 +176,12 @@ pub enum Expression {
         args: Vec<Argument>,
         loc: SourceLocation,
     },
+    /// Script anonymous function / closure: `function(a, b) { ... }`
+    Closure {
+        args: Vec<ArgumentDecl>,
+        body: Vec<Statement>,
+        loc: SourceLocation,
+    },
 }
 
 impl Expression {
@@ -193,6 +203,7 @@ impl Expression {
             Expression::Ternary { loc, .. } => loc,
             Expression::Interpolated { loc, .. } => loc,
             Expression::New { loc, .. } => loc,
+            Expression::Closure { loc, .. } => loc,
         }
     }
 }
@@ -213,13 +224,25 @@ pub enum LoopKind {
         delim: Option<Expression>,
     },
     Array {
+        /// Element variable (`item` / legacy `index`).
         var: String,
+        /// Optional one-based position variable when both `index` and `item` are set.
+        index_var: Option<String>,
         array: Expression,
+    },
+    /// `<cfloop collection="#s#" item="key">` — iterates struct/collection keys.
+    Collection {
+        item: String,
+        collection: Expression,
     },
     Query {
         query_name: String,
     },
     Condition {
+        cond: Expression,
+    },
+    /// Script `do { ... } while (cond);`
+    DoWhile {
         cond: Expression,
     },
 }
@@ -337,6 +360,8 @@ pub enum Statement {
     },
     Param {
         name: String,
+        /// When the name attribute is dynamic (e.g. `name="#targetName#"`).
+        name_expr: Option<Expression>,
         type_hint: Option<String>,
         default: Option<Expression>,
         required: bool,
@@ -402,6 +427,7 @@ pub enum Statement {
         message: Option<Expression>,
         detail: Option<Expression>,
         error_code: Option<Expression>,
+        extended_info: Option<Expression>,
         loc: SourceLocation,
     },
     Query {
@@ -542,6 +568,33 @@ pub enum Statement {
         expr: Expression,
         loc: SourceLocation,
     },
+    /// `<cfsavecontent variable="…">…</cfsavecontent>`
+    SaveContent {
+        variable: Expression,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfsilent>…</cfsilent>`
+    Silent {
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfrethrow>` / script `rethrow;`
+    Rethrow {
+        loc: SourceLocation,
+    },
+    /// `<cfexit>` / script `exit;`
+    Exit {
+        method: Option<String>,
+        loc: SourceLocation,
+    },
+    /// `<cfsetting …>` — mostly advisory in PHP
+    Setting {
+        enable_cfoutput_only: Option<bool>,
+        show_debug_output: Option<bool>,
+        request_timeout: Option<Expression>,
+        loc: SourceLocation,
+    },
     UnsupportedTag {
         name: String,
         raw: String,
@@ -590,6 +643,11 @@ impl Statement {
             Statement::Dump { loc, .. } => loc,
             Statement::Flush { loc, .. } => loc,
             Statement::Expr { loc, .. } => loc,
+            Statement::SaveContent { loc, .. } => loc,
+            Statement::Silent { loc, .. } => loc,
+            Statement::Rethrow { loc } => loc,
+            Statement::Exit { loc, .. } => loc,
+            Statement::Setting { loc, .. } => loc,
             Statement::UnsupportedTag { loc, .. } => loc,
             Statement::ErrorNode { loc, .. } => loc,
         }

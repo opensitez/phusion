@@ -51,9 +51,139 @@ fn lower_script_statement(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCol
         Rule::stmt_property => lower_stmt_property(inner, file, l),
         Rule::stmt_include => lower_stmt_include(inner, file, l),
         Rule::stmt_abort => Statement::Abort { status_code: None, message: None, loc: l },
+        Rule::stmt_rethrow => Statement::Rethrow { loc: l },
+        Rule::stmt_exit => {
+            // exit; / exit "loop"; / exit(method=...)
+            let method = inner.into_inner().next().map(|p| {
+                let s = p.as_str().trim().trim_matches('"').trim_matches('\'').to_string();
+                s
+            });
+            Statement::Exit { method, loc: l }
+        }
+        Rule::stmt_script_tag => {
+            // Lower known script-tag forms we can map; rest stay unsupported comments via ErrorNode
+            lower_stmt_script_tag(inner, file, diag, l)
+        }
         _ => Statement::ErrorNode {
             message: format!("Unknown script statement rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
+            loc: l,
+        },
+    }
+}
+
+fn lower_stmt_script_tag(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let raw = pair.as_str().to_string();
+    let mut children: Vec<_> = pair.into_inner().collect();
+    if children.is_empty() {
+        return Statement::ErrorNode {
+            message: "empty script tag".into(),
+            raw,
+            loc: l,
+        };
+    }
+    let kw = children.remove(0).as_str().to_lowercase();
+    let mut attrs: Vec<(String, Option<Expression>)> = Vec::new();
+    let mut body_stmts: Vec<Statement> = Vec::new();
+    let mut body_nodes: Vec<TemplateNode> = Vec::new();
+
+    for child in children {
+        match child.as_rule() {
+            Rule::script_tag_attr => {
+                let mut parts = child.into_inner();
+                let name = parts.next().map(|p| p.as_str().to_string()).unwrap_or_default();
+                let value = parts.next().map(|p| {
+                    if p.as_rule() == Rule::script_tag_attr_value {
+                        let mut inners = p.into_inner();
+                        if let Some(inner) = inners.next() {
+                            lower_expr(inner, file)
+                        } else {
+                            Expression::NullLiteral { loc: l.clone() }
+                        }
+                    } else {
+                        lower_expr(p, file)
+                    }
+                });
+                attrs.push((name, value));
+            }
+            Rule::script_block => {
+                body_stmts = lower_script_block(child, file, diag);
+            }
+            Rule::script_raw_block => {
+                let fallback = child.as_str().to_string();
+                let text = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::script_raw_text)
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or(fallback);
+                body_nodes.push(TemplateNode::HtmlLiteral {
+                    text,
+                    loc: l.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    match kw.as_str() {
+        "savecontent" => {
+            let variable = get_attr_expr(&attrs, "variable").unwrap_or_else(|| {
+                Expression::StringLiteral {
+                    value: get_attr(&attrs, "variable").unwrap_or_else(|| "cfsavecontent".into()),
+                    loc: l.clone(),
+                }
+            });
+            let body = if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                // Script body statements — wrap as script block node
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            };
+            Statement::SaveContent {
+                variable,
+                body,
+                loc: l,
+            }
+        }
+        "silent" => Statement::Silent {
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            loc: l,
+        },
+        "abort" => Statement::Abort {
+            status_code: None,
+            message: None,
+            loc: l,
+        },
+        "exit" => Statement::Exit {
+            method: get_attr(&attrs, "method"),
+            loc: l,
+        },
+        "dump" => {
+            let var = get_attr_expr(&attrs, "var").unwrap_or(Expression::NullLiteral { loc: l.clone() });
+            Statement::Dump {
+                var,
+                label: get_attr_expr(&attrs, "label"),
+                loc: l,
+            }
+        }
+        _ => Statement::UnsupportedTag {
+            name: kw,
+            raw,
             loc: l,
         },
     }
@@ -66,7 +196,7 @@ fn loc_of(pair: &Pair<Rule>, file: &str) -> SourceLocation {
     SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32)
 }
 
-fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Vec<Statement> {
+pub(crate) fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Vec<Statement> {
     match pair.as_rule() {
         Rule::script_body => {
             let inner = pair.into_inner().next().unwrap();
@@ -103,7 +233,12 @@ fn lower_stmt_var(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement 
         .map(|p| lower_expr(p.clone(), file))
         .unwrap_or(Expression::NullLiteral { loc: l.clone() });
     Statement::Set {
-        target: Expression::Variable { scope: None, name, path: vec![], loc: l.clone() },
+        target: Expression::Variable {
+            scope: Some("local".to_string()),
+            name,
+            path: vec![],
+            loc: l.clone(),
+        },
         value,
         loc: l,
     }
@@ -306,7 +441,11 @@ fn lower_stmt_for_in(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     let collection = lower_expr(children[1].clone(), file);
     let body = lower_script_block(children[2].clone(), file, diag);
     Statement::Loop {
-        kind: LoopKind::Array { var, array: collection },
+        kind: LoopKind::Array {
+            var,
+            index_var: None,
+            array: collection,
+        },
         body,
         loc: l,
     }
@@ -324,14 +463,11 @@ fn lower_stmt_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector
 }
 
 fn lower_stmt_do_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // do { } while (cond); — emit as while with body first
-    let mut children: Vec<_> = pair.into_inner().collect();
+    let children: Vec<_> = pair.into_inner().collect();
     let body = lower_script_block(children[0].clone(), file, diag);
     let cond = lower_expr(children[1].clone(), file);
-    // PHP doesn't have a direct "run once then loop" in LoopKind; emit as a Condition loop.
-    // The codegen will emit `while ($cond) { }` — close enough for a first pass.
     Statement::Loop {
-        kind: LoopKind::Condition { cond },
+        kind: LoopKind::DoWhile { cond },
         body,
         loc: l,
     }
@@ -433,7 +569,7 @@ fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
                 }
             }
             Rule::catch_type_script => {
-                let cf_type = children[i].as_str().to_string();
+                let cf_type = children[i].as_str().trim().to_string();
                 let var_name = if i + 1 < children.len() && children[i + 1].as_rule() == Rule::identifier {
                     i += 1;
                     children[i].as_str().to_string()
@@ -475,6 +611,7 @@ fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
         let mut message = None;
         let mut detail = None;
         let mut error_code = None;
+        let mut extended_info = None;
         for (idx, arg) in args.into_iter().enumerate() {
             match arg {
                 Argument::Named { name, value } => match name.to_lowercase().as_str() {
@@ -486,6 +623,7 @@ fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
                     "message" => message = Some(value),
                     "detail" => detail = Some(value),
                     "errorcode" => error_code = Some(value),
+                    "extendedinfo" => extended_info = Some(value),
                     _ => {}
                 },
                 Argument::Positional(value) => {
@@ -495,7 +633,14 @@ fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
                 }
             }
         }
-        return Statement::Throw { cf_type, message, detail, error_code, loc: l };
+        return Statement::Throw {
+            cf_type,
+            message,
+            detail,
+            error_code,
+            extended_info,
+            loc: l,
+        };
     }
 
     let expr = lower_expr(inner, file);
@@ -508,6 +653,7 @@ fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
         message: Some(expr),
         detail: None,
         error_code: None,
+        extended_info: None,
         loc: l,
     }
 }
@@ -515,30 +661,38 @@ fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
 // ─── function / component declarations ───────────────────────────────────────
 
 fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // stmt_function_decl = fn_access_mod? kw_function identifier "(" fn_param_list ")" (":" identifier)? script_block
+    // fn_access_mod* ~ fn_return_type? ~ kw_function ~ identifier
+    // ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ identifier)? ~ fn_script_attr* ~ script_block
     let children: Vec<_> = pair
         .into_inner()
         .filter(|p| p.as_rule() != Rule::kw_function_a)
         .collect();
     let mut idx = 0;
 
-    let access = if children[idx].as_rule() == Rule::fn_access_mod {
-        let a = match children[idx].as_str().to_lowercase().as_str() {
+    let mut access = AccessModifier::Public;
+    while idx < children.len() && children[idx].as_rule() == Rule::fn_access_mod {
+        access = match children[idx].as_str().to_lowercase().as_str() {
             "private" => AccessModifier::Private,
             "protected" => AccessModifier::Protected,
             "remote" => AccessModifier::Remote,
             _ => AccessModifier::Public,
         };
         idx += 1;
-        a
-    } else {
-        AccessModifier::Public
-    };
+    }
 
-    let name = children[idx].as_str().to_string();
+    let mut return_type = None;
+    if idx < children.len() && children[idx].as_rule() == Rule::fn_return_type {
+        return_type = Some(children[idx].as_str().to_string());
+        idx += 1;
+    }
+
+    let name = children
+        .get(idx)
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "anonymous".to_string());
     idx += 1;
 
-    let args = if children[idx].as_rule() == Rule::fn_param_list {
+    let args = if idx < children.len() && children[idx].as_rule() == Rule::fn_param_list {
         let params = lower_fn_param_list(children[idx].clone(), file);
         idx += 1;
         params
@@ -546,22 +700,66 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
         vec![]
     };
 
-    // Optional return type after ":"
-    let return_type = if idx < children.len() && children[idx].as_rule() == Rule::identifier {
-        let rt = children[idx].as_str().to_string();
+    // Optional `: returnType` — appears as a bare identifier before attrs/block
+    if idx < children.len()
+        && children[idx].as_rule() == Rule::identifier
+        && idx + 1 < children.len()
+        && matches!(
+            children[idx + 1].as_rule(),
+            Rule::fn_script_attr | Rule::script_block
+        )
+    {
+        return_type = Some(children[idx].as_str().to_string());
         idx += 1;
-        Some(rt)
+    }
+
+    let mut output = true;
+    while idx < children.len() && children[idx].as_rule() == Rule::fn_script_attr {
+        let mut parts = children[idx].clone().into_inner();
+        let key = parts
+            .next()
+            .map(|p| p.as_str().to_lowercase())
+            .unwrap_or_default();
+        let val_raw = parts.next().map(|p| p.as_str().to_string()).unwrap_or_default();
+        let val = val_raw.to_lowercase();
+        match key.as_str() {
+            "output" => {
+                output = matches!(
+                    val.trim_matches('"').trim_matches('\''),
+                    "true" | "yes" | "1"
+                );
+            }
+            "returntype" => {
+                return_type = Some(
+                    val_raw
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    let body = if idx < children.len() {
+        lower_script_block(children[idx].clone(), file, diag)
     } else {
-        None
+        vec![]
     };
 
-    // script_block is last
-    let body = lower_script_block(children[idx].clone(), file, diag);
-
-    Statement::FunctionDecl { name, access, return_type, output: false, args, body, loc: l }
+    Statement::FunctionDecl {
+        name,
+        access,
+        return_type,
+        output,
+        args,
+        body,
+        loc: l,
+    }
 }
 
-fn lower_fn_param_list(pair: Pair<Rule>, file: &str) -> Vec<ArgumentDecl> {
+pub(crate) fn lower_fn_param_list(pair: Pair<Rule>, file: &str) -> Vec<ArgumentDecl> {
     pair.into_inner()
         .filter(|p| p.as_rule() == Rule::fn_param)
         .map(|p| lower_fn_param(p, file))
@@ -679,7 +877,14 @@ fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
     let required = get_attr(&attrs, "required")
         .map(|v| v.to_lowercase() == "true")
         .unwrap_or(false);
-    Statement::Param { name, type_hint, default, required, loc: l }
+    Statement::Param {
+        name,
+        name_expr: None,
+        type_hint,
+        default,
+        required,
+        loc: l,
+    }
 }
 
 fn lower_stmt_property(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
@@ -690,7 +895,14 @@ fn lower_stmt_property(pair: Pair<Rule>, file: &str, l: SourceLocation) -> State
     let name = get_attr(&attrs, "name").unwrap_or_default();
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");
-    Statement::Param { name, type_hint, default, required: false, loc: l }
+    Statement::Param {
+        name,
+        name_expr: None,
+        type_hint,
+        default,
+        required: false,
+        loc: l,
+    }
 }
 
 fn lower_stmt_include(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {

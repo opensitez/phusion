@@ -13,6 +13,13 @@ use crate::error::TranspileError;
 #[grammar = "cfml.pest"]
 pub(crate) struct CfmlParser;
 
+/// Parse a standalone CFML expression string (e.g. a `condition` attribute body).
+pub fn parse_expression_str(source: &str, file: &str) -> Option<Expression> {
+    let pairs = CfmlParser::parse(Rule::expression, source.trim()).ok()?;
+    let pair = pairs.into_iter().next()?;
+    Some(expr_parser::lower_expr(pair, file))
+}
+
 /// Parse a CFML source string into a `Document` AST.
 ///
 /// Phase 1: Pest PEG parse → CST
@@ -157,5 +164,54 @@ fn lower_template_node(
             text: inner.as_str().to_string(),
             loc,
         },
+    }
+}
+
+
+#[cfg(test)]
+mod grammar_smoke {
+    use super::*;
+    use pest::Parser;
+
+    #[test]
+    fn switch_parses_as_cf_switch() {
+        let src = r#"<cfswitch expression="x">
+  <cfcase value="1"><cfset y = 1></cfcase>
+</cfswitch>"#;
+        let mut pairs = CfmlParser::parse(Rule::document, src).expect("parse");
+        let doc = pairs.next().unwrap();
+        let mut found = None;
+        fn walk(pair: pest::iterators::Pair<Rule>, found: &mut Option<Rule>) {
+            if pair.as_rule() == Rule::cf_switch || pair.as_rule() == Rule::cf_unknown_tag {
+                *found = Some(pair.as_rule());
+                return;
+            }
+            for c in pair.into_inner() {
+                walk(c, found);
+                if found.is_some() { return; }
+            }
+        }
+        walk(doc, &mut found);
+        assert_eq!(found, Some(Rule::cf_switch), "expected cf_switch, got {:?}", found);
+    }
+
+    #[test]
+    fn savecontent_parses() {
+        let src = r#"<cfsavecontent variable="c">hi</cfsavecontent>"#;
+        let mut pairs = CfmlParser::parse(Rule::document, src).expect("parse");
+        let doc = pairs.next().unwrap();
+        let mut found = None;
+        fn walk(pair: pest::iterators::Pair<Rule>, found: &mut Option<Rule>) {
+            if matches!(pair.as_rule(), Rule::cf_savecontent | Rule::cf_unknown_tag) {
+                *found = Some(pair.as_rule());
+                return;
+            }
+            for c in pair.into_inner() {
+                walk(c, found);
+                if found.is_some() { return; }
+            }
+        }
+        walk(doc, &mut found);
+        assert_eq!(found, Some(Rule::cf_savecontent), "got {:?}", found);
     }
 }

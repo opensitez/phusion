@@ -37,8 +37,9 @@ pub fn lower_expr(pair: Pair<Rule>, file: &str) -> Expression {
         Rule::function_call => lower_function_call(pair, file),
         Rule::new_expression => lower_new(pair, file),
         Rule::variable => lower_variable(pair, file),
-        Rule::anon_function | Rule::arrow_function | Rule::odbc_date_literal => {
-            // Parsed; dedicated AST lowering can refine later.
+        Rule::anon_function => lower_anon_function(pair, file),
+        Rule::arrow_function | Rule::odbc_date_literal => {
+            // Arrow / ODBC: refine later; keep parse from failing hard.
             let mut inner = pair.into_inner();
             if let Some(child) = inner.next() {
                 lower_expr(child, file)
@@ -229,6 +230,19 @@ fn lower_not(pair: Pair<Rule>, file: &str) -> Expression {
 fn lower_unary(pair: Pair<Rule>, file: &str) -> Expression {
     let l = loc(&pair, file);
     let mut children: Vec<Pair<Rule>> = pair.into_inner().collect();
+    if children.len() >= 2 && children[0].as_rule() == Rule::inc_dec_op {
+        let op = if children[0].as_str().trim() == "--" {
+            UnaryOperator::PreDecrement
+        } else {
+            UnaryOperator::PreIncrement
+        };
+        let operand = lower_expr(children.remove(1), file);
+        return Expression::UnaryOp {
+            op,
+            expr: Box::new(operand),
+            loc: l,
+        };
+    }
     if children.len() >= 2 && children[0].as_rule() == Rule::sign_op {
         let op = if children[0].as_str().trim() == "-" {
             UnaryOperator::Neg
@@ -310,6 +324,57 @@ fn apply_postfix(base: Expression, op: Pair<Rule>, file: &str, l: SourceLocation
                 object: Box::new(base),
                 method,
                 args,
+                loc: l,
+            }
+        }
+        Rule::postfix_inc_dec => {
+            let op = if op.as_str().trim() == "--" {
+                UnaryOperator::PostDecrement
+            } else {
+                UnaryOperator::PostIncrement
+            };
+            Expression::UnaryOp {
+                op,
+                expr: Box::new(base),
+                loc: l,
+            }
+        }
+        Rule::safe_field_access => {
+            let field = op.into_inner().next().unwrap().as_str().to_string();
+            // Lower to: is_null(base) ? null : base[field]
+            Expression::Ternary {
+                cond: Box::new(Expression::FunctionCall {
+                    name: "IsNull".to_string(),
+                    args: vec![Argument::Positional(base.clone())],
+                    loc: l.clone(),
+                }),
+                then_expr: Box::new(Expression::NullLiteral { loc: l.clone() }),
+                else_expr: Box::new(Expression::FieldAccess {
+                    object: Box::new(base),
+                    field,
+                    loc: l.clone(),
+                }),
+                loc: l,
+            }
+        }
+        Rule::safe_method_call => {
+            let mut inner = op.into_inner();
+            let method = inner.next().unwrap().as_str().to_string();
+            let args_pair = inner.next().unwrap();
+            let args = lower_arg_list(args_pair, file);
+            Expression::Ternary {
+                cond: Box::new(Expression::FunctionCall {
+                    name: "IsNull".to_string(),
+                    args: vec![Argument::Positional(base.clone())],
+                    loc: l.clone(),
+                }),
+                then_expr: Box::new(Expression::NullLiteral { loc: l.clone() }),
+                else_expr: Box::new(Expression::MethodCall {
+                    object: Box::new(base),
+                    method,
+                    args,
+                    loc: l.clone(),
+                }),
                 loc: l,
             }
         }
@@ -763,4 +828,25 @@ pub fn lower_interpolated_text(
     let raw = pair.as_str().to_string();
     let base = pair.as_span().start();
     lower_interpolated_text_with_span(pair, &raw, base, file, diag)
+}
+
+/// `function(a, b) { ... }` expression form.
+fn lower_anon_function(pair: Pair<Rule>, file: &str) -> Expression {
+    let l = loc(&pair, file);
+    let children: Vec<_> = pair.into_inner().collect();
+    let mut args = Vec::new();
+    let mut body = Vec::new();
+    let mut diag = DiagnosticCollector::new();
+    for child in children {
+        match child.as_rule() {
+            Rule::fn_param_list => {
+                args = crate::parser::script_parser::lower_fn_param_list(child, file);
+            }
+            Rule::script_block => {
+                body = crate::parser::script_parser::lower_script_block(child, file, &mut diag);
+            }
+            _ => {}
+        }
+    }
+    Expression::Closure { args, body, loc: l }
 }

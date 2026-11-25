@@ -196,14 +196,19 @@ cf_custom_tag = { "<" ~ custom_tag_qname ~ attribute_list ~ (
 // Output & Variable Tags
 cf_output = { ^"<cfoutput" ~ attribute_list ~ ">" ~ interpolated_text ~ ^"</cfoutput>" }
 cf_set_lhs = { scoped_name ~ ("[" ~ expression ~ "]" | "." ~ identifier)* }
-cf_set     = { ^"<cfset" ~ (cf_set_lhs ~ "=" ~ expression | expression) ~ (^"</cfset>" | "/>" | ">") }
+// Raw body so a closing `>` is not consumed as a compare operator (PEG greed).
+cf_set_body = @{ (string_literal_dq | string_literal_sq | (!(">" | "/>" | "</cfset>") ~ ANY))* }
+cf_set     = { ^"<cfset" ~ cf_set_body ~ (^"</cfset>" | "/>" | ">") }
 cf_param   = { ^"<cfparam" ~ attribute_list ~ (^"</cfparam>" | "/>" | ">") }
+
+// Tag expression bodies stop at `>` (use GT/LT words for comparisons in tags).
+cf_tag_expr_body = @{ (string_literal_dq | string_literal_sq | (!">" ~ ANY))* }
 
 // Control Flow Tags
 cf_body    = { template_node* }
-cf_if      = { ^"<cfif"      ~ expression ~ ">" ~ cf_body
+cf_if      = { ^"<cfif"      ~ cf_tag_expr_body ~ ">" ~ cf_body
                ~ cf_elseif* ~ cf_else? ~ ^"</cfif>" }
-cf_elseif  = { ^"<cfelseif"  ~ expression ~ ">" ~ cf_body }
+cf_elseif  = { ^"<cfelseif"  ~ cf_tag_expr_body ~ ">" ~ cf_body }
 cf_else    = { ^"<cfelse" ~ ("/>" | ">") ~ cf_body }
 
 cf_switch       = { ^"<cfswitch" ~ attribute_list ~ ">" ~ cf_switch_body ~ ^"</cfswitch>" }
@@ -219,7 +224,7 @@ cf_continue = { ^"<cfcontinue" ~ ("/>" | ">") }
 // Function & Component Tags
 cf_function  = { ^"<cffunction"  ~ attribute_list ~ ">" ~ cf_body ~ ^"</cffunction>" }
 cf_argument  = { ^"<cfargument"  ~ attribute_list ~ (^"</cfargument>" | "/>" | ">") }
-cf_return    = { ^"<cfreturn"    ~ expression? ~ (^"</cfreturn>"   | "/>" | ">") }
+cf_return    = { ^"<cfreturn"    ~ cf_tag_expr_body? ~ (^"</cfreturn>"   | "/>" | ">") }
 cf_component = { ^"<cfcomponent" ~ attribute_list ~ ">" ~ cf_body ~ ^"</cfcomponent>" }
 cf_property  = { ^"<cfproperty"  ~ attribute_list ~ (^"</cfproperty>" | "/>" | ">") }
 cf_interface = { ^"<cfinterface" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfinterface>" | "/>") }
@@ -229,7 +234,7 @@ cf_try     = { ^"<cftry"     ~ ">" ~ cf_body ~ cf_catch* ~ cf_finally? ~ ^"</cft
 cf_catch   = { ^"<cfcatch"   ~ attribute_list ~ ">" ~ cf_body ~ ^"</cfcatch>" }
 cf_finally = { ^"<cffinally" ~ ">" ~ cf_body ~ ^"</cffinally>" }
 cf_throw   = { ^"<cfthrow"   ~ attribute_list ~ (^"</cfthrow>" | "/>" | ">") }
-cf_rethrow = { ^"<cfrethrow" ~ ("/>" | ">" | ^"</cfrethrow>") }
+cf_rethrow = { ^"<cfrethrow" ~ attribute_list ~ ("/>" | ">" ~ (^"</cfrethrow>")?) }
 
 // Include & Invocation Tags
 cf_include        = { ^"<cfinclude"        ~ attribute_list ~ (^"</cfinclude>" | "/>" | ">") }

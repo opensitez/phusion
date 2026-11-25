@@ -100,8 +100,11 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                     }
                 }
                 LoopKind::Array { array, .. } => v.visit_expression(array),
+                LoopKind::Collection { collection, .. } => v.visit_expression(collection),
                 LoopKind::Query { .. } => {}
-                LoopKind::Condition { cond } => v.visit_expression(cond),
+                LoopKind::Condition { cond } | LoopKind::DoWhile { cond } => {
+                    v.visit_expression(cond)
+                }
             }
             for s in body {
                 v.visit_statement(s);
@@ -157,11 +160,23 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 }
             }
         }
-        Statement::Throw { message, detail, .. } => {
+        Statement::Throw {
+            message,
+            detail,
+            error_code,
+            extended_info,
+            ..
+        } => {
             if let Some(e) = message {
                 v.visit_expression(e);
             }
             if let Some(e) = detail {
+                v.visit_expression(e);
+            }
+            if let Some(e) = error_code {
+                v.visit_expression(e);
+            }
+            if let Some(e) = extended_info {
                 v.visit_expression(e);
             }
         }
@@ -296,6 +311,11 @@ pub fn walk_expression<V: Visitor + ?Sized>(v: &mut V, expr: &Expression) {
                 if let PathSegment::Index(e) = seg {
                     v.visit_expression(e);
                 }
+            }
+        }
+        Expression::Closure { body, .. } => {
+            for s in body {
+                v.visit_statement(s);
             }
         }
         _ => {}
