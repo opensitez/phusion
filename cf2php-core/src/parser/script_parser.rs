@@ -114,6 +114,8 @@ fn lower_procparam_from_script_attrs(
             .map(|v| v.to_lowercase() == "true")
             .unwrap_or(false),
         db_varname: get_attr(attrs, "dbvarname"),
+        max_length: get_attr_expr(attrs, "maxlength"),
+        scale: get_attr_expr(attrs, "scale"),
         loc: l,
     }
 }
@@ -153,6 +155,12 @@ fn lower_storedproc_script_body(
         }
         let l = loc_of(&inner, file);
         let mut children: Vec<_> = inner.into_inner().collect();
+        if matches!(
+            children.first().map(|c| c.as_rule()),
+            Some(Rule::stmt_script_tag_query | Rule::stmt_script_tag_other)
+        ) {
+            children = children.remove(0).into_inner().collect();
+        }
         if children.is_empty() {
             continue;
         }

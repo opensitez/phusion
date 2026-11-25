@@ -966,6 +966,8 @@ fn lower_cf_storedproc(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollec
                                     .map(|v| v.to_lowercase() == "true")
                                     .unwrap_or(false),
                                 db_varname: get_attr(&pa, "dbvarname"),
+                                max_length: get_attr_expr(&pa, "maxlength"),
+                                scale: get_attr_expr(&pa, "scale"),
                                 loc: pl,
                             });
                         }

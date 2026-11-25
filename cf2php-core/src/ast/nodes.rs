@@ -289,6 +289,8 @@ pub struct ProcParamNode {
     pub cf_sql_type: String,
     pub null: bool,
     pub db_varname: Option<String>,
+    pub max_length: Option<Expression>,
+    pub scale: Option<Expression>,
     pub loc: SourceLocation,
 }
 

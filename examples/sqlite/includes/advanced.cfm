@@ -42,6 +42,31 @@
   <cfthrow message="Expected maxrows=2, got #queryRecordCount(limited)#">
 </cfif>
 
+<!--- cachedWithin: second hit should report result.cached=true --->
+<cfquery name="cachedQ" datasource="demo" result="cacheMeta1" cachedwithin="#CreateTimeSpan(0,0,5,0)#">
+  SELECT sku FROM products WHERE sku = <cfqueryparam value="SKU-MUG" cfsqltype="cf_sql_varchar">
+</cfquery>
+<cfquery name="cachedQ2" datasource="demo" result="cacheMeta2" cachedwithin="#CreateTimeSpan(0,0,5,0)#">
+  SELECT sku FROM products WHERE sku = <cfqueryparam value="SKU-MUG" cfsqltype="cf_sql_varchar">
+</cfquery>
+<cfif cacheMeta2.cached NEQ true AND cacheMeta2.cached NEQ "true" AND cacheMeta2.cached NEQ 1>
+  <cfthrow message="Expected second cachedWithin query to hit cache">
+</cfif>
+<cfoutput>query cache ok cached=#cacheMeta2.cached##chr(10)#</cfoutput>
+
+<!--- Multi-statement batch: CF keeps the first result set (driver permitting). --->
+<cfquery name="batchFirst" datasource="demo" result="batchMeta">
+  SELECT sku AS first_col FROM products WHERE sku = 'SKU-TEA';
+  SELECT sku AS second_col FROM products WHERE sku = 'SKU-MUG';
+</cfquery>
+<cfif NOT listFindNoCase(batchMeta.columnlist, "first_col")>
+  <cfthrow message="Expected first resultset columns from batch cfquery">
+</cfif>
+<cfif listFindNoCase(batchMeta.columnlist, "second_col")>
+  <cfthrow message="Batch cfquery must not expose second resultset columns">
+</cfif>
+<cfoutput>batch first-resultset ok#chr(10)#</cfoutput>
+
 <!--- cfdbinfo (sqlite tables) --->
 <cfdbinfo datasource="demo" name="tables" type="tables">
 <cfif queryRecordCount(tables) LT 1>

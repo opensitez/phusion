@@ -1,15 +1,18 @@
 # SQLite PDO example
 
-End-to-end CFML database demo against **PDO SQLite** (same patterns work for MySQL / Postgres / SQL Server by changing `datasources.php`).
+End-to-end CFML database demo against **PDO SQLite**.
+
+Datasources are configured the ColdFusion way in **`Application.cfc`** (`this.datasources` / `this.datasource`).
 
 ```
 examples/sqlite/
+  Application.cfc           this.datasources → sqlite :memory:
   index.cfm                 entry + self-checks
-  datasources.php           named datasource → PDO DSN
   includes/schema.cfm       CREATE TABLE
   includes/seed.cfm         parameterized INSERTs
   includes/crud.cfm         SELECT / UPDATE / DELETE + cfloop query
   includes/transactions.cfm commit + rollback + join report
+  includes/advanced.cfm     result meta, list params, QoQ, dbinfo, queryExecute
 ```
 
 ## Run
@@ -18,30 +21,19 @@ examples/sqlite/
 ./cfrun examples/sqlite/index.cfm
 ```
 
-`cfrun` copies `datasources.php` into the temp app root, sets `__cf_app_root`, transpiles the CFML tree, then runs PHP.
+`cfrun` transpiles `Application.cfc`, boots it (`__cf_app_run`), then runs `index.cfm`.
 
 ## Datasource config
 
-`datasources.php` registers CF name `demo`:
+In `Application.cfc`:
 
-```php
-$GLOBALS['__cf_datasources']['demo'] = [
-  'driver' => 'sqlite',
-  'path' => ':memory:',
-];
+```cfml
+this.datasources = {
+  demo = { driver = "sqlite", path = ":memory:" }
+};
+this.datasource = "demo";
 ```
 
-Point the same name at another engine without changing the CFML:
-
-```php
-// MySQL
-['driver'=>'mysql','host'=>'127.0.0.1','database'=>'app','username'=>'u','password'=>'p']
-
-// Postgres
-['driver'=>'pgsql','host'=>'127.0.0.1','database'=>'app','username'=>'u','password'=>'p']
-
-// SQL Server
-['driver'=>'sqlsrv','host'=>'127.0.0.1','database'=>'app','username'=>'u','password'=>'p']
-```
+Point `demo` at another engine by changing the struct (MySQL / Postgres / SQL Server) without changing the CFML query tags.
 
 Requires the matching PHP PDO extension (`pdo_sqlite`, `pdo_mysql`, …).

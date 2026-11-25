@@ -782,6 +782,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ISCUSTOMFUNCTION" => format!("is_callable({})", get(args, 0)),
         "TYPEOF" => format!("gettype({})", get(args, 0)),
         "ISINSTANCE" | "ISINSTANCEOF" => format!("({} instanceof {})", get(args, 0), get(args, 1)),
+        "GETAPPLICATIONSETTINGS" => "__cf_get_application_settings()".to_string(),
 
         // ─── Object / Component ────────────────────────────────────────────────
         "CREATEOBJECT" => {

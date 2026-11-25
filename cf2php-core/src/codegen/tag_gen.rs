@@ -797,20 +797,33 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         }
 
         Statement::Application { name, session_management, session_timeout, application_timeout, loc } => {
-            if *session_management {
-                w.writeln("if (session_status() !== PHP_SESSION_ACTIVE) { session_start(); }", Some(loc));
-                w.writeln("$session = &$_SESSION;", None);
-            }
+            // Alias of Application.cfc this.* — mutates the shared runtime settings bag.
+            let mut parts = Vec::new();
             if !name.is_empty() {
-                w.writeln(&format!("define('APP_NAME', '{}');", name.replace('\'', "\\'")), Some(loc));
+                parts.push(format!(
+                    "'name'=>'{}'",
+                    name.replace('\\', "\\\\").replace('\'', "\\'")
+                ));
             }
+            parts.push(format!(
+                "'sessionManagement'=>{}",
+                if *session_management { "true" } else { "false" }
+            ));
             if let Some(st) = session_timeout {
                 let sv = expr_gen::emit_expr(st, file, diag);
-                w.writeln(&format!("define('SESSION_TIMEOUT', {});", sv), None);
+                parts.push(format!("'sessionTimeout'=>{}", sv));
             }
             if let Some(at) = application_timeout {
                 let av = expr_gen::emit_expr(at, file, diag);
-                w.writeln(&format!("define('APP_TIMEOUT', {});", av), None);
+                parts.push(format!("'applicationTimeout'=>{}", av));
+            }
+            w.writeln(
+                &format!("__cf_application_configure([{}]);", parts.join(", ")),
+                Some(loc),
+            );
+            w.writeln("$application = &$GLOBALS['application'];", None);
+            if *session_management {
+                w.writeln("$session = &$_SESSION;", None);
             }
         }
 
@@ -1458,12 +1471,6 @@ fn emit_cf_query(
         .map(|e| expr_gen::emit_expr(e, file, diag))
         .unwrap_or_else(|| "-1".to_string());
 
-    if cached_within.is_some() || cached_after.is_some() {
-        w.writeln(
-            "/* cfquery cachedWithin/cachedAfter: not persisted across requests in cf2php */",
-            Some(loc),
-        );
-    }
     if let Some(rt) = return_type {
         if rt != "query" {
             w.writeln(
@@ -1475,10 +1482,22 @@ fn emit_cf_query(
             );
         }
     }
+
+    // Options for __cf_sql_run: timeout + query cache (cachedWithin / cachedAfter).
+    let mut opt_parts: Vec<String> = Vec::new();
     if let Some(t) = timeout {
         let tv = expr_gen::emit_expr(t, file, diag);
-        w.writeln(&format!("$__pdo_timeout = {};", tv), Some(loc));
+        opt_parts.push(format!("'timeout'=>{}", tv));
     }
+    if let Some(cw) = cached_within {
+        let cv = expr_gen::emit_expr(cw, file, diag);
+        opt_parts.push(format!("'cachedWithin'=>{}", cv));
+    }
+    if let Some(ca) = cached_after {
+        let cv = expr_gen::emit_expr(ca, file, diag);
+        opt_parts.push(format!("'cachedAfter'=>{}", cv));
+    }
+    let opts_expr = format!("[{}]", opt_parts.join(", "));
 
     if dbtype == Some("query") {
         w.writeln(
@@ -1504,8 +1523,8 @@ fn emit_cf_query(
         w.writeln(&format!("$__pdo = __cf_pdo({});", ds), Some(loc));
         w.writeln(
             &format!(
-                "list(${}, $__cf_qmeta) = __cf_sql_run($__pdo, {}, {}, {});",
-                result_var, sql_expr, binds_expr, max_e
+                "list(${}, $__cf_qmeta) = __cf_sql_run($__pdo, {}, {}, {}, {});",
+                result_var, sql_expr, binds_expr, max_e, opts_expr
             ),
             None,
         );
@@ -1561,31 +1580,77 @@ fn emit_stored_proc(
         let var = p
             .variable
             .as_deref()
+            .map(|s| format!("'{}'", s.to_lowercase().replace('\'', "\\'")))
+            .unwrap_or_else(|| "null".to_string());
+        let dbv = p
+            .db_varname
+            .as_deref()
             .map(|s| format!("'{}'", s.replace('\'', "\\'")))
             .unwrap_or_else(|| "null".to_string());
+        let maxlen = p
+            .max_length
+            .as_ref()
+            .map(|e| expr_gen::emit_expr(e, file, diag))
+            .unwrap_or_else(|| "null".to_string());
+        let scale = p
+            .scale
+            .as_ref()
+            .map(|e| expr_gen::emit_expr(e, file, diag))
+            .unwrap_or_else(|| "null".to_string());
         bind_chunks.push(format!(
-            "['dir'=>'{}','v'=>{},'var'=>{},'t'=>'{}','null'=>{}]",
+            "['dir'=>'{}','v'=>{},'var'=>{},'t'=>'{}','null'=>{},'dbvarname'=>{},'maxlength'=>{},'scale'=>{}]",
             typ,
             val,
             var,
             p.cf_sql_type.replace('\'', "\\'"),
-            if p.null { "true" } else { "false" }
+            if p.null { "true" } else { "false" },
+            dbv,
+            maxlen,
+            scale
         ));
     }
-    let result_names: Vec<String> = results
-        .iter()
-        .map(|r| format!("'{}'", r.name.replace('\'', "\\'")))
-        .collect();
+    let mut result_chunks = Vec::new();
+    for r in results {
+        let max_e = r
+            .max_rows
+            .as_ref()
+            .map(|e| expr_gen::emit_expr(e, file, diag))
+            .unwrap_or_else(|| "-1".to_string());
+        let rs = r
+            .result_set
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".to_string());
+        result_chunks.push(format!(
+            "['name'=>'{}','resultset'=>{},'maxrows'=>{}]",
+            r.name.to_lowercase().replace('\'', "\\'"),
+            rs,
+            max_e
+        ));
+    }
     w.writeln(&format!("$__pdo = __cf_pdo({});", ds), Some(loc));
     w.writeln(
         &format!(
             "$__cf_proc = __cf_storedproc($__pdo, {}, [{}], [{}]);",
             proc,
             bind_chunks.join(", "),
-            result_names.join(", ")
+            result_chunks.join(", ")
         ),
         None,
     );
+    for p in params {
+        if matches!(p.cf_type, ProcParamType::Out | ProcParamType::InOut) {
+            if let Some(var) = p.variable.as_deref() {
+                let v = var.to_lowercase();
+                w.writeln(
+                    &format!(
+                        "${0} = $__cf_proc['outs']['{0}'] ?? null; $GLOBALS['variables']['{0}'] = &${0};",
+                        v.replace('\'', "\\'")
+                    ),
+                    None,
+                );
+            }
+        }
+    }
     for r in results {
         w.writeln(
             &format!(
@@ -1595,18 +1660,16 @@ fn emit_stored_proc(
             None,
         );
     }
-    if let Some(rs) = result {
+    // CF: result="r" → r.statusCode / r.executionTime; returncode without result → cfstoredproc.statusCode
+    let meta_var = result
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "cfstoredproc".to_string());
+    if result.is_some() || return_code {
         w.writeln(
             &format!(
                 "${0} = $__cf_proc['result']; $GLOBALS['variables']['{0}'] = &${0};",
-                rs.to_lowercase()
+                meta_var
             ),
-            None,
-        );
-    }
-    if return_code {
-        w.writeln(
-            "$cfstoredproc = $__cf_proc['result']['statuscode'] ?? 0; $GLOBALS['variables']['cfstoredproc'] = &$cfstoredproc;",
             None,
         );
     }

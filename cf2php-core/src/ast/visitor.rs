@@ -253,6 +253,7 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             procedure,
             datasource,
             params,
+            results,
             ..
         } => {
             v.visit_expression(procedure);
@@ -262,6 +263,17 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             for p in params {
                 if let Some(val) = &p.value {
                     v.visit_expression(val);
+                }
+                if let Some(e) = &p.max_length {
+                    v.visit_expression(e);
+                }
+                if let Some(e) = &p.scale {
+                    v.visit_expression(e);
+                }
+            }
+            for r in results {
+                if let Some(e) = &r.max_rows {
+                    v.visit_expression(e);
                 }
             }
         }

@@ -2,9 +2,12 @@
   SQLite / PDO datasource example: schema, seed, CRUD, transactions.
   Run: ./cfrun examples/sqlite/index.cfm
 
-  Datasource "demo" is defined in datasources.php (sqlite :memory: by default).
+  Datasource "demo" is defined in Application.cfc (sqlite :memory: by default).
 --->
-<cfoutput>Infusion SQLite demo#chr(10)#</cfoutput>
+<cfif NOT application.demoBooted>
+  <cfthrow message="Application.cfc onApplicationStart did not run">
+</cfif>
+<cfoutput>Infusion SQLite demo (Application.cfc ok)#chr(10)#</cfoutput>
 
 <cfinclude template="includes/schema.cfm">
 <cfinclude template="includes/seed.cfm">

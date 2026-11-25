@@ -61,6 +61,7 @@ pub fn map_scope(
         "url" => format!("$_GET['{}']", name),
         "form" => format!("$_POST['{}']", name),
         "session" => format!("$_SESSION['{}']", name),
+        // Per-app bucket via __cf_app_bind_scope(this.name); keys keep CF identifier case.
         "application" => format!("$GLOBALS['application']['{}']", name),
         "request" => format!("$GLOBALS['request']['{}']", name),
         "cookie" => format!("$_COOKIE['{}']", name),
