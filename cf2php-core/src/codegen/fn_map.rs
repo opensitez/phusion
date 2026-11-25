@@ -17,47 +17,52 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ARRAYAPPEND" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_array_append({}, {}, {})",
+                    "\\Cf\\array_append({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_array_append({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\array_append({}, {})", get(args, 0), get(args, 1))
             }
         }
-        "ARRAYPREPEND" => format!("__cf_array_prepend({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYPREPEND" => format!("\\Cf\\array_prepend({}, {})", get(args, 0), get(args, 1)),
         "ARRAYLEN" | "ARRAYLENGTH" => format!("count({})", get(args, 0)),
         "ARRAYISEMPTY" => format!("(count({}) === 0)", get(args, 0)),
         "ARRAYDELETEAT" => {
-            format!("__cf_array_delete_at({}, {})", get(args, 0), get(args, 1))
+            format!(
+                "\\Cf\\array_delete_at({}, {})",
+                get(args, 0),
+                php_zero_based_list_offset(&get(args, 1))
+            )
         }
-        "ARRAYDELETE" => format!("__cf_array_delete({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYDELETE" => format!("\\Cf\\array_delete({}, {})", get(args, 0), get(args, 1)),
         "ARRAYDELETENOCASE" => {
-            format!("__cf_array_delete({}, {}, true)", get(args, 0), get(args, 1))
+            format!("\\Cf\\array_delete({}, {}, true)", get(args, 0), get(args, 1))
         }
+        // CF 1-based position; 0 when missing.
         "ARRAYFIND" => format!(
-            "((($__i = array_search({}, __cf_as_array({}), true)) === false) ? 0 : $__i + 1)",
+            "((($i = array_search({}, \\Cf\\Value::toArray({}), true)) === false) ? 0 : $i + 1)",
             get(args, 1),
             get(args, 0)
         ),
         "ARRAYFINDNOCASE" => format!(
-            "((($__i = array_search(strtolower({}), array_map('strtolower', __cf_as_array({})))) === false) ? 0 : $__i + 1)",
+            "((($i = array_search(strtolower({}), array_map('strtolower', \\Cf\\Value::toArray({})))) === false) ? 0 : $i + 1)",
             get(args, 1),
             get(args, 0)
         ),
         "ARRAYSORT" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_array_sort({}, {}, {})",
+                    "\\Cf\\array_sort({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else if args.len() > 1 {
-                format!("__cf_array_sort({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\array_sort({}, {})", get(args, 0), get(args, 1))
             } else {
-                format!("__cf_array_sort({})", get(args, 0))
+                format!("\\Cf\\array_sort({})", get(args, 0))
             }
         }
         "ARRAYTOLIST" => {
@@ -66,68 +71,89 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             } else {
                 "\",\"".to_string()
             };
-            format!("implode({}, __cf_as_array({}))", delim, get(args, 0))
+            format!("implode({}, \\Cf\\Value::toArray({}))", delim, get(args, 0))
         }
         "ARRAYINSERTAT" => {
             format!(
-                "__cf_array_insert_at({}, {}, {})",
+                "\\Cf\\array_insert_at({}, {}, {})",
                 get(args, 0),
-                get(args, 1),
+                php_zero_based_list_offset(&get(args, 1)),
                 get(args, 2)
             )
         }
         "ARRAYSLICE" => {
+            // CF offset is 1-based; length stays a count. Fold offset only.
             if args.len() > 2 {
                 format!(
-                    "__cf_array_slice({}, {}, {})",
+                    "\\Cf\\array_slice({}, {}, {})",
                     get(args, 0),
-                    get(args, 1),
+                    php_zero_based_list_offset(&get(args, 1)),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_array_slice({}, {})", get(args, 0), get(args, 1))
+                format!(
+                    "\\Cf\\array_slice({}, {})",
+                    get(args, 0),
+                    php_zero_based_list_offset(&get(args, 1))
+                )
             }
         }
         "ARRAYCONTAINS" => format!(
-            "in_array({}, __cf_as_array({}), true)",
+            "in_array({}, \\Cf\\Value::toArray({}), true)",
             get(args, 1),
             get(args, 0)
         ),
         "ARRAYCONTAINSNOCASE" => {
-            format!("__cf_array_contains_nocase({}, {})", get(args, 0), get(args, 1))
+            format!("\\Cf\\array_contains_nocase({}, {})", get(args, 0), get(args, 1))
         }
         "ARRAYCLEAR" => format!("{} = new \\ArrayObject([])", get(args, 0)),
         "ARRAYAVG" => format!(
-            "(array_sum(__cf_as_array({0})) / count({0}))",
+            "(array_sum(\\Cf\\Value::toArray({0})) / count({0}))",
             get(args, 0)
         ),
-        "ARRAYSUM" => format!("array_sum(__cf_as_array({}))", get(args, 0)),
-        "ARRAYMIN" => format!("min(__cf_as_array({}))", get(args, 0)),
-        "ARRAYMAX" => format!("max(__cf_as_array({}))", get(args, 0)),
+        "ARRAYSUM" => format!("array_sum(\\Cf\\Value::toArray({}))", get(args, 0)),
+        "ARRAYMIN" => format!("min(\\Cf\\Value::toArray({}))", get(args, 0)),
+        "ARRAYMAX" => format!("max(\\Cf\\Value::toArray({}))", get(args, 0)),
         "ARRAYREVERSE" => format!(
-            "new \\ArrayObject(array_reverse(__cf_as_array({})))",
+            "new \\ArrayObject(array_reverse(\\Cf\\Value::toArray({})))",
             get(args, 0)
         ),
-        "ARRAYRESIZE" => format!("__cf_array_resize({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYRESIZE" => format!("\\Cf\\array_resize({}, {})", get(args, 0), get(args, 1)),
         "ARRAYSET" => {
-            // ArraySet(array, start, end, value) — inclusive 1-based range
+            // ArraySet(array, start, end, value) — inclusive CF 1-based range → PHP 0-based
             format!(
-                "__cf_array_set({}, {}, {}, {})",
+                "\\Cf\\array_set({}, {}, {}, {})",
                 get(args, 0),
-                get(args, 1),
-                get(args, 2),
+                php_zero_based_list_offset(&get(args, 1)),
+                php_zero_based_list_offset(&get(args, 2)),
                 get(args, 3)
             )
         }
         "ARRAYSWAP" => {
             format!(
-                "__cf_array_swap({}, {}, {})",
+                "\\Cf\\array_swap({}, {}, {})",
                 get(args, 0),
-                get(args, 1),
-                get(args, 2)
+                php_zero_based_list_offset(&get(args, 1)),
+                php_zero_based_list_offset(&get(args, 2))
             )
         }
-        "ARRAYEACH" => format!("__cf_array_each({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYEACH" => format!("\\Cf\\array_each({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYMAP" => format!("\\Cf\\array_map({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYFILTER" => format!("\\Cf\\array_filter({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYREDUCE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\array_reduce({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\array_reduce({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "ARRAYEVERY" => format!("\\Cf\\array_every({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYSOME" => format!("\\Cf\\array_some({}, {})", get(args, 0), get(args, 1)),
 
         // ─── String Functions ─────────────────────────────────────────────────
         "LEN" | "LENGTH" => format!("strlen({})", get(args, 0)),
@@ -140,48 +166,48 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "TRIM" => format!("trim({})", get(args, 0)),
         "LTRIM" => format!("ltrim({})", get(args, 0)),
         "RTRIM" => format!("rtrim({})", get(args, 0)),
-        "UCASE" => format!("strtoupper(__cf_str({}))", get(args, 0)),
-        "LCASE" => format!("strtolower(__cf_str({}))", get(args, 0)),
+        "UCASE" => format!("strtoupper(\\Cf\\Value::string({}))", get(args, 0)),
+        "LCASE" => format!("strtolower(\\Cf\\Value::string({}))", get(args, 0)),
         "FIND" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_find({}, {}, {})",
+                    "\\Cf\\find({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_find({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\find({}, {})", get(args, 0), get(args, 1))
             }
         }
         "FINDNOCASE" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_find_nocase({}, {}, {})",
+                    "\\Cf\\find_nocase({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_find_nocase({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\find_nocase({}, {})", get(args, 0), get(args, 1))
             }
         }
         "FINDONEOF" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_find_oneof({}, {}, {})",
+                    "\\Cf\\find_oneof({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_find_oneof({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\find_oneof({}, {})", get(args, 0), get(args, 1))
             }
         }
         "REPLACE" => {
             if args.len() > 3 {
                 format!(
-                    "__cf_replace({}, {}, {}, {})",
+                    "\\Cf\\replace({}, {}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2),
@@ -189,7 +215,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else {
                 format!(
-                    "__cf_replace({}, {}, {})",
+                    "\\Cf\\replace({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
@@ -199,7 +225,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "REPLACENOCASE" => {
             if args.len() > 3 {
                 format!(
-                    "__cf_replace_nocase({}, {}, {}, {})",
+                    "\\Cf\\replace_nocase({}, {}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2),
@@ -207,7 +233,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else {
                 format!(
-                    "__cf_replace_nocase({}, {}, {})",
+                    "\\Cf\\replace_nocase({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
@@ -216,7 +242,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "REPLACELIST" => {
             format!(
-                "__cf_replace_list({}, {}, {})",
+                "\\Cf\\replace_list({}, {}, {})",
                 get(args, 0),
                 get(args, 1),
                 get(args, 2)
@@ -225,31 +251,31 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "REFIND" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_refind({}, {}, {})",
+                    "\\Cf\\refind({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_refind({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\refind({}, {})", get(args, 0), get(args, 1))
             }
         }
         "REFINDNOCASE" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_refind({}, {}, {}, true)",
+                    "\\Cf\\refind({}, {}, {}, true)",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_refind({}, {}, 1, true)", get(args, 0), get(args, 1))
+                format!("\\Cf\\refind({}, {}, 1, true)", get(args, 0), get(args, 1))
             }
         }
         "REREPLACE" => {
             if args.len() > 3 {
                 format!(
-                    "__cf_rereplace({}, {}, {}, {})",
+                    "\\Cf\\rereplace({}, {}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2),
@@ -257,7 +283,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else {
                 format!(
-                    "__cf_rereplace({}, {}, {})",
+                    "\\Cf\\rereplace({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
@@ -267,7 +293,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "REREPLACENOCASE" => {
             if args.len() > 3 {
                 format!(
-                    "__cf_rereplace({}, {}, {}, {}, true)",
+                    "\\Cf\\rereplace({}, {}, {}, {}, true)",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2),
@@ -275,17 +301,17 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else {
                 format!(
-                    "__cf_rereplace({}, {}, {}, 'all', true)",
+                    "\\Cf\\rereplace({}, {}, {}, 'all', true)",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             }
         }
-        "REMATCH" => format!("__cf_rematch({}, {})", get(args, 0), get(args, 1)),
-        "REMATCHNOCASE" => format!("__cf_rematch({}, {}, true)", get(args, 0), get(args, 1)),
-        "SPANEXCLUDING" => format!("__cf_span_excluding({}, {})", get(args, 0), get(args, 1)),
-        "SPANINCLUDING" => format!("__cf_span_including({}, {})", get(args, 0), get(args, 1)),
+        "REMATCH" => format!("\\Cf\\rematch({}, {})", get(args, 0), get(args, 1)),
+        "REMATCHNOCASE" => format!("\\Cf\\rematch({}, {}, true)", get(args, 0), get(args, 1)),
+        "SPANEXCLUDING" => format!("\\Cf\\span_excluding({}, {})", get(args, 0), get(args, 1)),
+        "SPANINCLUDING" => format!("\\Cf\\span_including({}, {})", get(args, 0), get(args, 1)),
         "REVERSE" => format!("strrev({})", get(args, 0)),
         "REPEATSTRING" => format!("str_repeat({}, {})", get(args, 0), get(args, 1)),
         "STRIPCR" => format!("str_replace(\"\\r\", \"\", {})", get(args, 0)),
@@ -302,13 +328,13 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "STRINGLEN" => format!("strlen({})", get(args, 0)),
         "NUMBERFORMAT" => {
             if args.len() > 1 {
-                format!("__cf_number_format({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\number_format({}, {})", get(args, 0), get(args, 1))
             } else {
-                format!("__cf_number_format({})", get(args, 0))
+                format!("\\Cf\\number_format({})", get(args, 0))
             }
         }
-        "PRECISIONEVALUATE" => format!("__cf_precision_evaluate({})", get(args, 0)),
-        "ISVALID" => format!("__cf_is_valid({}, {})", get(args, 0), get(args, 1)),
+        "PRECISIONEVALUATE" => format!("\\Cf\\precision_evaluate({})", get(args, 0)),
+        "ISVALID" => format!("\\Cf\\is_valid({}, {})", get(args, 0), get(args, 1)),
         "CREATEUUID" => "strtoupper(sprintf('%04X%04X-%04X-%04X-%04X-%04X%04X%04X', random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0x0fff) | 0x4000, random_int(0, 0x3fff) | 0x8000, random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff)))".to_string(),
         "BINARYENCODE" => {
             let enc = get(args, 1).to_lowercase();
@@ -380,25 +406,25 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "NOW" => "new \\DateTime()".to_string(),
         "DATE" => "date('Y-m-d')".to_string(),
         "TIME" => "date('H:i:s')".to_string(),
-        "YEAR" => format!("(int)__cf_dt({})->format('Y')", get(args, 0)),
-        "MONTH" => format!("(int)__cf_dt({})->format('m')", get(args, 0)),
-        "DAY" => format!("(int)__cf_dt({})->format('d')", get(args, 0)),
-        "HOUR" => format!("(int)__cf_dt({})->format('H')", get(args, 0)),
-        "MINUTE" => format!("(int)__cf_dt({})->format('i')", get(args, 0)),
-        "SECOND" => format!("(int)__cf_dt({})->format('s')", get(args, 0)),
-        "DAYSINMONTH" => format!("(int)__cf_dt({})->format('t')", get(args, 0)),
-        "DATEADD" => format!("__cf_date_add({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
-        "DATEDIFF" => format!("__cf_date_diff({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
+        "YEAR" => format!("(int)\\Cf\\dt({})->format('Y')", get(args, 0)),
+        "MONTH" => format!("(int)\\Cf\\dt({})->format('m')", get(args, 0)),
+        "DAY" => format!("(int)\\Cf\\dt({})->format('d')", get(args, 0)),
+        "HOUR" => format!("(int)\\Cf\\dt({})->format('H')", get(args, 0)),
+        "MINUTE" => format!("(int)\\Cf\\dt({})->format('i')", get(args, 0)),
+        "SECOND" => format!("(int)\\Cf\\dt({})->format('s')", get(args, 0)),
+        "DAYSINMONTH" => format!("(int)\\Cf\\dt({})->format('t')", get(args, 0)),
+        "DATEADD" => format!("\\Cf\\date_add({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
+        "DATEDIFF" => format!("\\Cf\\date_diff({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
         "DATEFORMAT" => {
             if args.len() > 1 {
-                format!("__cf_date_format({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\date_format({}, {})", get(args, 0), get(args, 1))
             } else {
-                format!("__cf_date_format({})", get(args, 0))
+                format!("\\Cf\\date_format({})", get(args, 0))
             }
         }
-        "TIMEFORMAT" => format!("__cf_dt({})->format('H:i:s')", get(args, 0)),
-        "ISDATE" => format!("__cf_is_date({})", get(args, 0)),
-        "PARSEDATETIME" => format!("__cf_dt({})", get(args, 0)),
+        "TIMEFORMAT" => format!("\\Cf\\dt({})->format('H:i:s')", get(args, 0)),
+        "ISDATE" => format!("\\Cf\\is_date({})", get(args, 0)),
+        "PARSEDATETIME" => format!("\\Cf\\dt({})", get(args, 0)),
         "CREATEDATETIME" => {
             if args.len() >= 6 {
                 format!(
@@ -406,7 +432,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                     get(args, 0), get(args, 1), get(args, 2), get(args, 3), get(args, 4), get(args, 5)
                 )
             } else {
-                format!("__cf_dt({})", get(args, 0))
+                format!("\\Cf\\dt({})", get(args, 0))
             }
         }
         "CREATEDATE" => format!(
@@ -447,26 +473,26 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "LISTFIND" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_list_find({}, {}, {})",
+                    "\\Cf\\list_find({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_list_find({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\list_find({}, {})", get(args, 0), get(args, 1))
             }
         }
         "LISTFINDNOCASE" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_list_find({}, {}, {}, true)",
+                    "\\Cf\\list_find({}, {}, {}, true)",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
                 format!(
-                    "__cf_list_find({}, {}, ',', true)",
+                    "\\Cf\\list_find({}, {}, ',', true)",
                     get(args, 0),
                     get(args, 1)
                 )
@@ -475,31 +501,31 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "LISTCONTAINS" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_list_contains({}, {}, {})",
+                    "\\Cf\\list_contains({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_list_contains({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\list_contains({}, {})", get(args, 0), get(args, 1))
             }
         }
         "LISTPREPEND" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_list_prepend({}, {}, {})",
+                    "\\Cf\\list_prepend({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_list_prepend({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\list_prepend({}, {})", get(args, 0), get(args, 1))
             }
         }
         "LISTSETAT" => {
             if args.len() > 3 {
                 format!(
-                    "__cf_list_set_at({}, {}, {}, {})",
+                    "\\Cf\\list_set_at({}, {}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2),
@@ -507,7 +533,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else {
                 format!(
-                    "__cf_list_set_at({}, {}, {})",
+                    "\\Cf\\list_set_at({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
@@ -517,19 +543,19 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "LISTQUALIFY" => {
             if args.len() > 2 {
                 format!(
-                    "__cf_list_qualify({}, {}, {})",
+                    "\\Cf\\list_qualify({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
-                format!("__cf_list_qualify({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\list_qualify({}, {})", get(args, 0), get(args, 1))
             }
         }
         "LISTSORT" => {
             if args.len() > 3 {
                 format!(
-                    "__cf_list_sort({}, {}, {}, {})",
+                    "\\Cf\\list_sort({}, {}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2),
@@ -537,15 +563,15 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else if args.len() > 2 {
                 format!(
-                    "__cf_list_sort({}, {}, {})",
+                    "\\Cf\\list_sort({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else if args.len() > 1 {
-                format!("__cf_list_sort({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\list_sort({}, {})", get(args, 0), get(args, 1))
             } else {
-                format!("__cf_list_sort({})", get(args, 0))
+                format!("\\Cf\\list_sort({})", get(args, 0))
             }
         }
         "LISTTOARRAY" => {
@@ -553,7 +579,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             // Third arg includeEmptyFields: default false in CF (skip empties)
             if args.len() > 2 {
                 format!(
-                    "(({}) ? explode({}, {}) : array_values(array_filter(explode({}, {}), function($__p) {{ return $__p !== ''; }})))",
+                    "(({}) ? explode({}, {}) : array_values(array_filter(explode({}, {}), function($p) {{ return $p !== ''; }})))",
                     get(args, 2),
                     delim,
                     get(args, 0),
@@ -562,7 +588,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else {
                 format!(
-                    "array_values(array_filter(explode({}, {}), function($__p) {{ return $__p !== ''; }}))",
+                    "array_values(array_filter(explode({}, {}), function($p) {{ return $p !== ''; }}))",
                     delim,
                     get(args, 0)
                 )
@@ -592,7 +618,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "LISTDELETEAT" => {
             let delim = if args.len() > 2 { get(args, 2) } else { "\",\"".to_string() };
             format!(
-                "(function($__list, $__pos, $__d) {{ $__a = explode($__d, $__list); array_splice($__a, ((int)$__pos) - 1, 1); return implode($__d, $__a); }})({}, {}, {})",
+                "(function($list, $pos, $delim) {{ $parts = explode($delim, $list); array_splice($parts, ((int)$pos) - 1, 1); return implode($delim, $parts); }})({}, {}, {})",
                 get(args, 0),
                 get(args, 1),
                 delim
@@ -604,47 +630,53 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
 
         // ─── Struct Functions ─────────────────────────────────────────────────
-        "STRUCTNEW" => "new \\CfStruct([])".to_string(),
+        "STRUCTNEW" => {
+            if args.is_empty() {
+                "\\Cf\\struct_new()".to_string()
+            } else {
+                format!("\\Cf\\struct_new({})", get(args, 0))
+            }
+        }
         // ─── Query Functions ──────────────────────────────────────────────────
         "QUERYEXECUTE" => {
             if args.len() >= 3 {
                 format!(
-                    "__cf_query_execute({}, {}, {})",
+                    "\\Cf\\query_execute({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else if args.len() == 2 {
-                format!("__cf_query_execute({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\query_execute({}, {})", get(args, 0), get(args, 1))
             } else {
-                format!("__cf_query_execute({})", get(args, 0))
+                format!("\\Cf\\query_execute({})", get(args, 0))
             }
         }
         "QUERYNEW" => {
             if args.len() >= 3 {
                 format!(
-                    "__cf_query_new({}, {}, {})",
+                    "\\Cf\\query_new({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else if args.len() == 2 {
-                format!("__cf_query_new({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\query_new({}, {})", get(args, 0), get(args, 1))
             } else if args.len() == 1 {
-                format!("__cf_query_new({})", get(args, 0))
+                format!("\\Cf\\query_new({})", get(args, 0))
             } else {
-                "__cf_query_new('')".to_string()
+                "\\Cf\\query_new('')".to_string()
             }
         }
         "QUERYADDROW" => {
             if args.len() > 1 {
-                format!("__cf_query_add_row({}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\query_add_row({}, {})", get(args, 0), get(args, 1))
             } else {
-                format!("__cf_query_add_row({})", get(args, 0))
+                format!("\\Cf\\query_add_row({})", get(args, 0))
             }
         }
         "QUERYSETCELL" => format!(
-            "__cf_query_set_cell({}, {}, {}, {})",
+            "\\Cf\\query_set_cell({}, {}, {}, {})",
             get(args, 0),
             get(args, 1),
             get(args, 2),
@@ -655,7 +687,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             }
         ),
         "QUERYGETCELL" | "QUERYCELL" => format!(
-            "__cf_query_get_cell({}, {}, {})",
+            "\\Cf\\query_get_cell({}, {}, {})",
             get(args, 0),
             get(args, 1),
             if args.len() > 2 {
@@ -664,11 +696,11 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 "1".to_string()
             }
         ),
-        "QUERYRECORDCOUNT" => format!("__cf_query_record_count({})", get(args, 0)),
-        "QUERYCOLUMNLIST" => format!("__cf_query_column_list({})", get(args, 0)),
+        "QUERYRECORDCOUNT" => format!("\\Cf\\query_record_count({})", get(args, 0)),
+        "QUERYCOLUMNLIST" => format!("\\Cf\\query_column_list({})", get(args, 0)),
         "QUERYCOLUMNEXISTS" => {
             format!(
-                "__cf_query_column_exists({}, {})",
+                "\\Cf\\query_column_exists({}, {})",
                 get(args, 0),
                 get(args, 1)
             )
@@ -676,7 +708,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "QUERYADDCOLUMN" => {
             if args.len() >= 4 {
                 format!(
-                    "__cf_query_add_column({}, {}, {}, {})",
+                    "\\Cf\\query_add_column({}, {}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2),
@@ -684,14 +716,14 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else if args.len() == 3 {
                 format!(
-                    "__cf_query_add_column({}, {}, {})",
+                    "\\Cf\\query_add_column({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
             } else {
                 format!(
-                    "__cf_query_add_column({}, {})",
+                    "\\Cf\\query_add_column({}, {})",
                     get(args, 0),
                     get(args, 1)
                 )
@@ -699,50 +731,141 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "QUERYDELETEROW" => {
             format!(
-                "__cf_query_delete_row({}, {})",
+                "\\Cf\\query_delete_row({}, {})",
                 get(args, 0),
                 get(args, 1)
             )
         }
-        "QUERYCLEAR" => format!("__cf_query_clear({})", get(args, 0)),
+        "QUERYCLEAR" => format!("\\Cf\\query_clear({})", get(args, 0)),
         "QUERYCOLUMNDATA" => {
             format!(
-                "__cf_query_column_data({}, {})",
+                "\\Cf\\query_column_data({}, {})",
                 get(args, 0),
                 get(args, 1)
             )
         }
         "QUERYROWDATA" => {
             format!(
-                "__cf_query_row_data({}, {})",
+                "\\Cf\\query_row_data({}, {})",
                 get(args, 0),
                 get(args, 1)
             )
         }
-        "STRUCTINSERT" => format!("{0}[{1}] = {2}", get(args, 0), get(args, 1), get(args, 2)),
-        "STRUCTDELETE" => format!("__cf_struct_delete({0}, {1})", get(args, 0), get(args, 1)),
-        "STRUCTFIND" => format!("{0}[__cf_i({1})]", get(args, 0), get(args, 1)),
-        "STRUCTKEYEXISTS" | "STRUCTHASKEY" => format!(
-            "(function($__s, $__k) {{ $__k = is_string($__k) ? strtolower($__k) : $__k; foreach ($__s as $__sk => $__sv) {{ if ((is_string($__sk) && strcasecmp($__sk, (string)$__k) === 0) || $__sk === $__k) return true; }} return false; }})({0}, {1})",
-            get(args, 0),
-            get(args, 1)
-        ),
-        "STRUCTKEYLIST" => {
-            let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
-            format!("implode({}, array_keys({}))", delim, get(args, 0))
+        "STRUCTINSERT" => {
+            if args.len() > 3 {
+                format!(
+                    "\\Cf\\struct_insert({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else {
+                format!(
+                    "\\Cf\\struct_insert({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            }
         }
-        "STRUCTKEYARRAY" => format!("array_keys({})", get(args, 0)),
-        "STRUCTCOUNT" => format!("count({})", get(args, 0)),
-        "STRUCTCOPY" => format!("{} /* shallow copy */", get(args, 0)),
-        "STRUCTISEMPTY" => format!("empty({})", get(args, 0)),
-        "STRUCTUPDATE" => format!("{0}[{1}] = {2}", get(args, 0), get(args, 1), get(args, 2)),
-        "STRUCTAPPEND" => format!("array_merge({}, {})", get(args, 0), get(args, 1)),
-        "DUPLICATE" => format!("unserialize(serialize({})) /* deep copy */", get(args, 0)),
+        "STRUCTDELETE" => format!("\\Cf\\struct_delete({0}, {1})", get(args, 0), get(args, 1)),
+        "STRUCTFIND" => format!("\\Cf\\struct_find({0}, {1})", get(args, 0), get(args, 1)),
+        "STRUCTKEYEXISTS" | "STRUCTHASKEY" => {
+            format!("\\Cf\\struct_key_exists({0}, {1})", get(args, 0), get(args, 1))
+        }
+        "STRUCTKEYLIST" => {
+            let delim = if args.len() > 1 {
+                get(args, 1)
+            } else {
+                "\",\"".to_string()
+            };
+            format!(
+                "implode({}, array_keys(\\Cf\\Value::toArray({})))",
+                delim,
+                get(args, 0)
+            )
+        }
+        "STRUCTKEYARRAY" => format!(
+            "new \\ArrayObject(array_keys(\\Cf\\Value::toArray({})))",
+            get(args, 0)
+        ),
+        "STRUCTCOUNT" => format!("count(\\Cf\\Value::toArray({}))", get(args, 0)),
+        "STRUCTCOPY" => format!("\\Cf\\struct_copy({})", get(args, 0)),
+        "STRUCTISEMPTY" => format!("(count(\\Cf\\Value::toArray({})) === 0)", get(args, 0)),
+        "STRUCTUPDATE" => format!(
+            "\\Cf\\struct_update({0}, {1}, {2})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "STRUCTAPPEND" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\struct_append({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\struct_append({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "STRUCTEACH" => format!("\\Cf\\struct_each({}, {})", get(args, 0), get(args, 1)),
+        "STRUCTMAP" => format!("\\Cf\\struct_map({}, {})", get(args, 0), get(args, 1)),
+        "STRUCTFILTER" => format!("\\Cf\\struct_filter({}, {})", get(args, 0), get(args, 1)),
+        "STRUCTREDUCE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\struct_reduce({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\struct_reduce({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "STRUCTVALUEARRAY" => format!("array_values(\\Cf\\Value::toArray({}))", get(args, 0)),
+        "STRUCTCLEAR" => format!("\\Cf\\struct_clear({})", get(args, 0)),
+        "STRUCTFINDKEY" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\struct_find_key({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\struct_find_key({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "STRUCTFINDVALUE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\struct_find_value({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\struct_find_value({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "DUPLICATE" => format!("\\Cf\\duplicate({})", get(args, 0)),
 
         // ─── Type-Check Functions ─────────────────────────────────────────────
-        "ISARRAY" => format!("__cf_is_list({})", get(args, 0)),
+        "ISARRAY" => format!("\\Cf\\is_list({})", get(args, 0)),
         "ISSTRUCT" => format!(
-            "({0} instanceof \\CfStruct || (is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !({0} instanceof \\CfStruct) && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass)",
+            "({0} instanceof \\Cf\\Struct || (is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !({0} instanceof \\Cf\\Struct) && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass)",
             get(args, 0)
         ),
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
@@ -778,30 +901,30 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "ISNULL" => format!("is_null({})", get(args, 0)),
         "ISOBJECT" => format!("is_object({})", get(args, 0)),
-        "ISQUERY" => format!("__cf_is_query({})", get(args, 0)),
+        "ISQUERY" => format!("\\Cf\\is_query({})", get(args, 0)),
         "ISCUSTOMFUNCTION" => format!("is_callable({})", get(args, 0)),
         "TYPEOF" => format!("gettype({})", get(args, 0)),
         "ISINSTANCE" | "ISINSTANCEOF" => format!("({} instanceof {})", get(args, 0), get(args, 1)),
-        "GETAPPLICATIONSETTINGS" => "__cf_get_application_settings()".to_string(),
+        "GETAPPLICATIONSETTINGS" => "\\Cf\\get_application_settings()".to_string(),
 
         // ─── Object / Component ────────────────────────────────────────────────
         "CREATEOBJECT" => {
             // createObject("component", "pkg.Name") [, ctor args...]
             if args.is_empty() {
-                "__cf_create_object(null)".to_string()
+                "\\Cf\\create_object(null)".to_string()
             } else if args.len() == 1 {
-                format!("__cf_create_object({})", get(args, 0))
+                format!("\\Cf\\create_object({})", get(args, 0))
             } else {
                 let rest: Vec<String> = args.iter().skip(2).cloned().collect();
                 if rest.is_empty() {
                     format!(
-                        "__cf_create_object({}, {})",
+                        "\\Cf\\create_object({}, {})",
                         get(args, 0),
                         get(args, 1)
                     )
                 } else {
                     format!(
-                        "__cf_create_object({}, {}, {})",
+                        "\\Cf\\create_object({}, {}, {})",
                         get(args, 0),
                         get(args, 1),
                         rest.join(", ")
@@ -812,7 +935,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 
         // ─── Utility Functions ────────────────────────────────────────────────
         "WRITELOG" => format!("error_log({})", get(args, 0)),
-        "WRITEOUTPUT" => format!("__cf_write_output({})", get(args, 0)),
+        "WRITEOUTPUT" => format!("\\Cf\\write_output({})", get(args, 0)),
         "SERIALIZEJSON" => format!("json_encode({})", get(args, 0)),
         "DESERIALIZEJSON" => format!("json_decode({}, true)", get(args, 0)),
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
@@ -843,14 +966,24 @@ pub fn is_known_unmapped_builtin(name: &str) -> bool {
             | "GETTIMEZONEINFO"
             | "DATEPART"
             | "LISTVALUECOUNT"
-            | "STRUCTFINDKEY"
-            | "STRUCTFINDVALUE"
     )
 }
 
 /// Get the nth argument string, returning `"null"` if out of bounds.
 fn get(args: &[String], i: usize) -> String {
     args.get(i).cloned().unwrap_or_else(|| "null".to_string())
+}
+
+/// CF 1-based list/array position → PHP 0-based for helpers that take offsets.
+/// Literal `1` folds to `0`; dynamics become `((expr) - 1)`.
+fn php_zero_based_list_offset(cf_pos_php: &str) -> String {
+    let t = cf_pos_php.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        if n >= 1 {
+            return (n - 1).to_string();
+        }
+    }
+    format!("(({}) - 1)", t)
 }
 
 #[cfg(test)]
@@ -860,7 +993,66 @@ mod tests {
     #[test]
     fn array_append() {
         let r = map_function("ArrayAppend", &["$arr".to_string(), "$val".to_string()]);
-        assert_eq!(r, Some("__cf_array_append($arr, $val)".to_string()));
+        assert_eq!(r, Some("\\Cf\\array_append($arr, $val)".to_string()));
+    }
+
+    #[test]
+    fn array_delete_at_folds_cf_one_to_php_zero() {
+        let r = map_function("ArrayDeleteAt", &["$arr".to_string(), "1".to_string()]);
+        assert_eq!(r, Some("\\Cf\\array_delete_at($arr, 0)".to_string()));
+    }
+
+    #[test]
+    fn array_insert_at_folds_cf_one_to_php_zero() {
+        let r = map_function(
+            "ArrayInsertAt",
+            &["$arr".to_string(), "1".to_string(), "\"x\"".to_string()],
+        );
+        assert_eq!(
+            r,
+            Some("\\Cf\\array_insert_at($arr, 0, \"x\")".to_string())
+        );
+    }
+
+    #[test]
+    fn array_slice_folds_cf_offset_one() {
+        let r = map_function(
+            "ArraySlice",
+            &["$arr".to_string(), "1".to_string(), "2".to_string()],
+        );
+        assert_eq!(r, Some("\\Cf\\array_slice($arr, 0, 2)".to_string()));
+    }
+
+    #[test]
+    fn array_set_folds_inclusive_cf_range() {
+        let r = map_function(
+            "ArraySet",
+            &[
+                "$arr".to_string(),
+                "1".to_string(),
+                "3".to_string(),
+                "0".to_string(),
+            ],
+        );
+        assert_eq!(r, Some("\\Cf\\array_set($arr, 0, 2, 0)".to_string()));
+    }
+
+    #[test]
+    fn array_swap_folds_cf_positions() {
+        let r = map_function(
+            "ArraySwap",
+            &["$arr".to_string(), "1".to_string(), "2".to_string()],
+        );
+        assert_eq!(r, Some("\\Cf\\array_swap($arr, 0, 1)".to_string()));
+    }
+
+    #[test]
+    fn array_delete_at_dynamic_emits_minus_one() {
+        let r = map_function("ArrayDeleteAt", &["$arr".to_string(), "$i".to_string()]);
+        assert_eq!(
+            r,
+            Some("\\Cf\\array_delete_at($arr, (($i) - 1))".to_string())
+        );
     }
 
     #[test]
@@ -872,7 +1064,10 @@ mod tests {
     #[test]
     fn ucase() {
         let r = map_function("UCase", &["$s".to_string()]);
-        assert_eq!(r, Some("strtoupper($s)".to_string()));
+        assert_eq!(
+            r,
+            Some("strtoupper(\\Cf\\Value::string($s))".to_string())
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod codegen;
 pub mod diagnostics;
 pub mod error;
 pub mod parser;
+pub mod runtime;
 pub mod sourcemap;
 
 use std::path::Path;
@@ -36,7 +37,9 @@ pub fn transpile_file(
     let source = std::fs::read_to_string(input_path)?;
     let file_name = input_path.to_string_lossy();
 
-    let (php, source_map) = transpile_str(&source, &file_name, opts, diag)?;
+    let mut opts = opts.clone();
+    opts.current_output = Some(output_path.to_path_buf());
+    let (php, source_map) = transpile_str(&source, &file_name, &opts, diag)?;
 
     if !opts.dry_run {
         if let Some(parent) = output_path.parent() {
@@ -60,6 +63,19 @@ pub fn transpile_dir(
     opts: &Options,
     diag: &mut DiagnosticCollector,
 ) -> Result<(), TranspileError> {
+    let mut opts = opts.clone();
+    // Folder convert: shared Cf/ tree + path-aware requires.
+    if opts.app_root.is_none() {
+        opts.app_root = Some(output_dir.to_path_buf());
+    }
+    if matches!(opts.runtime_mode, runtime::RuntimeMode::Inline) {
+        // Directory output defaults to shared materialization.
+        opts.runtime_mode = runtime::RuntimeMode::Shared;
+    }
+    if !opts.dry_run {
+        runtime::materialize(output_dir)?;
+    }
+
     let walker = build_walker(input_dir, opts.recursive);
     let mut found = false;
 
@@ -67,7 +83,7 @@ pub fn transpile_dir(
         found = true;
         let rel = entry.strip_prefix(input_dir).unwrap_or(&entry);
         let out = output_dir.join(rel).with_extension("php");
-        transpile_file(&entry, &out, opts, diag)?;
+        transpile_file(&entry, &out, &opts, diag)?;
     }
 
     if !found {

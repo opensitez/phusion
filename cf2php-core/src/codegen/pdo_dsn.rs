@@ -1,6 +1,6 @@
 //! PDO DSN builders for CF datasource configs (mysql / pgsql / sqlsrv / sqlite).
 //!
-//! Mirrors the runtime `__cf_dsn` / `__cf_normalize_driver` helpers emitted in PHP.
+//! Mirrors the runtime `\\Cf\\dsn` / `\\Cf\\normalize_driver` helpers emitted in PHP.
 
 use std::collections::HashMap;
 

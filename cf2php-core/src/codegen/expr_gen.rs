@@ -4,6 +4,76 @@ use crate::codegen::fn_map;
 use crate::codegen::scope_map;
 use crate::diagnostics::{codes, DiagnosticCollector};
 
+/// CF 1-based numeric list index folded to a PHP 0-based key at transpile time.
+/// Only whole numbers ≥ 1; dynamic indexes still go through `\Cf\Access`.
+pub fn fold_cf_list_index(index: &Expression) -> Option<i64> {
+    match index {
+        Expression::NumberLiteral { value, .. } => {
+            if value.is_finite() && value.fract() == 0.0 && *value >= 1.0 {
+                Some(*value as i64 - 1)
+            } else {
+                None
+            }
+        }
+        Expression::StringLiteral { value, .. } => {
+            let t = value.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Ok(n) = t.parse::<i64>() {
+                if n >= 1 {
+                    return Some(n - 1);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Read: CF `arr[1]` → `\Cf\Access::phpGet($arr, 0)` (0-based fold + bounds throw);
+/// `arr[i]` → `\Cf\Access::get($arr, $i)` (CF 1-based at runtime).
+pub fn emit_index_get(
+    container_php: &str,
+    index: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    if let Some(php_i) = fold_cf_list_index(index) {
+        // Keep fold proof (PHP 0-based key) but throw on OOR like CF — raw `$a[n]` only warns.
+        format!("\\Cf\\Access::phpGet({}, {})", container_php, php_i)
+    } else {
+        let i = emit_expr(index, file, diag);
+        format!("\\Cf\\Access::get({}, {})", container_php, i)
+    }
+}
+
+/// PHP key inside `[...]`: folded literal `0`, or `\Cf\Access::key($c, $i)` for dynamics.
+pub fn emit_index_key_expr(
+    container_php: &str,
+    index: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    if let Some(php_i) = fold_cf_list_index(index) {
+        php_i.to_string()
+    } else {
+        let i = emit_expr(index, file, diag);
+        format!("\\Cf\\Access::key({}, {})", container_php, i)
+    }
+}
+
+/// L-value / write slot: `$arr[0]` or `$arr[\Cf\Access::key($arr, $i)]`.
+pub fn emit_index_lvalue(
+    container_php: &str,
+    index: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    let key = emit_index_key_expr(container_php, index, file, diag);
+    format!("{}[{}]", container_php, key)
+}
+
 /// Convert an `Expression` AST node to a PHP expression string.
 pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) -> String {
     match expr {
@@ -49,7 +119,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             // `variables[...]` / `variables.foo` via path on bare name
             if scope.is_none() && name.eq_ignore_ascii_case("variables") {
                 let mut php = if emit_ctx::in_class() {
-                    "$this->__cf_vars".to_string()
+                    "$this->variables".to_string()
                 } else {
                     "$GLOBALS['variables']".to_string()
                 };
@@ -59,8 +129,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                             php.push_str(&format!("['{}']", f.to_lowercase()));
                         }
                         PathSegment::Index(i) => {
-                            let idx = emit_expr(i, file, diag);
-                            php.push_str(&format!("[__cf_i({})]", idx));
+                            php = emit_index_lvalue(&php, i, file, diag);
                         }
                     }
                 }
@@ -74,8 +143,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                             php.push_str(&format!("['{}']", f.to_lowercase()));
                         }
                         PathSegment::Index(i) => {
-                            let idx = emit_expr(i, file, diag);
-                            php.push_str(&format!("[__cf_i({})]", idx));
+                            php = emit_index_lvalue(&php, i, file, diag);
                         }
                     }
                 }
@@ -91,17 +159,16 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             let mut php = scope_map::map_scope(scope_str, name, file, loc.start_line, loc.start_col, diag);
             for seg in path {
                 match seg {
-                    // `.field` may be struct key or CFC public property
+                    // `.field` may be struct key or CFC public property; preserve spelling for CS structs.
                     PathSegment::Field(f) => {
                         php = format!(
-                            "__cf_dot({}, '{}')",
+                            "\\Cf\\Access::property({}, '{}')",
                             php,
-                            f.to_lowercase().replace('\'', "\\'")
+                            f.replace('\\', "\\\\").replace('\'', "\\'")
                         );
                     }
                     PathSegment::Index(i) => {
-                        let idx = emit_expr(i, file, diag);
-                        php = format!("__cf_aget({}, {})", php, idx);
+                        php = emit_index_get(&php, i, file, diag);
                     }
                 }
             }
@@ -116,15 +183,15 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 BinaryOperator::Sub => format!("({} - {})", l, r),
                 BinaryOperator::Mul => format!("({} * {})", l, r),
                 BinaryOperator::Div => format!(
-                    "(function($__a,$__b){{ if ((float)$__b == 0.0) throw new \\CfExpressionException('Division by zero'); return $__a / $__b; }})({}, {})",
+                    "(function($a,$b){{ if ((float)$b == 0.0) throw new \\Cf\\ExpressionException('Division by zero'); return $a / $b; }})({}, {})",
                     l, r
                 ),
                 BinaryOperator::IntDiv => format!("intdiv({}, {})", l, r),
                 BinaryOperator::Mod => format!("({} % {})", l, r),
                 BinaryOperator::Pow => format!("({} ** {})", l, r),
-                BinaryOperator::Concat => format!("(__cf_str({}) . __cf_str({}))", l, r),
-                BinaryOperator::Eq | BinaryOperator::Is => format!("__cf_eq({}, {})", l, r),
-                BinaryOperator::Neq | BinaryOperator::IsNot => format!("__cf_neq({}, {})", l, r),
+                BinaryOperator::Concat => format!("(\\Cf\\Value::string({}) . \\Cf\\Value::string({}))", l, r),
+                BinaryOperator::Eq | BinaryOperator::Is => format!("\\Cf\\Value::equals({}, {})", l, r),
+                BinaryOperator::Neq | BinaryOperator::IsNot => format!("\\Cf\\Value::notEquals({}, {})", l, r),
                 BinaryOperator::Lt => format!("({} < {})", l, r),
                 BinaryOperator::Lte => format!("({} <= {})", l, r),
                 BinaryOperator::Gt => format!("({} > {})", l, r),
@@ -137,9 +204,9 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 BinaryOperator::Elvis => format!("({} ?? {})", l, r),
                 BinaryOperator::Identical => format!("({} === {})", l, r),
                 BinaryOperator::NotIdentical => format!("({} !== {})", l, r),
-                BinaryOperator::Contains => format!("str_contains(__cf_str({}), __cf_str({}))", l, r),
+                BinaryOperator::Contains => format!("str_contains(\\Cf\\Value::string({}), \\Cf\\Value::string({}))", l, r),
                 BinaryOperator::NotContains => {
-                    format!("!str_contains(__cf_str({}), __cf_str({}))", l, r)
+                    format!("!str_contains(\\Cf\\Value::string({}), \\Cf\\Value::string({}))", l, r)
                 }
             }
         }
@@ -147,7 +214,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         Expression::UnaryOp { op, expr, .. } => match op {
             UnaryOperator::Neg => format!("(-{})", emit_expr(expr, file, diag)),
             UnaryOperator::Pos => format!("(+{})", emit_expr(expr, file, diag)),
-            UnaryOperator::Not => format!("(!__cf_bool({}))", emit_expr(expr, file, diag)),
+            UnaryOperator::Not => format!("(!\\Cf\\Value::asBool({}))", emit_expr(expr, file, diag)),
             UnaryOperator::PreIncrement => {
                 format!("(++{})", emit_lvalue(expr.as_ref(), file, diag))
             }
@@ -231,15 +298,17 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
 
         Expression::FieldAccess { object, field, .. } => {
             let obj = emit_expr(object, file, diag);
-            // CF `.` is struct key or object property (case-insensitive)
-            format!("__cf_dot({}, '{}')", obj, field.to_lowercase().replace('\'', "\\'"))
+            // Preserve declared spelling; \\Cf\\Access::property applies case policy per struct type.
+            format!(
+                "\\Cf\\Access::property({}, '{}')",
+                obj,
+                field.replace('\\', "\\\\").replace('\'', "\\'")
+            )
         }
 
         Expression::Subscript { base, index, .. } => {
             let b = emit_expr(base, file, diag);
-            let i = emit_expr(index, file, diag);
-            // Read path: validate 1-based list indexes / preserve struct string keys.
-            format!("__cf_aget({}, {})", b, i)
+            emit_index_get(&b, index, file, diag)
         }
 
         Expression::ArrayLiteral { elements, .. } => {
@@ -249,9 +318,10 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         }
 
         Expression::StructLiteral { entries, .. } => {
-            // CfStruct (not bare ArrayObject) so empty `{}` is not isArray()/array_is_list.
+            // Cf\\Struct (not bare ArrayObject) so empty `{}` is not isArray()/array_is_list.
+            // Preserve declared key spelling (case-sensitive structs / JSON / append).
             if entries.is_empty() {
-                return "new \\CfStruct([])".to_string();
+                return "new \\Cf\\Struct([])".to_string();
             }
             let pairs: Vec<String> = entries
                 .iter()
@@ -259,7 +329,6 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                     let key = match k {
                         Expression::StringLiteral { value, .. } => {
                             let escaped = value
-                                .to_lowercase()
                                 .replace('\\', "\\\\")
                                 .replace('"', "\\\"")
                                 .replace('$', "\\$");
@@ -271,14 +340,14 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                     format!("{} => {}", key, val)
                 })
                 .collect();
-            format!("new \\CfStruct([{}])", pairs.join(", "))
+            format!("new \\Cf\\Struct([{}])", pairs.join(", "))
         }
 
         Expression::Ternary { cond, then_expr, else_expr, .. } => {
             let c = emit_expr(cond, file, diag);
             let t = emit_expr(then_expr, file, diag);
             let e = emit_expr(else_expr, file, diag);
-            format!("(__cf_bool({}) ? {} : {})", c, t, e)
+            format!("(\\Cf\\Value::asBool({}) ? {} : {})", c, t, e)
         }
 
         Expression::Interpolated { parts, .. } => {
@@ -295,7 +364,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                             .replace('$', "\\$");
                         format!("\"{}\"", escaped)
                     }
-                    InterpolatedPart::Expr(e) => format!("__cf_str({})", emit_expr(e, file, diag)),
+                    InterpolatedPart::Expr(e) => format!("\\Cf\\Value::string({})", emit_expr(e, file, diag)),
                 })
                 .collect();
             if segments.len() == 1 {
@@ -319,12 +388,12 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             let joined = php_args.join(", ");
             if joined.is_empty() {
                 format!(
-                    "__cf_create_object('component', '{}')",
+                    "\\Cf\\create_object('component', '{}')",
                     class_name.replace('\'', "\\'")
                 )
             } else {
                 format!(
-                    "__cf_create_object('component', '{}', {})",
+                    "\\Cf\\create_object('component', '{}', {})",
                     class_name.replace('\'', "\\'"),
                     joined
                 )
@@ -384,7 +453,7 @@ fn emit_inline_component(
         None,
     );
     w.indent();
-    w.writeln("public $__cf_vars = [];", None);
+    w.writeln("public $variables = [];", None);
     for p in properties {
         let default_str = p
             .default
@@ -396,7 +465,7 @@ fn emit_inline_component(
             Some(&p.loc),
         );
     }
-    w.writeln("public function __construct(...$__cf_ctor_args) {", None);
+    w.writeln("public function __construct(...$args) {", None);
     w.indent();
     emit_ctx::with_in_class(true, || {
         for s in init_body {
@@ -404,7 +473,7 @@ fn emit_inline_component(
         }
     });
     w.writeln(
-        "if (count($__cf_ctor_args) > 0 && method_exists($this, 'init')) { $this->init(...$__cf_ctor_args); }",
+        "if (count($args) > 0 && method_exists($this, 'init')) { $this->init(...$args); }",
         None,
     );
     w.dedent();
@@ -429,18 +498,17 @@ pub fn emit_lvalue_expr(
     emit_lvalue(expr, file, diag)
 }
 
-/// L-value form for ++/-- and assignments into subscripts (not `__cf_aget(...)` / `__cf_dot(...)`).
+/// L-value form for ++/-- and assignments into subscripts (not `\\Cf\\Access::get(...)` / `\\Cf\\Access::property(...)`).
 fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) -> String {
     match expr {
         Expression::Subscript { base, index, .. } => {
             let b = emit_expr(base, file, diag);
-            let i = emit_expr(index, file, diag);
-            format!("{}[__cf_idx({}, {})]", b, b, i)
+            emit_index_lvalue(&b, index, file, diag)
         }
         Expression::FieldAccess { object, field, .. } => {
-            // Mutable array/struct slot (CFC property writes go through __cf_dot_set in Set).
+            // Preserve spelling for case-sensitive structs (++/-- path).
             let obj = emit_expr(object, file, diag);
-            format!("{}['{}']", obj, field.to_lowercase().replace('\'', "\\'"))
+            format!("{}['{}']", obj, field.replace('\\', "\\\\").replace('\'', "\\'"))
         }
         Expression::Variable {
             scope,
@@ -448,14 +516,14 @@ fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) ->
             path,
             loc,
         } if !path.is_empty() => {
-            // Must not use __cf_dot()/__cf_aget() — those are rvalues only.
+            // Must not use \\Cf\\Access::property()/\\Cf\\Access::get() — those are rvalues only.
             let scope_str = scope.as_deref().unwrap_or("");
             let mut php =
                 scope_map::map_scope(scope_str, name, file, loc.start_line, loc.start_col, diag);
             // Special-case bare `variables` / `arguments` roots (same as emit_expr).
             if scope.is_none() && name.eq_ignore_ascii_case("variables") {
                 php = if emit_ctx::in_class() {
-                    "$this->__cf_vars".to_string()
+                    "$this->variables".to_string()
                 } else {
                     "$GLOBALS['variables']".to_string()
                 };
@@ -465,12 +533,15 @@ fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) ->
             for seg in path {
                 match seg {
                     PathSegment::Field(f) => {
-                        php.push_str(&format!("['{}']", f.to_lowercase().replace('\'', "\\'")));
+                        // Preserve spelling; callers that need case policy use \\Cf\\Access::setProperty.
+                        php.push_str(&format!(
+                            "['{}']",
+                            f.replace('\\', "\\\\").replace('\'', "\\'")
+                        ));
                     }
                     PathSegment::Index(i) => {
-                        let idx = emit_expr(i, file, diag);
-                        php = format!("{}[__cf_idx({}, {})]", php, php, idx);
-                    }
+                            php = emit_index_lvalue(&php, i, file, diag);
+                        }
                 }
             }
             php
@@ -620,5 +691,122 @@ fn collect_free_vars_expr(expr: &Expression, bound: &[String], out: &mut Vec<Str
             collect_free_vars_stmts(body, &nested_bound, out);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use crate::diagnostics::DiagnosticCollector;
+
+    fn gen_expr(src: &str) -> String {
+        let mut diag = DiagnosticCollector::new();
+        // Wrap in a cfset so we get a full document emit, then also test emit_expr via parse of expression side.
+        let doc = crate::parser::parse(
+            &format!("<cfset x = {src}>"),
+            "t.cfm",
+            &mut diag,
+        )
+        .expect("parse");
+        let (php, _) = crate::codegen::generate(
+            &doc,
+            "t.cfm",
+            &crate::cli::Options::default(),
+            &mut diag,
+        );
+        php
+    }
+
+    #[test]
+    fn literal_index_one_folds_to_php_zero() {
+        let php = gen_expr("[10,20,30][1]");
+        assert!(
+            php.contains("Access::phpGet(") && php.contains(", 0)"),
+            "expected folded phpGet(..., 0), got:\n{php}"
+        );
+        assert!(
+            !php.contains("Access::get([10,20,30], 1)"),
+            "literal read should not use CF-index Access::get, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn literal_index_three_folds_to_php_two() {
+        let php = gen_expr("arr[3]");
+        assert!(
+            php.contains("Access::phpGet($arr, 2)") || php.contains("phpGet($arr, 2)"),
+            "expected arr[3] folded to phpGet(..., 2), got:\n{php}"
+        );
+        assert!(
+            !php.contains("Access::get($arr, 3)") && !php.contains("Access::get($arr,3)"),
+            "literal should not call Access::get with CF index, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn dynamic_index_uses_access_get() {
+        let php = gen_expr("arr[i]");
+        assert!(
+            php.contains("Access::get"),
+            "dynamic index should use Access::get, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn array_delete_at_literal_one_emits_php_zero() {
+        let php = gen_expr("arrayDeleteAt(arr, 1)");
+        assert!(
+            php.contains("array_delete_at($arr, 0)"),
+            "CF position 1 must emit PHP offset 0, got:\n{php}"
+        );
+        assert!(
+            !php.contains("array_delete_at($arr, 1)"),
+            "must not pass CF 1 through unchanged, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn array_insert_at_literal_one_emits_php_zero() {
+        let php = gen_expr("arrayInsertAt(arr, 1, \"x\")");
+        assert!(
+            php.contains("array_insert_at($arr, 0,"),
+            "CF position 1 must emit PHP offset 0, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn array_slice_literal_one_emits_php_zero() {
+        let php = gen_expr("arraySlice(arr, 1, 2)");
+        assert!(
+            php.contains("array_slice($arr, 0, 2)"),
+            "CF offset 1 must emit PHP offset 0, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn array_set_literal_range_folds_to_php_zero_based() {
+        let php = gen_expr("arraySet(arr, 1, 3, 0)");
+        assert!(
+            php.contains("array_set($arr, 0, 2, 0)"),
+            "CF range 1..3 must emit PHP 0..2, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn array_swap_literal_one_and_two_fold() {
+        let php = gen_expr("arraySwap(arr, 1, 2)");
+        assert!(
+            php.contains("array_swap($arr, 0, 1)"),
+            "CF positions 1,2 must emit PHP 0,1, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn array_delete_at_dynamic_subtracts_one() {
+        let php = gen_expr("arrayDeleteAt(arr, i)");
+        assert!(
+            php.contains("(($i) - 1)") || php.contains("(($i)-1)"),
+            "dynamic CF position must convert with -1, got:\n{php}"
+        );
     }
 }

@@ -52,7 +52,7 @@ pub fn map_scope(
         "" => format!("${}", name.to_lowercase()),
         // Inside a CFC, `variables` is per-instance private state — not the page scope.
         "variables" if emit_ctx::in_class() => {
-            format!("$this->__cf_vars['{}']", name.to_lowercase())
+            format!("$this->variables['{}']", name.to_lowercase())
         }
         "variables" => format!("$GLOBALS['variables']['{}']", name.to_lowercase()),
         "local" => format!("$local['{}']", name.to_lowercase()),
@@ -61,9 +61,10 @@ pub fn map_scope(
         "url" => format!("$_GET['{}']", name),
         "form" => format!("$_POST['{}']", name),
         "session" => format!("$_SESSION['{}']", name),
-        // Per-app bucket via __cf_app_bind_scope(this.name); keys keep CF identifier case.
-        "application" => format!("$GLOBALS['application']['{}']", name),
-        "request" => format!("$GLOBALS['request']['{}']", name),
+        // CF application scope → Cf\ApplicationScope (not $GLOBALS, not App\Application).
+        "application" => format!("\\Cf\\ApplicationScope::bag()['{}']", name),
+        // CF request scope (mutable stash) — not $_SERVER / HTTP.
+        "request" => format!("\\Cf\\Request::bag()['{}']", name),
         "cookie" => format!("$_COOKIE['{}']", name),
         "this" => format!("$this->{}", name),
 
@@ -154,6 +155,19 @@ mod tests {
     #[test]
     fn session_scope() {
         assert_eq!(map("session", "userId"), "$_SESSION['userId']");
+    }
+
+    #[test]
+    fn application_scope_uses_cf_object() {
+        assert_eq!(
+            map("application", "booted"),
+            "\\Cf\\ApplicationScope::bag()['booted']"
+        );
+    }
+
+    #[test]
+    fn request_scope_uses_cf_object() {
+        assert_eq!(map("request", "flag"), "\\Cf\\Request::bag()['flag']");
     }
 
     #[test]
