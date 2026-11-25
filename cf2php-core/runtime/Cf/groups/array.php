@@ -22,32 +22,24 @@ function array_resize($arr, $size) { $size = (int)$size; if ($arr instanceof \Ar
 function array_set($arr, $from, $to, $val) { $from = (int)$from; $to = (int)$to; for ($i = $from; $i <= $to; $i++) { $arr[$i] = $val; } return true; }
 function array_swap($arr, $i, $j) { $i=(int)$i; $j=(int)$j; $t=$arr[$i]; $arr[$i]=$arr[$j]; $arr[$j]=$t; return true; }
 /**
- * Declared callback arity. CF UDFs/closures are emitted as `function(...$__cf_args)`,
- * so a variadic param means "accept the full CF signature" (value, index, array[, …]).
+ * Declared callback arity (formals only). UDFs/closures are emitted as
+ * `function($a, $b = …, ...$arguments)` — ignore the trailing CF bag.
  */
 function cb_arity($cb)
 {
     try {
+        $count = static function ($r): int {
+            $n = $r->getNumberOfParameters();
+            return $r->isVariadic() ? max(0, $n - 1) : $n;
+        };
         if ($cb instanceof \Closure || (\is_object($cb) && \method_exists($cb, '__invoke'))) {
-            $r = new \ReflectionFunction($cb);
-            if ($r->isVariadic()) {
-                return 4;
-            }
-            return $r->getNumberOfParameters();
+            return $count(new \ReflectionFunction($cb));
         }
         if (\is_string($cb) && \function_exists($cb)) {
-            $r = new \ReflectionFunction($cb);
-            if ($r->isVariadic()) {
-                return 4;
-            }
-            return $r->getNumberOfParameters();
+            return $count(new \ReflectionFunction($cb));
         }
         if (\is_array($cb)) {
-            $r = new \ReflectionMethod($cb[0], $cb[1]);
-            if ($r->isVariadic()) {
-                return 4;
-            }
-            return $r->getNumberOfParameters();
+            return $count(new \ReflectionMethod($cb[0], $cb[1]));
         }
     } catch (\Throwable $e) {
     }

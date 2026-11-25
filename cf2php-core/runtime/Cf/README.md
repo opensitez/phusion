@@ -19,4 +19,4 @@ Hand-written / maintained PHP compatibility shims for cf2php.
 | sql | PDO / datasources |
 | app | Application.cfc lifecycle |
 
-Later: move symbols into `namespace Cf` and drop `__cf_` prefixes as call sites migrate.
+Symbols live in `namespace Cf`. Prefer CF names (`$arguments`) over `__cf_` mangling in emit.

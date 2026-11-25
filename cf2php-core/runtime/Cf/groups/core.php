@@ -655,7 +655,60 @@ function arg_collection($bag): array
 }
 
 /**
- * Build CF `arguments` from a UDF `...$varargs` capture.
+ * Sentinel for "parameter omitted" on PHP formals (optional CF args).
+ * Distinguishes `foo()` from `foo(null)` when enableNullSupport is on.
+ * Emitted as `new \Cf\ArgOmit()` in parameter defaults (PHP 8.1+ new-in-initializer).
+ */
+final class ArgOmit
+{
+    public function __construct()
+    {
+    }
+}
+
+function arg_is_omit($v): bool
+{
+    return $v instanceof ArgOmit;
+}
+
+/**
+ * Build CF `arguments` from declared PHP formals + `...$rest` extras.
+ * Omitted formals (ArgOmit) stay out of the bag until defaults run.
+ *
+ * @param array<string,mixed> $formals name → value (may be ArgOmit)
+ * @param array<int|string,mixed> $rest
+ */
+function args_finish(array $formals, array $rest = []): \ArrayObject
+{
+    $bag = [];
+    $declared = [];
+    foreach ($formals as $k => $v) {
+        $lk = \strtolower((string) $k);
+        $declared[] = $lk;
+        if (!arg_is_omit($v)) {
+            $bag[$lk] = $v;
+        }
+    }
+    $nDecl = \count($declared);
+    $isList = $rest === [] || \array_keys($rest) === \range(0, \count($rest) - 1);
+    if ($isList) {
+        foreach ($rest as $i => $v) {
+            $bag[(string) ($nDecl + (int) $i + 1)] = $v;
+        }
+    } else {
+        foreach ($rest as $k => $v) {
+            if (\is_int($k) || (\is_string($k) && \ctype_digit((string) $k))) {
+                $bag[(string) ($nDecl + (int) $k + 1)] = $v;
+            } else {
+                $bag[\strtolower((string) $k)] = $v;
+            }
+        }
+    }
+    return new \ArrayObject($bag);
+}
+
+/**
+ * Build CF `arguments` from a UDF `...$varargs` capture (legacy / fully-variadic).
  * Storage is name → value (and `"1"`,`"2"`,… for nameless extras). `arg_at` handles positions.
  *
  * @param list<string> $declared
@@ -820,4 +873,77 @@ function invoke($fn, $args = null)
         return $callable(...$bag);
     }
     return $callable(...\array_values($bag));
+}
+
+/* ─── Random (CF rand / randomize / randRange) ───────────────────────────── */
+
+/**
+ * Seed the CF PRNG. Returns the seed (CF randomize return value).
+ * Algorithm names (SHA1PRNG, …) are accepted and ignored — one stream is enough
+ * for suite semantics.
+ */
+function cf_randomize($seed, $algorithm = null)
+{
+    $seed = (int) $seed;
+    $GLOBALS['__cf_rand_algo'] = $algorithm === null ? null : (string) $algorithm;
+    \mt_srand($seed);
+    return $seed;
+}
+
+/** CF `rand()` / `rand(algorithm)` → float in [0, 1). */
+function cf_rand($algorithm = null): float
+{
+    if ($algorithm !== null) {
+        $GLOBALS['__cf_rand_algo'] = (string) $algorithm;
+    }
+    // Exclusive of 1.0.
+    return \mt_rand() / (\mt_getrandmax() + 1.0);
+}
+
+/** CF `randRange(lo, hi)` — inclusive integers; swaps reversed bounds. */
+function cf_rand_range($lo, $hi, $algorithm = null): int
+{
+    if ($algorithm !== null) {
+        $GLOBALS['__cf_rand_algo'] = (string) $algorithm;
+    }
+    $a = (int) $lo;
+    $b = (int) $hi;
+    if ($a > $b) {
+        $t = $a;
+        $a = $b;
+        $b = $t;
+    }
+    return \mt_rand($a, $b);
+}
+
+/* ─── Bitwise (coerce numeric text; CF bitSHLN / bitSHRN aliases) ─────────── */
+
+function bit_and($a, $b): int
+{
+    return ((int) $a) & ((int) $b);
+}
+
+function bit_or($a, $b): int
+{
+    return ((int) $a) | ((int) $b);
+}
+
+function bit_xor($a, $b): int
+{
+    return ((int) $a) ^ ((int) $b);
+}
+
+function bit_not($a): int
+{
+    return ~((int) $a);
+}
+
+function bit_shl($n, $count): int
+{
+    return ((int) $n) << ((int) $count);
+}
+
+function bit_shr($n, $count): int
+{
+    return ((int) $n) >> ((int) $count);
 }

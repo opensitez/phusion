@@ -390,38 +390,78 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "MIN" => format!("min({}, {})", get(args, 0), get(args, 1)),
         "PI" => "M_PI".to_string(),
         "RAND" | "RND" => {
-            if args.len() >= 2 {
-                format!("rand({}, {})", get(args, 0), get(args, 1))
+            // CF rand([algorithm]) → [0,1). Optional algorithm name is accepted.
+            if args.is_empty() {
+                "\\Cf\\cf_rand()".to_string()
             } else {
-                "rand()".to_string()
+                format!("\\Cf\\cf_rand({})", get(args, 0))
             }
         }
-        "RANDOMIZE" => format!("srand({})", get(args, 0)),
+        "RANDOMIZE" => {
+            if args.len() > 1 {
+                format!("\\Cf\\cf_randomize({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\cf_randomize({})", get(args, 0))
+            }
+        }
+        "RANDRANGE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\cf_rand_range({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\cf_rand_range({}, {})", get(args, 0), get(args, 1))
+            }
+        }
         "VAL" => format!("floatval({})", get(args, 0)),
         "SIN" => format!("sin({})", get(args, 0)),
         "COS" => format!("cos({})", get(args, 0)),
         "TAN" => format!("tan({})", get(args, 0)),
         "ATAN" | "ATN" => format!("atan({})", get(args, 0)),
-        "BITAND" => format!("({} & {})", get(args, 0), get(args, 1)),
-        "BITOR" => format!("({} | {})", get(args, 0), get(args, 1)),
-        "BITXOR" => format!("({} ^ {})", get(args, 0), get(args, 1)),
-        "BITNOT" => format!("(~{})", get(args, 0)),
-        "BITSHIFTLEFT" => format!("({} << {})", get(args, 0), get(args, 1)),
-        "BITSHIFTRIGHT" => format!("({} >> {})", get(args, 0), get(args, 1)),
+        "BITAND" => format!("\\Cf\\bit_and({}, {})", get(args, 0), get(args, 1)),
+        "BITOR" => format!("\\Cf\\bit_or({}, {})", get(args, 0), get(args, 1)),
+        "BITXOR" => format!("\\Cf\\bit_xor({}, {})", get(args, 0), get(args, 1)),
+        "BITNOT" => format!("\\Cf\\bit_not({})", get(args, 0)),
+        "BITSHIFTLEFT" | "BITSHLN" => {
+            format!("\\Cf\\bit_shl({}, {})", get(args, 0), get(args, 1))
+        }
+        "BITSHIFTRIGHT" | "BITSHRN" => {
+            format!("\\Cf\\bit_shr({}, {})", get(args, 0), get(args, 1))
+        }
 
         // ─── Date Functions ───────────────────────────────────────────────────
         "NOW" => "new \\DateTime()".to_string(),
         "DATE" => "date('Y-m-d')".to_string(),
         "TIME" => "date('H:i:s')".to_string(),
         "YEAR" => format!("(int)\\Cf\\dt({})->format('Y')", get(args, 0)),
-        "MONTH" => format!("(int)\\Cf\\dt({})->format('m')", get(args, 0)),
-        "DAY" => format!("(int)\\Cf\\dt({})->format('d')", get(args, 0)),
-        "HOUR" => format!("(int)\\Cf\\dt({})->format('H')", get(args, 0)),
+        "MONTH" => format!("(int)\\Cf\\dt({})->format('n')", get(args, 0)),
+        "DAY" => format!("(int)\\Cf\\dt({})->format('j')", get(args, 0)),
+        "HOUR" => format!("(int)\\Cf\\dt({})->format('G')", get(args, 0)),
         "MINUTE" => format!("(int)\\Cf\\dt({})->format('i')", get(args, 0)),
         "SECOND" => format!("(int)\\Cf\\dt({})->format('s')", get(args, 0)),
         "DAYSINMONTH" => format!("(int)\\Cf\\dt({})->format('t')", get(args, 0)),
+        "DAYOFYEAR" => format!("((int)\\Cf\\dt({})->format('z') + 1)", get(args, 0)),
+        "DAYOFWEEK" => format!("(int)\\Cf\\dt({})->format('w') + 1", get(args, 0)),
+        "WEEKOFYEAR" | "WEEK" => format!("(int)\\Cf\\dt({})->format('W')", get(args, 0)),
+        "QUARTER" => format!("(int)ceil(((int)\\Cf\\dt({})->format('n')) / 3)", get(args, 0)),
         "DATEADD" => format!("\\Cf\\date_add({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
         "DATEDIFF" => format!("\\Cf\\date_diff({}, {}, {})", get(args, 0), get(args, 1), get(args, 2)),
+        "DATECOMPARE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\date_compare({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\date_compare({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "DATEPART" => format!("\\Cf\\date_part({}, {})", get(args, 0), get(args, 1)),
         "DATEFORMAT" => {
             if args.len() > 1 {
                 format!("\\Cf\\date_format({}, {})", get(args, 0), get(args, 1))
@@ -429,23 +469,129 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("\\Cf\\date_format({})", get(args, 0))
             }
         }
-        "TIMEFORMAT" => format!("\\Cf\\dt({})->format('H:i:s')", get(args, 0)),
+        "TIMEFORMAT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\time_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\time_format({})", get(args, 0))
+            }
+        }
+        "DATETIMEFORMAT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\date_time_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\date_time_format({})", get(args, 0))
+            }
+        }
         "ISDATE" => format!("\\Cf\\is_date({})", get(args, 0)),
-        "PARSEDATETIME" => format!("\\Cf\\dt({})", get(args, 0)),
+        "PARSEDATETIME" => {
+            if args.len() > 1 {
+                format!("\\Cf\\parse_datetime({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\parse_datetime({})", get(args, 0))
+            }
+        }
         "CREATEDATETIME" => {
-            if args.len() >= 6 {
+            if args.len() >= 7 {
                 format!(
-                    "(new \\DateTime(sprintf('%04d-%02d-%02d %02d:%02d:%02d', {}, {}, {}, {}, {}, {})))",
-                    get(args, 0), get(args, 1), get(args, 2), get(args, 3), get(args, 4), get(args, 5)
+                    "\\Cf\\create_datetime({}, {}, {}, {}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3),
+                    get(args, 4),
+                    get(args, 5),
+                    get(args, 6)
+                )
+            } else if args.len() >= 6 {
+                format!(
+                    "\\Cf\\create_datetime({}, {}, {}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3),
+                    get(args, 4),
+                    get(args, 5)
                 )
             } else {
                 format!("\\Cf\\dt({})", get(args, 0))
             }
         }
         "CREATEDATE" => format!(
-            "(new \\DateTime(sprintf('%04d-%02d-%02d', {}, {}, {})))",
-            get(args, 0), get(args, 1), get(args, 2)
+            "\\Cf\\create_date({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
         ),
+        "CREATETIME" => format!(
+            "\\Cf\\create_time({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "CREATEODBCDATE" => format!("\\Cf\\create_odbc_date({})", get(args, 0)),
+        "CREATEODBCTIME" => format!("\\Cf\\create_odbc_time({})", get(args, 0)),
+        "CREATEODBCDATETIME" => format!("\\Cf\\create_odbc_datetime({})", get(args, 0)),
+        "DATECONVERT" => format!("\\Cf\\date_convert({}, {})", get(args, 0), get(args, 1)),
+        "SETTIMEZONE" => format!("\\Cf\\tz_set({})", get(args, 0)),
+        "GETTIMEZONE" => "\\Cf\\tz_get()".to_string(),
+        "GETTIMEZONEINFO" => {
+            "([ 'utcTotalOffset' => (int)(new \\DateTime('now', new \\DateTimeZone(\\Cf\\tz_get())))->getOffset(), 'timezone' => \\Cf\\tz_get() ])".to_string()
+        }
+        "SETLOCALE" => format!("\\Cf\\locale_set({})", get(args, 0)),
+        "GETLOCALE" => "\\Cf\\locale_get()".to_string(),
+        "LSNUMBERFORMAT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\ls_number_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\ls_number_format({})", get(args, 0))
+            }
+        }
+        "LSCURRENCYFORMAT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\ls_currency_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\ls_currency_format({})", get(args, 0))
+            }
+        }
+        "LSEUROCURRENCYFORMAT" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\ls_euro_currency_format({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\ls_euro_currency_format({})", get(args, 0))
+            }
+        }
+        "LSDATEFORMAT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\ls_date_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\ls_date_format({})", get(args, 0))
+            }
+        }
+        "LSTIMEFORMAT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\ls_time_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\ls_time_format({})", get(args, 0))
+            }
+        }
+        "LSDATETIMEFORMAT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\ls_datetime_format({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\ls_datetime_format({})", get(args, 0))
+            }
+        }
+        "LSPARSENUMBER" => format!("\\Cf\\ls_parse_number({})", get(args, 0)),
+        "LSPARSECURRENCY" => format!("\\Cf\\ls_parse_currency({})", get(args, 0)),
+        "LSPARSEDATETIME" => format!("\\Cf\\ls_parse_datetime({})", get(args, 0)),
+        "LSISNUMERIC" => format!("\\Cf\\ls_is_numeric({})", get(args, 0)),
+        "LSISCURRENCY" => format!("\\Cf\\ls_is_currency({})", get(args, 0)),
+        "LSISDATE" => format!("\\Cf\\ls_is_date({})", get(args, 0)),
         "JAVACAST" => {
             // javacast("null", "") → null; other types fall through as value
             let ty = get(args, 0);
@@ -459,7 +605,10 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             // CreateTimeSpan(days, hours, minutes, seconds) → seconds
             format!(
                 "({} * 86400 + {} * 3600 + {} * 60 + {})",
-                get(args, 0), get(args, 1), get(args, 2), get(args, 3)
+                get(args, 0),
+                get(args, 1),
+                get(args, 2),
+                get(args, 3)
             )
         }
 
@@ -987,7 +1136,17 @@ fn builtin_param_names(name: &str) -> Option<&'static [&'static str]> {
         "STRUCTINSERT" => &["struct", "key", "value", "allowoverwrite"],
         "DATEADD" => &["datepart", "number", "date"],
         "DATEDIFF" => &["datepart", "date1", "date2"],
-        "DATEFORMAT" | "TIMEFORMAT" => &["date", "mask"],
+        "DATECOMPARE" => &["date1", "date2", "datepart"],
+        "DATEPART" => &["datepart", "date"],
+        "DATEFORMAT" | "TIMEFORMAT" | "DATETIMEFORMAT" => &["date", "mask"],
+        "DATECONVERT" => &["conversiontype", "date"],
+        "CREATEDATE" => &["year", "month", "day"],
+        "CREATETIME" => &["hour", "minute", "second"],
+        "CREATEDATETIME" => &["year", "month", "day", "hour", "minute", "second"],
+        "SETTIMEZONE" | "GETTIMEZONE" => &["timezone"],
+        "SETLOCALE" => &["locale"],
+        "LSDATEFORMAT" | "LSTIMEFORMAT" | "LSDATETIMEFORMAT" => &["date", "mask"],
+        "LSNUMBERFORMAT" | "LSCURRENCYFORMAT" | "LSEUROCURRENCYFORMAT" => &["number", "type"],
         "LISTFIRST" | "LISTLAST" | "LISTLEN" => &["list", "delimiters"],
         "LISTGETAT" | "LISTSETAT" => &["list", "position", "value", "delimiters"],
         "MID" => &["string", "start", "count"],
@@ -1052,13 +1211,7 @@ pub fn resolve_named_args(name: &str, named: &[(String, String)]) -> Option<Vec<
 pub fn is_known_unmapped_builtin(name: &str) -> bool {
     matches!(
         name.to_uppercase().as_str(),
-        "GETTOKEN"
-            | "DAYOFWEEK"
-            | "DAYOFYEAR"
-            | "WEEKOFYEAR"
-            | "GETTIMEZONEINFO"
-            | "DATEPART"
-            | "LISTVALUECOUNT"
+        "GETTOKEN" | "LISTVALUECOUNT"
     )
 }
 

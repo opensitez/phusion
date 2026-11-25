@@ -751,64 +751,16 @@ fn emit_closure(
     diag: &mut DiagnosticCollector,
 ) -> String {
     let param_names: Vec<String> = args.iter().map(|a| a.name.to_lowercase()).collect();
-    let declared_list = param_names
-        .iter()
-        .map(|n| format!("'{}'", n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut free = Vec::new();
-    collect_free_vars_stmts(body, &param_names, &mut free);
-    free.sort();
-    free.dedup();
-    let use_clause = if free.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " use ({})",
-            free.iter()
-                .map(|n| format!("&${}", n))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
+    let use_clause = closure_use_clause(body, &param_names);
+    let (sig, formals_map) = crate::codegen::tag_gen::emit_udf_signature(args, file, diag);
     let mut w = crate::codegen::php_writer::PhpWriter::new(file, false);
     w.indent();
-    w.writeln("$local = [];", None);
-    w.writeln(
-        &format!(
-            "$arguments = \\Cf\\args_bind([{}], $__cf_args);",
-            declared_list
-        ),
-        None,
-    );
-    for a in args {
-        let pname = a.name.to_lowercase();
-        if let Some(d) = &a.default {
-            let dv = crate::codegen::tag_gen::emit_typed_default_pub(d, a.type_hint.as_deref(), file, diag);
-            w.writeln(
-                &format!(
-                    "if (!\\Cf\\arg_has($arguments, '{0}')) {{ $arguments['{0}'] = {1}; }}",
-                    pname, dv
-                ),
-                None,
-            );
-        }
-        w.writeln(
-            &format!(
-                "if (\\Cf\\arg_has($arguments, '{0}')) {{ ${0} = &$arguments['{0}']; }} else {{ ${0} = null; }}",
-                pname
-            ),
-            None,
-        );
-    }
+    crate::codegen::tag_gen::emit_udf_prologue(&mut w, args, &formals_map, file, diag);
     for s in body {
         crate::codegen::tag_gen::emit_statement(s, &mut w, file, diag);
     }
     let (code, _) = w.finish();
-    format!(
-        "function(...$__cf_args){} {{\n{} }}",
-        use_clause, code
-    )
+    format!("function({}){} {{\n{} }}", sig, use_clause, code)
 }
 
 /// `use (&$a, &$b)` clause for nested closures / nested FunctionDecls.

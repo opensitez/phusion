@@ -354,11 +354,6 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                 emit_ctx::register_udf(name)
             };
             let declared: Vec<String> = args.iter().map(|a| a.name.to_lowercase()).collect();
-            let declared_list = declared
-                .iter()
-                .map(|n| format!("'{}'", n))
-                .collect::<Vec<_>>()
-                .join(", ");
             let ret = return_type
                 .as_deref()
                 .and_then(|r| {
@@ -370,8 +365,8 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     }
                 })
                 .unwrap_or_default();
-            // Variadic capture so extra positional/named args land in `arguments`.
-            let sig = format!("...$__cf_args");
+            // Declared formals for readability; `...$arguments` only for extras / the CF bag.
+            let (sig, formals_map) = emit_udf_signature(args, file, diag);
             if in_class {
                 let vis = match access {
                     AccessModifier::Public | AccessModifier::Remote => "public",
@@ -394,94 +389,7 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                 w.writeln(&format!("function {}({}){} {{", php_name, sig, ret), Some(loc));
             }
             w.indent();
-            w.writeln("$local = [];", None);
-            w.writeln(
-                &format!(
-                    "$arguments = \\Cf\\args_bind([{}], $__cf_args);",
-                    declared_list
-                ),
-                None,
-            );
-            // Defaults / required / omitted-optional, then bind locals.
-            for a in args {
-                let pname = a.name.to_lowercase();
-                if let Some(d) = &a.default {
-                    let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
-                    w.writeln(
-                        &format!(
-                            "if (!\\Cf\\arg_has($arguments, '{0}')) {{ $arguments['{0}'] = {1}; }}",
-                            pname, dv
-                        ),
-                        None,
-                    );
-                } else if a.required {
-                    w.writeln(
-                        &format!(
-                            "if (!\\Cf\\arg_has($arguments, '{0}')) {{ throw new \\Cf\\ExpressionException('Missing required argument: {0}'); }}",
-                            pname
-                        ),
-                        None,
-                    );
-                }
-                // Omitted optional (no default) stays absent from arguments.
-                // Explicit null must bind (arg_has), matching CF enableNullSupport.
-                w.writeln(
-                    &format!(
-                        "if (\\Cf\\arg_has($arguments, '{0}')) {{ ${0} = &$arguments['{0}']; }} else {{ ${0} = null; }}",
-                        pname
-                    ),
-                    None,
-                );
-                match a.type_hint.as_deref().map(|t| t.to_lowercase()).as_deref() {
-                    Some("boolean") | Some("bool") => {
-                        w.writeln(
-                            &format!(
-                                "if (isset($arguments['{0}'])) {{ ${0} = \\Cf\\Value::requireBool(${0}); $arguments['{0}'] = ${0}; }}",
-                                pname
-                            ),
-                            None,
-                        );
-                    }
-                    Some("numeric") | Some("number") | Some("float") | Some("integer")
-                    | Some("int") => {
-                        w.writeln(
-                            &format!(
-                                "if (isset($arguments['{0}'])) {{ ${0} = \\Cf\\Value::number(${0}); $arguments['{0}'] = ${0}; }}",
-                                pname
-                            ),
-                            None,
-                        );
-                    }
-                    Some("array") => {
-                        w.writeln(
-                            &format!("if (isset($arguments['{0}']) && !\\Cf\\Value::isList(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type array'); }}", pname),
-                            None,
-                        );
-                    }
-                    Some("struct") => {
-                        w.writeln(
-                            &format!("if (isset($arguments['{0}']) && !\\Cf\\is_structish(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type struct'); }}", pname),
-                            None,
-                        );
-                    }
-                    Some("query") => {
-                        w.writeln(
-                            &format!("if (\\Cf\\arg_has($arguments, '{0}') && !\\Cf\\is_query(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type query'); }}", pname),
-                            None,
-                        );
-                    }
-                    Some("binary") => {
-                        w.writeln(
-                            &format!(
-                                "if (isset($arguments['{0}'])) {{ ${0} = \\Cf\\Value::asBinary(${0}); $arguments['{0}'] = ${0}; }}",
-                                pname
-                            ),
-                            None,
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            emit_udf_prologue(w, args, &formals_map, file, diag);
             let ret_coerce = return_type
                 .as_deref()
                 .map(|t| t.to_lowercase())
@@ -1602,57 +1510,145 @@ fn emit_typed_default(
     expr_gen::emit_expr(default, file, diag)
 }
 
-fn emit_param_list(args: &[ArgumentDecl], file: &str, diag: &mut DiagnosticCollector) -> String {
-    emit_param_list_with_inits(args, file, diag).0
-}
-
-/// PHP parameter list + body lines for non-constant CF defaults (e.g. `hi=arrayLen(a)`).
-pub fn emit_param_list_with_inits_pub(
+/// PHP signature + `args_finish` map for a UDF/closure.
+/// Declared params are real formals; `...$arguments` catches extras into the CF bag.
+/// Returns `(signature, formals_map_expr)` e.g. `("$a, $b = 1, ...$arguments", "['a' => $a, 'b' => $b]")`.
+pub fn emit_udf_signature(
     args: &[ArgumentDecl],
     file: &str,
     diag: &mut DiagnosticCollector,
-) -> (String, Vec<String>) {
-    emit_param_list_with_inits(args, file, diag)
-}
-
-fn emit_param_list_with_inits(
-    args: &[ArgumentDecl],
-    file: &str,
-    diag: &mut DiagnosticCollector,
-) -> (String, Vec<String>) {
-    let mut inits = Vec::new();
-    let params = args
-        .iter()
-        .map(|a| {
-            let th = a.type_hint.as_deref().unwrap_or("");
-            let php_th = php_type(th);
-            let type_hint = if php_th.is_empty() {
-                String::new()
+) -> (String, String) {
+    let mut params = Vec::new();
+    let mut finish = Vec::new();
+    for a in args {
+        let pname = a.name.to_lowercase();
+        finish.push(format!("'{}' => ${}", pname, pname));
+        if let Some(d) = &a.default {
+            if default_is_php_constant(d) {
+                let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
+                params.push(format!("${} = {}", pname, dv));
             } else {
-                format!("{} ", php_th)
-            };
-            let pname = a.name.to_lowercase();
-            if let Some(d) = &a.default {
-                if default_is_php_constant(d) {
-                    let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
-                    format!("{}${} = {}", type_hint, pname, dv)
-                } else {
-                    let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
-                    inits.push(format!(
-                        "if (${0} === null) {{ ${0} = {1}; }}",
-                        pname, dv
-                    ));
-                    format!("{}${} = null", type_hint, pname)
-                }
-            } else if a.required {
-                format!("{}${}", type_hint, pname)
-            } else {
-                format!("{}${} = null", type_hint, pname)
+                // Non-constant CF default applied in the prologue.
+                params.push(format!("${} = new \\Cf\\ArgOmit()", pname));
             }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    (params, inits)
+        } else if a.required {
+            params.push(format!("${}", pname));
+        } else {
+            // Optional with no default — omit vs explicit null via ArgOmit.
+            params.push(format!("${} = new \\Cf\\ArgOmit()", pname));
+        }
+    }
+    params.push("...$arguments".to_string());
+    (
+        params.join(", "),
+        format!("[{}]", finish.join(", ")),
+    )
+}
+
+/// `$local`, `args_finish`, defaults/required, formal↔arguments aliases, type checks.
+pub fn emit_udf_prologue(
+    w: &mut PhpWriter,
+    args: &[ArgumentDecl],
+    formals_map: &str,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) {
+    w.writeln("$local = [];", None);
+    w.writeln(
+        &format!(
+            "$arguments = \\Cf\\args_finish({}, $arguments);",
+            formals_map
+        ),
+        None,
+    );
+    for a in args {
+        let pname = a.name.to_lowercase();
+        if let Some(d) = &a.default {
+            let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
+            // Constant defaults already sit on the formal; still fill bag if omitted
+            // via argumentCollection edge paths. Non-constants always apply here.
+            w.writeln(
+                &format!(
+                    "if (!\\Cf\\arg_has($arguments, '{0}')) {{ $arguments['{0}'] = {1}; }}",
+                    pname, dv
+                ),
+                None,
+            );
+        } else if a.required {
+            w.writeln(
+                &format!(
+                    "if (!\\Cf\\arg_has($arguments, '{0}')) {{ throw new \\Cf\\ExpressionException('Missing required argument: {0}'); }}",
+                    pname
+                ),
+                None,
+            );
+        }
+        // Alias formal ↔ arguments entry (CF pass-by-ref for complex values).
+        w.writeln(
+            &format!(
+                "if (\\Cf\\arg_has($arguments, '{0}')) {{ ${0} = &$arguments['{0}']; }} else {{ ${0} = null; }}",
+                pname
+            ),
+            None,
+        );
+        match a.type_hint.as_deref().map(|t| t.to_lowercase()).as_deref() {
+            Some("boolean") | Some("bool") => {
+                w.writeln(
+                    &format!(
+                        "if (\\Cf\\arg_has($arguments, '{0}')) {{ ${0} = \\Cf\\Value::requireBool(${0}); $arguments['{0}'] = ${0}; }}",
+                        pname
+                    ),
+                    None,
+                );
+            }
+            Some("numeric") | Some("number") | Some("float") | Some("integer") | Some("int") => {
+                w.writeln(
+                    &format!(
+                        "if (\\Cf\\arg_has($arguments, '{0}')) {{ ${0} = \\Cf\\Value::number(${0}); $arguments['{0}'] = ${0}; }}",
+                        pname
+                    ),
+                    None,
+                );
+            }
+            Some("array") => {
+                w.writeln(
+                    &format!(
+                        "if (\\Cf\\arg_has($arguments, '{0}') && !\\Cf\\Value::isList(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type array'); }}",
+                        pname
+                    ),
+                    None,
+                );
+            }
+            Some("struct") => {
+                w.writeln(
+                    &format!(
+                        "if (\\Cf\\arg_has($arguments, '{0}') && !\\Cf\\is_structish(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type struct'); }}",
+                        pname
+                    ),
+                    None,
+                );
+            }
+            Some("query") => {
+                w.writeln(
+                    &format!(
+                        "if (\\Cf\\arg_has($arguments, '{0}') && !\\Cf\\is_query(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type query'); }}",
+                        pname
+                    ),
+                    None,
+                );
+            }
+            Some("binary") => {
+                w.writeln(
+                    &format!(
+                        "if (\\Cf\\arg_has($arguments, '{0}')) {{ ${0} = \\Cf\\Value::asBinary(${0}); $arguments['{0}'] = ${0}; }}",
+                        pname
+                    ),
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 fn default_is_php_constant(expr: &Expression) -> bool {
