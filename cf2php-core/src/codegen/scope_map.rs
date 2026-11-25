@@ -49,11 +49,9 @@ pub fn map_scope(
     match scope.to_lowercase().as_str() {
         // Page/variables scope is a real array so structKeyExists(variables, ...) works.
         // Identifiers are lowercased to mirror CF case-insensitive lookup.
-        // Inside functions, unscoped names resolve local → arguments → variables (CF).
-        "" if emit_ctx::in_function() => format!(
-            "\\Cf\\var_get('{}', isset($local) ? $local : null, isset($arguments) ? $arguments : null)",
-            name.to_lowercase()
-        ),
+        // Keep bare `$name` inside functions/closures so PHP `use` captures and
+        // `$local['x'] = &$x` bindings keep working. Do NOT route through var_get
+        // here — that broke CFC methods and closure capture.
         "" => format!("${}", name.to_lowercase()),
         // Inside a CFC, `variables` is per-instance private state — not the page scope.
         "variables" if emit_ctx::in_class() => {

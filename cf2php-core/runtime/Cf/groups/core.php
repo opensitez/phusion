@@ -830,6 +830,13 @@ function param_assert_type($value, string $type): void
         case 'date':
             $ok = \function_exists(__NAMESPACE__.'\\is_date') && is_date($value);
             break;
+        case 'binary':
+            // CF binary values are opaque byte strings in this runtime (toBinary → string).
+            $ok = \is_string($value);
+            break;
+        case 'function':
+            $ok = \is_callable($value);
+            break;
         default:
             // Component / interface type name (possibly dotted: components.Greeter).
             if (\function_exists(__NAMESPACE__.'\\is_instance_of')) {
