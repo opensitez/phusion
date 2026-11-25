@@ -214,4 +214,74 @@ mod grammar_smoke {
         walk(doc, &mut found);
         assert_eq!(found, Some(Rule::cf_savecontent), "got {:?}", found);
     }
+
+    #[test]
+    fn database_tags_parse() {
+        let samples = [
+            (
+                Rule::cf_query,
+                r#"<cfquery name="q" datasource="ds" dbtype="query" maxrows="10" result="r">SELECT 1</cfquery>"#,
+            ),
+            (
+                Rule::cf_storedproc,
+                r#"<cfstoredproc procedure="p" datasource="ds"><cfprocparam type="in" cfsqltype="cf_sql_integer" value="1"><cfprocresult name="rs"></cfstoredproc>"#,
+            ),
+            (
+                Rule::cf_dbinfo,
+                r#"<cfdbinfo name="t" type="tables" datasource="ds">"#,
+            ),
+            (
+                Rule::cf_insert,
+                r#"<cfinsert datasource="ds" tablename="users" formfields="id,name">"#,
+            ),
+            (
+                Rule::cf_update,
+                r#"<cfupdate datasource="ds" tablename="users" formfields="id,name">"#,
+            ),
+            (
+                Rule::cf_transaction,
+                r#"<cftransaction action="begin" isolation="serializable"><cfset x=1></cftransaction>"#,
+            ),
+        ];
+        for (want, src) in samples {
+            let mut pairs = CfmlParser::parse(Rule::document, src).unwrap_or_else(|e| {
+                panic!("parse failed for {src}: {e}");
+            });
+            let doc = pairs.next().unwrap();
+            let mut found = None;
+            fn walk(pair: pest::iterators::Pair<Rule>, want: Rule, found: &mut Option<Rule>) {
+                if pair.as_rule() == want || pair.as_rule() == Rule::cf_unknown_tag {
+                    *found = Some(pair.as_rule());
+                    return;
+                }
+                for c in pair.into_inner() {
+                    walk(c, want, found);
+                    if found.is_some() {
+                        return;
+                    }
+                }
+            }
+            walk(doc, want, &mut found);
+            assert_eq!(found, Some(want), "src={src}");
+        }
+    }
+
+    #[test]
+    fn script_database_tags_parse() {
+        let src = r#"
+        <cfscript>
+          query name="q" datasource="ds" { SELECT 1 }
+          dbinfo name="t" type="tables" datasource="ds";
+          insert datasource="ds" tablename="users" formfields="id,name";
+          update datasource="ds" tablename="users" formfields="id,name";
+          storedproc procedure="p" datasource="ds" {
+            procparam type="in" cfsqltype="cf_sql_integer" value="1";
+            procresult name="rs";
+          }
+          transaction isolation="serializable" { x = 1; }
+        </cfscript>
+        "#;
+        CfmlParser::parse(Rule::document, src).unwrap_or_else(|e| panic!("script db parse: {e}"));
+    }
 }
+

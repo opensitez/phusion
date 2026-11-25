@@ -83,14 +83,22 @@ kw_var_a      = @{ ^"var" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_in_a       = @{ ^"in" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_required_a = @{ ^"required" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_function_a = @{ ^"function" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_component_a = @{ ^"component" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_new        = _{ kw_new_a }
 kw_var        = _{ kw_var_a }
 kw_in         = _{ kw_in_a }
 kw_required   = _{ kw_required_a }
 kw_function   = _{ kw_function_a }
+kw_component  = _{ kw_component_a }
 
 function_call  = { identifier ~ "(" ~ arg_list ~ ")" }
-new_expression = { kw_new ~ scoped_name ~ "(" ~ arg_list ~ ")" }
+// Lucee inline/anonymous component: `new component [attrs] { ... }`
+// Must be distinct from `new Foo(...)` (requires parens).
+// Word-boundary on `component` so `new components.X()` is not swallowed.
+inline_component_expression = { kw_new ~ kw_component ~ component_attr* ~ script_block }
+// Dotted package path allowed before `(...)` (scoped_name forbids `.Name(` to prefer method_call).
+new_component_path = @{ identifier ~ ("." ~ identifier)* }
+new_expression = { kw_new ~ new_component_path ~ "(" ~ arg_list ~ ")" }
 variable       = { scoped_name }
 
 // Closures / anonymous functions / arrow functions (expression form)
@@ -107,7 +115,7 @@ ordered_struct_literal = { "[" ~ struct_entry ~ ("," ~ struct_entry)* ~ ","? ~ "
 
 expr_primary = { literal | ordered_struct_empty | ordered_struct_literal | array_literal
                | struct_literal | anon_function | arrow_function
-               | new_expression | function_call | variable
+               | inline_component_expression | new_expression | function_call | variable
                | "(" ~ expression ~ ")" }
 
 // ─── Section 3: HTML & Interpolation ─────────────────────────────────────────
@@ -417,47 +425,65 @@ script_block   = { "{" ~ script_statement_list ~ "}" }
 // Brace-optional body: `if (x) y = 1;` as well as `if (x) { y = 1; }`
 script_body    = { script_block | script_statement }
 script_statement_list = { script_statement* }
-script_statement = { stmt_component_decl | stmt_interface_decl | stmt_function_decl | stmt_if
+// Guard so optional-`;` statements don't swallow switch/if/try continuation keywords.
+script_statement = { !kw_case ~ !kw_default ~ !kw_else ~ !kw_catch ~ !kw_finally
+                   ~ (stmt_component_decl | stmt_interface_decl | stmt_function_decl | stmt_if
                    | stmt_for_in | stmt_for_index | stmt_while | stmt_do_while
                    | stmt_switch | stmt_try | stmt_return | stmt_break | stmt_continue
                    | stmt_throw | stmt_rethrow | stmt_param | stmt_property | stmt_include
                    | stmt_import | stmt_abort | stmt_exit
                    | stmt_script_tag
-                   | stmt_var | stmt_inc_dec | stmt_compound_set | stmt_set | stmt_expr }
+                   | stmt_var | stmt_inc_dec | stmt_compound_set | stmt_set | stmt_expr) }
 
-stmt_var          = { kw_var ~ identifier ~ "=" ~ expression ~ ";" }
+// Atomic so whitespace cannot appear before the word-boundary check (`case 1` vs `case1`).
+// Pest still emits these as CST pairs under silent wrappers — lowerers skip them.
+kw_case_a     = @{ ^"case" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_default_a  = @{ ^"default" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_else_a     = @{ ^"else" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_catch_a    = @{ ^"catch" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_finally_a  = @{ ^"finally" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_case       = _{ kw_case_a }
+kw_default    = _{ kw_default_a }
+kw_else       = _{ kw_else_a }
+kw_catch      = _{ kw_catch_a }
+kw_finally    = _{ kw_finally_a }
+
+// Semicolons are optional at end of statements (CFScript / Lucee).
+stmt_semi         = { ";"? }
+stmt_var          = { kw_var ~ identifier ~ "=" ~ expression ~ stmt_semi }
 compound_assign_op = @{ "+=" | "-=" | "*=" | "/=" | "&=" | "\\=" | "%=" }
-stmt_compound_set = { expression ~ compound_assign_op ~ expression ~ ";" }
-stmt_inc_dec      = { (identifier ~ inc_dec_op | inc_dec_op ~ identifier) ~ ";" }
-stmt_set          = { expression ~ "=" ~ expression ~ ";" }
-stmt_expr         = { expression ~ ";" }
+stmt_compound_set = { expression ~ compound_assign_op ~ expression ~ stmt_semi }
+stmt_inc_dec      = { (identifier ~ inc_dec_op | inc_dec_op ~ identifier) ~ stmt_semi }
+stmt_set          = { expression ~ "=" ~ expression ~ stmt_semi }
+stmt_expr         = { expression ~ stmt_semi }
 
 stmt_if     = { ^"if" ~ "(" ~ expression ~ ")" ~ script_body
-                ~ (^"else" ~ ^"if" ~ "(" ~ expression ~ ")" ~ script_body)*
-                ~ (^"else" ~ script_body)? }
+                ~ (kw_else ~ ^"if" ~ "(" ~ expression ~ ")" ~ script_body)*
+                ~ (kw_else ~ script_body)? }
 
 for_step       = { (identifier ~ (inc_dec_op | compound_assign_op ~ expression | "=" ~ expression)) | expression }
 stmt_for_index = { ^"for" ~ "(" ~ kw_var? ~ identifier ~ "=" ~ expression ~ ";"
                    ~ expression ~ ";" ~ for_step ~ ")" ~ script_body }
 stmt_for_in    = { ^"for" ~ "(" ~ kw_var? ~ identifier ~ kw_in ~ expression ~ ")" ~ script_body }
 stmt_while     = { ^"while" ~ "(" ~ expression ~ ")" ~ script_body }
-stmt_do_while  = { ^"do" ~ script_block ~ ^"while" ~ "(" ~ expression ~ ")" ~ ";" }
+stmt_do_while  = { ^"do" ~ script_block ~ ^"while" ~ "(" ~ expression ~ ")" ~ stmt_semi }
 
-stmt_switch  = { ^"switch" ~ "(" ~ expression ~ ")" ~ "{"
-                ~ switch_case* ~ switch_default? ~ "}" }
-switch_case    = { ^"case" ~ expression ~ ":" ~ script_statement* }
-switch_default = { ^"default" ~ ":" ~ script_statement* }
+// Cases/default may appear in any order (Lucee/Adobe).
+stmt_switch  = { ^"switch" ~ "(" ~ expression ~ ")" ~ "{" ~ switch_section* ~ "}" }
+switch_section = { switch_case | switch_default }
+switch_case    = { kw_case ~ expression ~ ":" ~ script_statement* }
+switch_default = { kw_default ~ ":" ~ script_statement* }
 
-stmt_return   = { ^"return" ~ expression? ~ ";" }
-stmt_break    = { ^"break" ~ ";" }
-stmt_continue = { ^"continue" ~ ";" }
+stmt_return   = { ^"return" ~ expression? ~ stmt_semi }
+stmt_break    = { ^"break" ~ stmt_semi }
+stmt_continue = { ^"continue" ~ stmt_semi }
 
 stmt_try     = { ^"try" ~ script_block
-                 ~ (^"catch" ~ "(" ~ (catch_type_script ~ identifier | identifier) ~ ")" ~ script_block)*
-                 ~ (^"finally" ~ script_block)? }
+                 ~ (kw_catch ~ "(" ~ (catch_type_script ~ identifier | identifier) ~ ")" ~ script_block)*
+                 ~ (kw_finally ~ script_block)? }
 catch_type_script = { (identifier ~ ".")* ~ identifier }
-stmt_throw   = { ^"throw" ~ (("(" ~ arg_list ~ ")") | expression)? ~ ";" }
-stmt_rethrow = { ^"rethrow" ~ ";" }
+stmt_throw   = { ^"throw" ~ (("(" ~ arg_list ~ ")") | expression)? ~ stmt_semi }
+stmt_rethrow = { ^"rethrow" ~ stmt_semi }
 
 fn_access_mod = @{ (^"public" | ^"private" | ^"protected" | ^"remote" | ^"package"
                   | ^"static" | ^"final" | ^"abstract" | ^"async")
@@ -478,24 +504,25 @@ stmt_function_decl = { fn_access_mod* ~ fn_return_type? ~ kw_function ~ identifi
 anon_function  = { kw_function ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ identifier)? ~ fn_script_attr* ~ script_block }
 
 component_attr = { identifier ~ "=" ~ ("\"" ~ attr_interp_dq ~ "\"" | "'" ~ attr_interp_sq ~ "'" | expression) }
-stmt_component_decl = { fn_access_mod* ~ ^"component" ~ component_attr* ~ script_block }
+stmt_component_decl = { fn_access_mod* ~ kw_component ~ component_attr* ~ script_block }
 stmt_interface_decl = { ^"interface" ~ component_attr* ~ script_block }
 
-stmt_property = { ^"property" ~ attribute_list ~ ";" }
-stmt_param    = { ^"param" ~ attribute_list ~ ";" }
-stmt_include  = { ^"include" ~ (string_literal_dq | string_literal_sq | expression) ~ ";" }
-stmt_import   = { ^"import" ~ (string_literal_dq | string_literal_sq | (scoped_name ~ ("." ~ "*")?)) ~ ";" }
-stmt_abort    = { ^"abort" ~ (("(" ~ arg_list ~ ")") | expression)? ~ ";" }
-stmt_exit     = { ^"exit" ~ (("(" ~ arg_list ~ ")") | expression)? ~ ";" }
+stmt_property = { ^"property" ~ attribute_list ~ stmt_semi }
+stmt_param    = { ^"param" ~ attribute_list ~ stmt_semi }
+stmt_include  = { ^"include" ~ (string_literal_dq | string_literal_sq | expression) ~ stmt_semi }
+stmt_import   = { ^"import" ~ (string_literal_dq | string_literal_sq | (scoped_name ~ ("." ~ "*")?)) ~ stmt_semi }
+stmt_abort    = { ^"abort" ~ (("(" ~ arg_list ~ ")") | expression)? ~ stmt_semi }
+stmt_exit     = { ^"exit" ~ (("(" ~ arg_list ~ ")") | expression)? ~ stmt_semi }
 
 // Script-syntax tag equivalents: `savecontent variable="x" { … }`, `query name="q" { SQL }`, etc.
-script_tag_kw = @{ (^"savecontent" | ^"query" | ^"lock" | ^"transaction" | ^"http" | ^"mail"
+script_tag_kw = @{ (^"savecontent" | ^"lock" | ^"transaction" | ^"http" | ^"mail"
                   | ^"thread" | ^"setting" | ^"location" | ^"file" | ^"directory"
                   | ^"cookie" | ^"header" | ^"content" | ^"dump" | ^"silent"
-                  | ^"storedproc" | ^"ftp" | ^"timer" | ^"trace" | ^"image"
+                  | ^"storedproc" | ^"procparam" | ^"procresult" | ^"dbinfo" | ^"insert" | ^"update"
+                  | ^"ftp" | ^"timer" | ^"trace" | ^"image"
                   | ^"zip" | ^"pdf" | ^"document" | ^"htmlhead" | ^"htmlbody"
                   | ^"processingdirective" | ^"module" | ^"invoke" | ^"wddx" | ^"xml"
-                  | ^"dbinfo" | ^"sleep" | ^"execute" | ^"schedule" | ^"ldap"
+                  | ^"sleep" | ^"execute" | ^"schedule" | ^"ldap"
                   | ^"feed" | ^"spreadsheet" | ^"report")
                   ~ !(ASCII_ALPHANUMERIC | "_") }
 script_tag_attr_value = { string_literal_dq | string_literal_sq | ("#" ~ expression ~ "#") | expression }
@@ -503,7 +530,11 @@ script_tag_attr = { identifier ~ "=" ~ script_tag_attr_value }
 // query/mail/http bodies may be raw text (SQL / mail body), not only script statements
 script_raw_block = { "{" ~ script_raw_text ~ "}" }
 script_raw_text  = @{ (!"}" ~ ANY)* }
-stmt_script_tag  = { script_tag_kw ~ script_tag_attr* ~ (script_block | script_raw_block | ";") }
+// `query { SQL }` must use raw text; other tags prefer a real script_block.
+script_tag_kw_query = @{ ^"query" ~ !(ASCII_ALPHANUMERIC | "_") }
+stmt_script_tag_query = { script_tag_kw_query ~ script_tag_attr* ~ (script_raw_block | ";") }
+stmt_script_tag_other = { script_tag_kw ~ script_tag_attr* ~ (script_block | script_raw_block | ";") }
+stmt_script_tag  = { stmt_script_tag_query | stmt_script_tag_other }
 
 // ─── Section 2: Document Structure ───────────────────────────────────────────
 

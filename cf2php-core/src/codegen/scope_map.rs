@@ -1,3 +1,4 @@
+use crate::codegen::emit_ctx;
 use crate::diagnostics::{codes, DiagnosticCollector};
 
 /// Known CGI/server variable names that map directly to `$_SERVER`.
@@ -49,6 +50,10 @@ pub fn map_scope(
         // Page/variables scope is a real array so structKeyExists(variables, ...) works.
         // Identifiers are lowercased to mirror CF case-insensitive lookup.
         "" => format!("${}", name.to_lowercase()),
+        // Inside a CFC, `variables` is per-instance private state — not the page scope.
+        "variables" if emit_ctx::in_class() => {
+            format!("$this->__cf_vars['{}']", name.to_lowercase())
+        }
         "variables" => format!("$GLOBALS['variables']['{}']", name.to_lowercase()),
         "local" => format!("$local['{}']", name.to_lowercase()),
         "arguments" => format!("$arguments['{}']", name.to_lowercase()),

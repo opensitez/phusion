@@ -1,10 +1,21 @@
 use crate::ast::nodes::*;
-use crate::codegen::{expr_gen, php_writer::PhpWriter};
+use crate::codegen::{emit_ctx, expr_gen, php_writer::PhpWriter};
 use crate::diagnostics::{codes, DiagnosticCollector};
+use std::path::Path;
 
 /// Emit PHP for a single `Statement` node (top-level / template context).
 pub fn emit_statement(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector) {
     emit_statement_ctx(stmt, w, file, diag, false);
+}
+
+/// Emit a statement inside a CFC / anonymous component class body.
+pub fn emit_statement_in_class(
+    stmt: &Statement,
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) {
+    emit_statement_ctx(stmt, w, file, diag, true);
 }
 
 fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector, in_class: bool) {
@@ -58,19 +69,32 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                             );
                         }
                         Some(s) if s.eq_ignore_ascii_case("variables") => {
-                            w.writeln(
-                                &format!("$GLOBALS['variables']['{}'] = {};", lower, v),
-                                Some(loc),
-                            );
-                            w.writeln(
-                                &format!("${0} = &$GLOBALS['variables']['{0}'];", lower),
-                                None,
-                            );
+                            if emit_ctx::in_class() {
+                                w.writeln(
+                                    &format!("$this->__cf_vars['{}'] = {};", lower, v),
+                                    Some(loc),
+                                );
+                            } else {
+                                w.writeln(
+                                    &format!("$GLOBALS['variables']['{}'] = {};", lower, v),
+                                    Some(loc),
+                                );
+                                w.writeln(
+                                    &format!("${0} = &$GLOBALS['variables']['{0}'];", lower),
+                                    None,
+                                );
+                            }
                         }
                         Some(s) if s.eq_ignore_ascii_case("local") => {
+                            // Keep bare `$name` aliased so unqualified reads resolve to local
+                            // (CF: local shadows variables inside functions).
                             w.writeln(
                                 &format!("$local['{}'] = {};", lower, v),
                                 Some(loc),
+                            );
+                            w.writeln(
+                                &format!("${0} = &$local['{0}'];", lower),
+                                None,
                             );
                         }
                         Some(s) if s.eq_ignore_ascii_case("arguments") => {
@@ -95,7 +119,8 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case("variables")) =>
                 {
-                    let t = expr_gen::emit_expr(target, file, diag);
+                    // Use lvalue form (array slots), not __cf_dot()/__cf_aget().
+                    let t = expr_gen::emit_lvalue_expr(target, file, diag);
                     let lower = name.to_lowercase();
                     w.writeln(&format!("{} = {};", t, v), Some(loc));
                     // Keep bare $name aliased to the live variables entry after nested writes
@@ -104,11 +129,27 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                         None,
                     );
                 }
+                Expression::Variable { path, .. } if !path.is_empty() => {
+                    let t = expr_gen::emit_lvalue_expr(target, file, diag);
+                    w.writeln(&format!("{} = {};", t, v), Some(loc));
+                }
                 Expression::Subscript { base, index, .. } => {
                     let b = expr_gen::emit_expr(base, file, diag);
                     let i = expr_gen::emit_expr(index, file, diag);
                     w.writeln(
                         &format!("{}[__cf_idx({}, {})] = {};", b, b, i, v),
+                        Some(loc),
+                    );
+                }
+                Expression::FieldAccess { object, field, .. } => {
+                    let obj = expr_gen::emit_expr(object, file, diag);
+                    w.writeln(
+                        &format!(
+                            "__cf_dot_set({}, '{}', {});",
+                            obj,
+                            field.to_lowercase().replace('\'', "\\'"),
+                            v
+                        ),
                         Some(loc),
                     );
                 }
@@ -226,6 +267,38 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             w.writeln("}", None);
         }
 
+        Statement::Switch {
+            discriminant,
+            cases,
+            default,
+            loc,
+        } => {
+            let disc = expr_gen::emit_expr(discriminant, file, diag);
+            w.writeln(&format!("switch ({}) {{", disc), Some(loc));
+            w.indent();
+            for c in cases {
+                for val in &c.values {
+                    let v = expr_gen::emit_expr(val, file, diag);
+                    w.writeln(&format!("case {}:", v), None);
+                }
+                w.indent();
+                for s in &c.body {
+                    emit_statement_ctx(s, w, file, diag, in_class);
+                }
+                w.dedent();
+            }
+            if let Some(body) = default {
+                w.writeln("default:", None);
+                w.indent();
+                for s in body {
+                    emit_statement_ctx(s, w, file, diag, in_class);
+                }
+                w.dedent();
+            }
+            w.dedent();
+            w.writeln("}", None);
+        }
+
         Statement::Loop { kind, body, loc } => {
             emit_loop(kind, body, loc, w, file, diag);
         }
@@ -314,7 +387,7 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                 w.indent();
             }
             for s in body {
-                emit_statement(s, w, file, diag);
+                emit_statement_ctx(s, w, file, diag, in_class);
             }
             if !*output {
                 w.dedent();
@@ -328,26 +401,92 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             w.writeln("}", None);
         }
 
-        Statement::ComponentDecl { name, extends, implements, properties, functions, loc, .. } => {
-            let ext = extends.as_deref().map(|e| format!(" extends {}", e)).unwrap_or_default();
+        Statement::ComponentDecl {
+            name,
+            extends,
+            implements,
+            properties,
+            init_body,
+            functions,
+            loc,
+            ..
+        } => {
+            // CF component type name is the .cfc file stem; displayname is metadata only.
+            let class_name = Path::new(file)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.clone());
+            let ext = extends
+                .as_deref()
+                .map(|e| {
+                    // Dotted extends → last segment as PHP class name
+                    let base = e.rsplit('.').next().unwrap_or(e);
+                    format!(" extends {}", base)
+                })
+                .unwrap_or_default();
             let imp = if implements.is_empty() {
                 String::new()
             } else {
-                format!(" implements {}", implements.join(", "))
+                let list: Vec<&str> = implements
+                    .iter()
+                    .map(|i| i.rsplit('.').next().unwrap_or(i.as_str()))
+                    .collect();
+                format!(" implements {}", list.join(", "))
             };
-            w.writeln(&format!("class {}{}{} {{", name, ext, imp), Some(loc));
+            w.writeln("#[\\AllowDynamicProperties]", None);
+            w.writeln(
+                &format!("class {}{}{} {{", class_name, ext, imp),
+                Some(loc),
+            );
             w.indent();
+            w.writeln("/** @var array CF variables scope (instance-private) */", None);
+            w.writeln("public $__cf_vars = [];", None);
             for p in properties {
-                let type_str = p.type_hint.as_deref().map(|t| format!("/** @var {} */ ", t)).unwrap_or_default();
-                let default_str = p.default.as_ref()
-                    .map(|d| format!(" = {}", emit_typed_default(d, p.type_hint.as_deref(), file, diag)))
+                let type_str = p
+                    .type_hint
+                    .as_deref()
+                    .map(|t| format!("/** @var {} */ ", t))
                     .unwrap_or_default();
-                w.writeln(&format!("{}public ${}{};", type_str, p.name, default_str), Some(&p.loc));
+                let default_str = p
+                    .default
+                    .as_ref()
+                    .map(|d| {
+                        format!(
+                            " = {}",
+                            emit_typed_default(d, p.type_hint.as_deref(), file, diag)
+                        )
+                    })
+                    .unwrap_or_default();
+                w.writeln(
+                    &format!("{}public ${}{};", type_str, p.name, default_str),
+                    Some(&p.loc),
+                );
             }
-            if !properties.is_empty() && !functions.is_empty() {
+            w.blank_line();
+            w.writeln("public function __construct(...$__cf_ctor_args) {", None);
+            w.indent();
+            emit_ctx::with_in_class(true, || {
+                for s in init_body {
+                    emit_statement_ctx(s, w, file, diag, true);
+                }
+            });
+            // If the component defines init and constructor args were passed, call it
+            // (mirrors Lucee `new Foo(1,2)` → init). Positional only.
+            w.writeln(
+                "if (count($__cf_ctor_args) > 0 && method_exists($this, 'init')) { $this->init(...$__cf_ctor_args); }",
+                None,
+            );
+            w.dedent();
+            w.writeln("}", None);
+            if !functions.is_empty() {
                 w.blank_line();
             }
-            for f in functions { emit_statement_ctx(f, w, file, diag, true); }
+            emit_ctx::with_in_class(true, || {
+                for f in functions {
+                    emit_statement_ctx(f, w, file, diag, true);
+                }
+            });
             w.dedent();
             w.writeln("}", None);
         }
@@ -443,25 +582,153 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             );
         }
 
-        Statement::Query { name, datasource: _, result, body, loc } => {
-            // Collect SQL text and params
-            let mut sql_parts = Vec::new();
-            let mut param_values = Vec::new();
-            for node in body {
-                match node {
-                    QueryBodyNode::SqlLiteral(s) => sql_parts.push(s.trim().to_string()),
-                    QueryBodyNode::QueryParam(p) => {
-                        sql_parts.push("?".to_string());
-                        param_values.push(expr_gen::emit_expr(&p.value, file, diag));
-                    }
-                }
-            }
-            let sql = sql_parts.join(" ");
-            let params = format!("[{}]", param_values.join(", "));
-            w.writeln(&format!("$__stmt = $pdo->prepare(\"{}\");", sql.replace('"', "\\\"")), Some(loc));
-            w.writeln(&format!("$__stmt->execute({});", params), None);
-            let result_var = name.as_deref().unwrap_or(result.as_deref().unwrap_or("__query_result"));
-            w.writeln(&format!("${} = $__stmt->fetchAll(\\PDO::FETCH_ASSOC);", result_var), None);
+        Statement::Query {
+            name,
+            datasource,
+            result,
+            dbtype,
+            max_rows,
+            timeout,
+            cached_within,
+            cached_after,
+            return_type,
+            body,
+            loc,
+            ..
+        } => {
+            emit_cf_query(
+                name.as_deref(),
+                datasource.as_ref(),
+                result.as_deref(),
+                dbtype.as_deref(),
+                max_rows.as_ref(),
+                timeout.as_ref(),
+                cached_within.as_ref(),
+                cached_after.as_ref(),
+                return_type.as_deref(),
+                body,
+                loc,
+                w,
+                file,
+                diag,
+            );
+        }
+
+        Statement::StoredProc {
+            procedure,
+            datasource,
+            result,
+            return_code,
+            params,
+            results,
+            loc,
+        } => {
+            emit_stored_proc(
+                procedure,
+                datasource.as_ref(),
+                result.as_deref(),
+                *return_code,
+                params,
+                results,
+                loc,
+                w,
+                file,
+                diag,
+            );
+        }
+
+        Statement::DbInfo {
+            name,
+            info_type,
+            datasource,
+            table,
+            pattern,
+            dbname,
+            loc,
+        } => {
+            let ds = match datasource {
+                Some(e) => expr_gen::emit_expr(e, file, diag),
+                None => "null".to_string(),
+            };
+            let table_e = table
+                .as_ref()
+                .map(|e| expr_gen::emit_expr(e, file, diag))
+                .unwrap_or_else(|| "null".to_string());
+            let pattern_e = pattern
+                .as_ref()
+                .map(|e| expr_gen::emit_expr(e, file, diag))
+                .unwrap_or_else(|| "null".to_string());
+            let dbname_e = dbname
+                .as_ref()
+                .map(|e| expr_gen::emit_expr(e, file, diag))
+                .unwrap_or_else(|| "null".to_string());
+            let var = name.to_lowercase();
+            w.writeln(
+                &format!(
+                    "${} = __cf_dbinfo(__cf_pdo({}), '{}', {}, {}, {}); $GLOBALS['variables']['{}'] = &${};",
+                    var,
+                    ds,
+                    info_type.replace('\'', "\\'"),
+                    table_e,
+                    pattern_e,
+                    dbname_e,
+                    var,
+                    var
+                ),
+                Some(loc),
+            );
+        }
+
+        Statement::Insert {
+            datasource,
+            table,
+            form_fields,
+            loc,
+            ..
+        } => {
+            let ds = match datasource {
+                Some(e) => expr_gen::emit_expr(e, file, diag),
+                None => "null".to_string(),
+            };
+            let fields = form_fields
+                .as_deref()
+                .map(|s| format!("'{}'", s.replace('\'', "\\'")))
+                .unwrap_or_else(|| "null".to_string());
+            w.writeln(
+                &format!(
+                    "__cf_form_insert(__cf_pdo({}), '{}', {});",
+                    ds,
+                    table.replace('\'', "\\'"),
+                    fields
+                ),
+                Some(loc),
+            );
+        }
+
+        Statement::Update {
+            datasource,
+            table,
+            form_fields,
+            loc,
+            ..
+        } => {
+            let ds = match datasource {
+                Some(e) => expr_gen::emit_expr(e, file, diag),
+                None => "null".to_string(),
+            };
+            let fields = form_fields
+                .as_deref()
+                .map(|s| format!("'{}'", s.replace('\'', "\\'")))
+                .unwrap_or_else(|| "null".to_string());
+            w.writeln(
+                &format!(
+                    "__cf_form_update(__cf_pdo({}), '{}', {});",
+                    ds,
+                    table.replace('\'', "\\'"),
+                    fields
+                ),
+                Some(loc),
+            );
         }
 
         Statement::Include { template, loc } => {
@@ -501,13 +768,32 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             w.writeln("// } END LOCK", None);
         }
 
-        Statement::Transaction { action, body, loc } => {
-            match action {
-                TransactionAction::Begin => w.writeln("$pdo->beginTransaction();", Some(loc)),
-                TransactionAction::Commit => w.writeln("$pdo->commit();", Some(loc)),
-                TransactionAction::Rollback => w.writeln("$pdo->rollBack();", Some(loc)),
+        Statement::Transaction {
+            action,
+            isolation,
+            body,
+            loc,
+        } => {
+            w.writeln("$__pdo = __cf_pdo(null);", Some(loc));
+            if let Some(iso) = isolation {
+                if matches!(action, TransactionAction::Begin) {
+                    w.writeln(
+                        &format!(
+                            "__cf_tx_isolation($__pdo, '{}');",
+                            iso.replace('\'', "\\'")
+                        ),
+                        None,
+                    );
+                }
             }
-            for s in body { emit_statement(s, w, file, diag); }
+            match action {
+                TransactionAction::Begin => w.writeln("$__pdo->beginTransaction();", None),
+                TransactionAction::Commit => w.writeln("$__pdo->commit();", None),
+                TransactionAction::Rollback => w.writeln("$__pdo->rollBack();", None),
+            }
+            for s in body {
+                emit_statement(s, w, file, diag);
+            }
         }
 
         Statement::Application { name, session_management, session_timeout, application_timeout, loc } => {
@@ -813,6 +1099,65 @@ fn emit_template_nodes(nodes: &[TemplateNode], w: &mut PhpWriter, file: &str, di
     }
 }
 
+/// True when the CF loop binder is a bare identifier (maps 1:1 to a PHP `$name`).
+fn is_bare_loop_var(cf_name: &str) -> bool {
+    let lower = cf_name.to_lowercase();
+    !lower.contains('.')
+        && lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn bare_loop_var(cf_name: &str) -> String {
+    cf_name.to_lowercase()
+}
+
+/// Bind a CF loop variable that may be bare (`item`), `local.x`, `variables.x`, or `this.x`.
+/// `tmp` is the PHP variable already driving the loop (for bare names, tmp == binder).
+fn emit_loop_var_bind(w: &mut PhpWriter, cf_name: &str, tmp: &str) {
+    let lower = cf_name.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("local.") {
+        w.writeln(&format!("$local['{}'] = ${};", rest, tmp), None);
+    } else if let Some(rest) = lower.strip_prefix("variables.") {
+        if emit_ctx::in_class() {
+            w.writeln(&format!("$this->__cf_vars['{}'] = ${};", rest, tmp), None);
+        } else {
+            w.writeln(
+                &format!("$GLOBALS['variables']['{}'] = ${};", rest, tmp),
+                None,
+            );
+            w.writeln(&format!("${0} = &$GLOBALS['variables']['{0}'];", rest), None);
+        }
+    } else if let Some(rest) = lower.strip_prefix("this.") {
+        w.writeln(&format!("$this->{} = ${};", rest, tmp), None);
+    } else if lower == tmp {
+        // 1:1 mapping — loop already iterates on `$name`; just mirror into variables scope.
+        if !emit_ctx::in_class() {
+            w.writeln(
+                &format!("$GLOBALS['variables']['{0}'] = &${0};", lower),
+                None,
+            );
+        }
+    } else {
+        w.writeln(&format!("${} = ${};", lower, tmp), None);
+        if !emit_ctx::in_class() {
+            w.writeln(
+                &format!("$GLOBALS['variables']['{0}'] = &${0};", lower),
+                None,
+            );
+        }
+    }
+}
+
+/// PHP var that drives the loop: bare CF name as-is, else a unique temp.
+fn loop_driver_var(cf_name: &str) -> String {
+    if is_bare_loop_var(cf_name) {
+        bare_loop_var(cf_name)
+    } else {
+        emit_ctx::next_loop_tmp("__cf_li")
+    }
+}
+
 fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector) {
     match kind {
         LoopKind::Index { var, from, to, step } => {
@@ -822,16 +1167,16 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
                 .as_ref()
                 .map(|e| expr_gen::emit_expr(e, file, diag))
                 .unwrap_or_else(|| "1".to_string());
-            let v = var.to_lowercase();
-            // Numeric cast + step-aware bound so descending loops work
+            // Bare `index="outer"` → `for ($outer = …)` (1:1 with PHP). Dotted binders get a temp.
+            let driver = loop_driver_var(var);
             w.writeln(
                 &format!(
                     "for (${0} = (float)({1}); (((float)({3}) < 0) ? ${0} >= (float)({2}) : ${0} <= (float)({2})); ${0} += (float)({3})) {{",
-                    v, f, t, s
+                    driver, f, t, s
                 ),
                 Some(loc),
             );
-            w.writeln(&format!("$GLOBALS['variables']['{0}'] = &${0};", v), None);
+            emit_loop_var_bind(w, var, &driver);
         }
         LoopKind::List { var, list, delim } => {
             let l = expr_gen::emit_expr(list, file, diag);
@@ -839,12 +1184,12 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
                 .as_ref()
                 .map(|e| expr_gen::emit_expr(e, file, diag))
                 .unwrap_or_else(|| "\",\"".to_string());
-            let v = var.to_lowercase();
+            let driver = loop_driver_var(var);
             w.writeln(
-                &format!("foreach (__cf_list_items({}, {}) as ${}) {{", l, d, v),
+                &format!("foreach (__cf_list_items({}, {}) as ${}) {{", l, d, driver),
                 Some(loc),
             );
-            w.writeln(&format!("$GLOBALS['variables']['{0}'] = &${0};", v), None);
+            emit_loop_var_bind(w, var, &driver);
         }
         LoopKind::Array {
             var,
@@ -852,41 +1197,52 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
             array,
         } => {
             let a = expr_gen::emit_expr(array, file, diag);
-            let v = var.to_lowercase();
+            let driver = loop_driver_var(var);
             if let Some(iv) = index_var {
-                let i = iv.to_lowercase();
+                let ai = emit_ctx::next_loop_tmp("__cf_ai");
+                let idx_driver = loop_driver_var(iv);
                 // item=element, index=1-based position
                 w.writeln(
-                    &format!(
-                        "foreach ({} as $__cf_ai => ${}) {{ ${} = $__cf_ai + 1;",
-                        a, v, i
-                    ),
+                    &format!("foreach ({} as ${} => ${}) {{", a, ai, driver),
                     Some(loc),
                 );
-                w.writeln(&format!("$GLOBALS['variables']['{0}'] = &${0};", v), None);
-                w.writeln(&format!("$GLOBALS['variables']['{0}'] = &${0};", i), None);
+                emit_loop_var_bind(w, var, &driver);
+                if is_bare_loop_var(iv) {
+                    w.writeln(&format!("${} = ${} + 1;", idx_driver, ai), None);
+                    emit_loop_var_bind(w, iv, &idx_driver);
+                } else {
+                    let idx_tmp = emit_ctx::next_loop_tmp("__cf_lix");
+                    w.writeln(&format!("${} = ${} + 1;", idx_tmp, ai), None);
+                    emit_loop_var_bind(w, iv, &idx_tmp);
+                }
             } else {
                 // Structs yield keys; list arrays yield values (CF for-in / cfloop array)
                 w.writeln(
-                    &format!("foreach (__cf_for_in({}) as ${}) {{", a, v),
+                    &format!("foreach (__cf_for_in({}) as ${}) {{", a, driver),
                     Some(loc),
                 );
-                w.writeln(&format!("$GLOBALS['variables']['{0}'] = &${0};", v), None);
+                emit_loop_var_bind(w, var, &driver);
             }
         }
         LoopKind::Collection { item, collection } => {
             let c = expr_gen::emit_expr(collection, file, diag);
-            let v = item.to_lowercase();
+            let driver = loop_driver_var(item);
+            let col_val = emit_ctx::next_loop_tmp("__cf_cv");
             // CF collection loops bind `item` to each key
             w.writeln(
-                &format!("foreach ({} as ${} => $__cf_col_val) {{", c, v),
+                &format!("foreach ({} as ${} => ${}) {{", c, driver, col_val),
                 Some(loc),
             );
-            w.writeln(&format!("$GLOBALS['variables']['{0}'] = &${0};", v), None);
+            emit_loop_var_bind(w, item, &driver);
         }
         LoopKind::Query { query_name } => {
+            let qn = query_name.to_lowercase();
             w.writeln(
-                &format!("foreach (${} as $__row) {{", query_name.to_lowercase()),
+                &format!(
+                    "foreach (({}['data'] ?? []) as $__qi => $__row) {{ ${}['__cf_currentrow'] = $__qi + 1; extract($__row, EXTR_OVERWRITE);",
+                    format!("${}", qn),
+                    qn
+                ),
                 Some(loc),
             );
         }
@@ -1033,5 +1389,225 @@ fn replace_cfm_extension(path: &str) -> String {
         format!("{}.php", &path[..path.len() - 4])
     } else {
         path.to_string()
+    }
+}
+
+fn emit_cf_query(
+    name: Option<&str>,
+    datasource: Option<&Expression>,
+    result: Option<&str>,
+    dbtype: Option<&str>,
+    max_rows: Option<&Expression>,
+    timeout: Option<&Expression>,
+    cached_within: Option<&Expression>,
+    cached_after: Option<&Expression>,
+    return_type: Option<&str>,
+    body: &[QueryBodyNode],
+    loc: &crate::ast::nodes::SourceLocation,
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) {
+    let result_var = name
+        .or(result)
+        .unwrap_or("__query_result")
+        .to_lowercase();
+    let result_struct = result.map(|s| s.to_lowercase());
+
+    // Build SQL + binding descriptors for __cf_sql_run.
+    let mut sql_chunks: Vec<String> = Vec::new();
+    let mut bind_chunks: Vec<String> = Vec::new();
+    for node in body {
+        match node {
+            QueryBodyNode::SqlLiteral(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    sql_chunks.push(format!("'{}'", t.replace('\\', "\\\\").replace('\'', "\\'")));
+                }
+            }
+            QueryBodyNode::QueryParam(p) => {
+                let val = expr_gen::emit_expr(&p.value, file, diag);
+                let sep = p
+                    .separator
+                    .as_deref()
+                    .unwrap_or(",")
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'");
+                let null_lit = if p.null { "true" } else { "false" };
+                let list_lit = if p.list { "true" } else { "false" };
+                let _ = (&p.max_length, &p.scale); // accepted attrs; PDO bind does not enforce
+                bind_chunks.push(format!(
+                    "['v'=>{},'t'=>'{}','null'=>{},'list'=>{},'sep'=>'{}']",
+                    val,
+                    p.cf_sql_type.replace('\'', "\\'"),
+                    null_lit,
+                    list_lit,
+                    sep
+                ));
+                sql_chunks.push("'__CF_PARAM__'".to_string());
+            }
+        }
+    }
+    let sql_expr = if sql_chunks.is_empty() {
+        "''".to_string()
+    } else {
+        format!("implode(' ', [{}])", sql_chunks.join(", "))
+    };
+    let binds_expr = format!("[{}]", bind_chunks.join(", "));
+    let max_e = max_rows
+        .map(|e| expr_gen::emit_expr(e, file, diag))
+        .unwrap_or_else(|| "-1".to_string());
+
+    if cached_within.is_some() || cached_after.is_some() {
+        w.writeln(
+            "/* cfquery cachedWithin/cachedAfter: not persisted across requests in cf2php */",
+            Some(loc),
+        );
+    }
+    if let Some(rt) = return_type {
+        if rt != "query" {
+            w.writeln(
+                &format!(
+                    "/* cfquery returntype='{}': result left as query object */",
+                    rt.replace('\'', "\\'")
+                ),
+                Some(loc),
+            );
+        }
+    }
+    if let Some(t) = timeout {
+        let tv = expr_gen::emit_expr(t, file, diag);
+        w.writeln(&format!("$__pdo_timeout = {};", tv), Some(loc));
+    }
+
+    if dbtype == Some("query") {
+        w.writeln(
+            &format!(
+                "list(${}, $__cf_qmeta) = __cf_qoq({}, {}, {});",
+                result_var, sql_expr, binds_expr, max_e
+            ),
+            Some(loc),
+        );
+    } else if dbtype == Some("hql") {
+        w.writeln(
+            &format!(
+                "/* UNSUPPORTED dbtype=hql */ ${} = __cf_query_from_rows([]); $__cf_qmeta = [];",
+                result_var
+            ),
+            Some(loc),
+        );
+    } else {
+        let ds = match datasource {
+            Some(expr) => expr_gen::emit_expr(expr, file, diag),
+            None => "null".to_string(),
+        };
+        w.writeln(&format!("$__pdo = __cf_pdo({});", ds), Some(loc));
+        w.writeln(
+            &format!(
+                "list(${}, $__cf_qmeta) = __cf_sql_run($__pdo, {}, {}, {});",
+                result_var, sql_expr, binds_expr, max_e
+            ),
+            None,
+        );
+    }
+
+    if let Some(rs) = result_struct {
+        w.writeln(
+            &format!(
+                "${} = $__cf_qmeta; $GLOBALS['variables']['{}'] = &${};",
+                rs, rs, rs
+            ),
+            None,
+        );
+    }
+    w.writeln(
+        &format!(
+            "$GLOBALS['variables']['{}'] = &${};",
+            result_var, result_var
+        ),
+        None,
+    );
+}
+
+fn emit_stored_proc(
+    procedure: &Expression,
+    datasource: Option<&Expression>,
+    result: Option<&str>,
+    return_code: bool,
+    params: &[ProcParamNode],
+    results: &[ProcResultNode],
+    loc: &crate::ast::nodes::SourceLocation,
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) {
+    let ds = match datasource {
+        Some(e) => expr_gen::emit_expr(e, file, diag),
+        None => "null".to_string(),
+    };
+    let proc = expr_gen::emit_expr(procedure, file, diag);
+    let mut bind_chunks = Vec::new();
+    for p in params {
+        let typ = match p.cf_type {
+            ProcParamType::In => "in",
+            ProcParamType::Out => "out",
+            ProcParamType::InOut => "inout",
+        };
+        let val = p
+            .value
+            .as_ref()
+            .map(|e| expr_gen::emit_expr(e, file, diag))
+            .unwrap_or_else(|| "null".to_string());
+        let var = p
+            .variable
+            .as_deref()
+            .map(|s| format!("'{}'", s.replace('\'', "\\'")))
+            .unwrap_or_else(|| "null".to_string());
+        bind_chunks.push(format!(
+            "['dir'=>'{}','v'=>{},'var'=>{},'t'=>'{}','null'=>{}]",
+            typ,
+            val,
+            var,
+            p.cf_sql_type.replace('\'', "\\'"),
+            if p.null { "true" } else { "false" }
+        ));
+    }
+    let result_names: Vec<String> = results
+        .iter()
+        .map(|r| format!("'{}'", r.name.replace('\'', "\\'")))
+        .collect();
+    w.writeln(&format!("$__pdo = __cf_pdo({});", ds), Some(loc));
+    w.writeln(
+        &format!(
+            "$__cf_proc = __cf_storedproc($__pdo, {}, [{}], [{}]);",
+            proc,
+            bind_chunks.join(", "),
+            result_names.join(", ")
+        ),
+        None,
+    );
+    for r in results {
+        w.writeln(
+            &format!(
+                "${0} = $__cf_proc['results']['{0}'] ?? __cf_query_from_rows([]); $GLOBALS['variables']['{0}'] = &${0};",
+                r.name.to_lowercase()
+            ),
+            None,
+        );
+    }
+    if let Some(rs) = result {
+        w.writeln(
+            &format!(
+                "${0} = $__cf_proc['result']; $GLOBALS['variables']['{0}'] = &${0};",
+                rs.to_lowercase()
+            ),
+            None,
+        );
+    }
+    if return_code {
+        w.writeln(
+            "$cfstoredproc = $__cf_proc['result']['statuscode'] ?? 0; $GLOBALS['variables']['cfstoredproc'] = &$cfstoredproc;",
+            None,
+        );
     }
 }

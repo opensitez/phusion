@@ -26,28 +26,26 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("__cf_array_append({}, {})", get(args, 0), get(args, 1))
             }
         }
-        "ARRAYPREPEND" => format!("array_unshift({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYPREPEND" => format!("__cf_array_prepend({}, {})", get(args, 0), get(args, 1)),
         "ARRAYLEN" | "ARRAYLENGTH" => format!("count({})", get(args, 0)),
-        "ARRAYISEMPTY" => format!("empty({})", get(args, 0)),
+        "ARRAYISEMPTY" => format!("(count({}) === 0)", get(args, 0)),
         "ARRAYDELETEAT" => {
-            format!("array_splice({}, {} - 1, 1)", get(args, 0), get(args, 1))
+            format!("__cf_array_delete_at({}, {})", get(args, 0), get(args, 1))
         }
         "ARRAYDELETE" => format!("__cf_array_delete({}, {})", get(args, 0), get(args, 1)),
         "ARRAYDELETENOCASE" => {
             format!("__cf_array_delete({}, {}, true)", get(args, 0), get(args, 1))
         }
         "ARRAYFIND" => format!(
-            "((($__i = array_search({}, {}, true)) === false) ? 0 : $__i + 1)",
+            "((($__i = array_search({}, __cf_as_array({}), true)) === false) ? 0 : $__i + 1)",
             get(args, 1),
             get(args, 0)
         ),
-        "ARRAYFINDNOCASE" => {
-            format!(
-                "((($__i = array_search(strtolower({}), array_map('strtolower', {}))) === false) ? 0 : $__i + 1)",
-                get(args, 1),
-                get(args, 0)
-            )
-        }
+        "ARRAYFINDNOCASE" => format!(
+            "((($__i = array_search(strtolower({}), array_map('strtolower', __cf_as_array({})))) === false) ? 0 : $__i + 1)",
+            get(args, 1),
+            get(args, 0)
+        ),
         "ARRAYSORT" => {
             if args.len() > 2 {
                 format!(
@@ -68,11 +66,11 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             } else {
                 "\",\"".to_string()
             };
-            format!("implode({}, {})", delim, get(args, 0))
+            format!("implode({}, __cf_as_array({}))", delim, get(args, 0))
         }
         "ARRAYINSERTAT" => {
             format!(
-                "array_splice({}, {} - 1, 0, [{}])",
+                "__cf_array_insert_at({}, {}, {})",
                 get(args, 0),
                 get(args, 1),
                 get(args, 2)
@@ -606,7 +604,121 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
 
         // ─── Struct Functions ─────────────────────────────────────────────────
-        "STRUCTNEW" => "new \\ArrayObject([])".to_string(),
+        "STRUCTNEW" => "new \\CfStruct([])".to_string(),
+        // ─── Query Functions ──────────────────────────────────────────────────
+        "QUERYEXECUTE" => {
+            if args.len() >= 3 {
+                format!(
+                    "__cf_query_execute({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() == 2 {
+                format!("__cf_query_execute({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("__cf_query_execute({})", get(args, 0))
+            }
+        }
+        "QUERYNEW" => {
+            if args.len() >= 3 {
+                format!(
+                    "__cf_query_new({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() == 2 {
+                format!("__cf_query_new({}, {})", get(args, 0), get(args, 1))
+            } else if args.len() == 1 {
+                format!("__cf_query_new({})", get(args, 0))
+            } else {
+                "__cf_query_new('')".to_string()
+            }
+        }
+        "QUERYADDROW" => {
+            if args.len() > 1 {
+                format!("__cf_query_add_row({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("__cf_query_add_row({})", get(args, 0))
+            }
+        }
+        "QUERYSETCELL" => format!(
+            "__cf_query_set_cell({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            if args.len() > 3 {
+                get(args, 3)
+            } else {
+                "1".to_string()
+            }
+        ),
+        "QUERYGETCELL" | "QUERYCELL" => format!(
+            "__cf_query_get_cell({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            if args.len() > 2 {
+                get(args, 2)
+            } else {
+                "1".to_string()
+            }
+        ),
+        "QUERYRECORDCOUNT" => format!("__cf_query_record_count({})", get(args, 0)),
+        "QUERYCOLUMNLIST" => format!("__cf_query_column_list({})", get(args, 0)),
+        "QUERYCOLUMNEXISTS" => {
+            format!(
+                "__cf_query_column_exists({}, {})",
+                get(args, 0),
+                get(args, 1)
+            )
+        }
+        "QUERYADDCOLUMN" => {
+            if args.len() >= 4 {
+                format!(
+                    "__cf_query_add_column({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() == 3 {
+                format!(
+                    "__cf_query_add_column({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "__cf_query_add_column({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "QUERYDELETEROW" => {
+            format!(
+                "__cf_query_delete_row({}, {})",
+                get(args, 0),
+                get(args, 1)
+            )
+        }
+        "QUERYCLEAR" => format!("__cf_query_clear({})", get(args, 0)),
+        "QUERYCOLUMNDATA" => {
+            format!(
+                "__cf_query_column_data({}, {})",
+                get(args, 0),
+                get(args, 1)
+            )
+        }
+        "QUERYROWDATA" => {
+            format!(
+                "__cf_query_row_data({}, {})",
+                get(args, 0),
+                get(args, 1)
+            )
+        }
         "STRUCTINSERT" => format!("{0}[{1}] = {2}", get(args, 0), get(args, 1), get(args, 2)),
         "STRUCTDELETE" => format!("__cf_struct_delete({0}, {1})", get(args, 0), get(args, 1)),
         "STRUCTFIND" => format!("{0}[__cf_i({1})]", get(args, 0), get(args, 1)),
@@ -630,7 +742,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         // ─── Type-Check Functions ─────────────────────────────────────────────
         "ISARRAY" => format!("__cf_is_list({})", get(args, 0)),
         "ISSTRUCT" => format!(
-            "((is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass)",
+            "({0} instanceof \\CfStruct || (is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !({0} instanceof \\CfStruct) && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass)",
             get(args, 0)
         ),
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
@@ -666,10 +778,36 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "ISNULL" => format!("is_null({})", get(args, 0)),
         "ISOBJECT" => format!("is_object({})", get(args, 0)),
-        "ISQUERY" => format!("is_array({}) /* IsQuery stub */", get(args, 0)),
+        "ISQUERY" => format!("__cf_is_query({})", get(args, 0)),
         "ISCUSTOMFUNCTION" => format!("is_callable({})", get(args, 0)),
         "TYPEOF" => format!("gettype({})", get(args, 0)),
         "ISINSTANCE" | "ISINSTANCEOF" => format!("({} instanceof {})", get(args, 0), get(args, 1)),
+
+        // ─── Object / Component ────────────────────────────────────────────────
+        "CREATEOBJECT" => {
+            // createObject("component", "pkg.Name") [, ctor args...]
+            if args.is_empty() {
+                "__cf_create_object(null)".to_string()
+            } else if args.len() == 1 {
+                format!("__cf_create_object({})", get(args, 0))
+            } else {
+                let rest: Vec<String> = args.iter().skip(2).cloned().collect();
+                if rest.is_empty() {
+                    format!(
+                        "__cf_create_object({}, {})",
+                        get(args, 0),
+                        get(args, 1)
+                    )
+                } else {
+                    format!(
+                        "__cf_create_object({}, {}, {})",
+                        get(args, 0),
+                        get(args, 1),
+                        rest.join(", ")
+                    )
+                }
+            }
+        }
 
         // ─── Utility Functions ────────────────────────────────────────────────
         "WRITELOG" => format!("error_log({})", get(args, 0)),

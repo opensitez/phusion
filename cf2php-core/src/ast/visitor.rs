@@ -84,6 +84,27 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 }
             }
         }
+        Statement::Switch {
+            discriminant,
+            cases,
+            default,
+            ..
+        } => {
+            v.visit_expression(discriminant);
+            for c in cases {
+                for val in &c.values {
+                    v.visit_expression(val);
+                }
+                for s in &c.body {
+                    v.visit_statement(s);
+                }
+            }
+            if let Some(body) = default {
+                for s in body {
+                    v.visit_statement(s);
+                }
+            }
+        }
         Statement::Loop { kind, body, .. } => {
             match kind {
                 LoopKind::Index { from, to, step, .. } => {
@@ -128,6 +149,7 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
         }
         Statement::ComponentDecl {
             properties,
+            init_body,
             functions,
             ..
         } => {
@@ -135,6 +157,9 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 if let Some(d) = &p.default {
                     v.visit_expression(d);
                 }
+            }
+            for s in init_body {
+                v.visit_statement(s);
             }
             for f in functions {
                 v.visit_statement(f);
@@ -180,14 +205,106 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_expression(e);
             }
         }
-        Statement::Query { body, datasource, .. } => {
+        Statement::Query {
+            body,
+            datasource,
+            max_rows,
+            timeout,
+            username,
+            password,
+            cached_within,
+            cached_after,
+            ..
+        } => {
             if let Some(ds) = datasource {
                 v.visit_expression(ds);
+            }
+            if let Some(e) = max_rows {
+                v.visit_expression(e);
+            }
+            if let Some(e) = timeout {
+                v.visit_expression(e);
+            }
+            if let Some(e) = username {
+                v.visit_expression(e);
+            }
+            if let Some(e) = password {
+                v.visit_expression(e);
+            }
+            if let Some(e) = cached_within {
+                v.visit_expression(e);
+            }
+            if let Some(e) = cached_after {
+                v.visit_expression(e);
             }
             for node in body {
                 if let QueryBodyNode::QueryParam(p) = node {
                     v.visit_expression(&p.value);
+                    if let Some(e) = &p.max_length {
+                        v.visit_expression(e);
+                    }
+                    if let Some(e) = &p.scale {
+                        v.visit_expression(e);
+                    }
                 }
+            }
+        }
+        Statement::StoredProc {
+            procedure,
+            datasource,
+            params,
+            ..
+        } => {
+            v.visit_expression(procedure);
+            if let Some(ds) = datasource {
+                v.visit_expression(ds);
+            }
+            for p in params {
+                if let Some(val) = &p.value {
+                    v.visit_expression(val);
+                }
+            }
+        }
+        Statement::DbInfo {
+            datasource,
+            table,
+            pattern,
+            dbname,
+            ..
+        } => {
+            if let Some(e) = datasource {
+                v.visit_expression(e);
+            }
+            if let Some(e) = table {
+                v.visit_expression(e);
+            }
+            if let Some(e) = pattern {
+                v.visit_expression(e);
+            }
+            if let Some(e) = dbname {
+                v.visit_expression(e);
+            }
+        }
+        Statement::Insert {
+            datasource,
+            username,
+            password,
+            ..
+        }
+        | Statement::Update {
+            datasource,
+            username,
+            password,
+            ..
+        } => {
+            if let Some(e) = datasource {
+                v.visit_expression(e);
+            }
+            if let Some(e) = username {
+                v.visit_expression(e);
+            }
+            if let Some(e) = password {
+                v.visit_expression(e);
             }
         }
         Statement::Include { template, .. } => v.visit_expression(template),
@@ -316,6 +433,32 @@ pub fn walk_expression<V: Visitor + ?Sized>(v: &mut V, expr: &Expression) {
         Expression::Closure { body, .. } => {
             for s in body {
                 v.visit_statement(s);
+            }
+        }
+        Expression::InlineComponent {
+            properties,
+            init_body,
+            functions,
+            ..
+        } => {
+            for p in properties {
+                if let Some(d) = &p.default {
+                    v.visit_expression(d);
+                }
+            }
+            for s in init_body {
+                v.visit_statement(s);
+            }
+            for f in functions {
+                v.visit_statement(f);
+            }
+        }
+        Expression::New { args, .. } => {
+            for arg in args {
+                match arg {
+                    Argument::Positional(e) => v.visit_expression(e),
+                    Argument::Named { value, .. } => v.visit_expression(value),
+                }
             }
         }
         _ => {}

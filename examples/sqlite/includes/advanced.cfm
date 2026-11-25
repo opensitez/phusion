@@ -1,0 +1,73 @@
+<!--- result struct, list params, Query-of-Queries, dbinfo, queryExecute --->
+
+<!--- result= metadata --->
+<cfquery name="teaRow" datasource="demo" result="teaMeta">
+  SELECT id, sku, price FROM products
+  WHERE sku = <cfqueryparam value="SKU-TEA" cfsqltype="cf_sql_varchar">
+</cfquery>
+<cfif teaMeta.recordcount NEQ 1 OR NOT listFindNoCase(teaMeta.columnlist, "sku")>
+  <cfthrow message="Expected teaMeta result struct with recordcount/columnlist">
+</cfif>
+<cfoutput>result.sqlparameters=#arrayLen(teaMeta.sqlparameters)#; generatedkey empty or set ok#chr(10)#</cfoutput>
+
+<!--- list="true" expands to IN (?,?,?) --->
+<cfset skuFilter = "SKU-TEA,SKU-MUG">
+<cfquery name="filtered" datasource="demo">
+  SELECT sku, price FROM products
+  WHERE sku IN (
+    <cfqueryparam value="#skuFilter#" cfsqltype="cf_sql_varchar" list="true" separator=",">
+  )
+  ORDER BY sku
+</cfquery>
+<cfif queryRecordCount(filtered) NEQ 2>
+  <cfthrow message="Expected list param to match 2 skus, got #queryRecordCount(filtered)#">
+</cfif>
+
+<!--- Query of Queries --->
+<cfquery name="qoq" dbtype="query">
+  SELECT sku, price
+  FROM filtered
+  WHERE sku = <cfqueryparam value="SKU-TEA" cfsqltype="cf_sql_varchar">
+</cfquery>
+<cfif queryRecordCount(qoq) NEQ 1 OR compare(queryGetCell(qoq, "sku", 1), "SKU-TEA") NEQ 0>
+  <cfthrow message="Expected QoQ to select SKU-TEA from filtered">
+</cfif>
+<cfoutput>QoQ ok: #queryGetCell(qoq, "sku", 1)##chr(10)#</cfoutput>
+
+<!--- maxrows --->
+<cfquery name="limited" datasource="demo" maxrows="2">
+  SELECT sku FROM products ORDER BY sku
+</cfquery>
+<cfif queryRecordCount(limited) NEQ 2>
+  <cfthrow message="Expected maxrows=2, got #queryRecordCount(limited)#">
+</cfif>
+
+<!--- cfdbinfo (sqlite tables) --->
+<cfdbinfo datasource="demo" name="tables" type="tables">
+<cfif queryRecordCount(tables) LT 1>
+  <cfthrow message="Expected cfdbinfo tables to return at least one row">
+</cfif>
+<cfoutput>cfdbinfo tables=#queryRecordCount(tables)##chr(10)#</cfoutput>
+
+<!--- script queryExecute / dbinfo / query block --->
+<cfscript>
+  qe = queryExecute(
+    "SELECT COUNT(*) AS c FROM products WHERE active = ?",
+    [ { value=1, cfsqltype="cf_sql_integer" } ],
+    { datasource="demo" }
+  );
+  dbinfo name="scriptTables" type="tables" datasource="demo";
+  query name="scriptQ" datasource="demo" {
+    SELECT sku FROM products WHERE sku = 'SKU-MUG'
+  }
+</cfscript>
+<cfif queryGetCell(qe, "c", 1) NEQ 3>
+  <cfthrow message="Expected queryExecute count 3, got #queryGetCell(qe, 'c', 1)#">
+</cfif>
+<cfif queryRecordCount(scriptTables) LT 1>
+  <cfthrow message="Expected script dbinfo tables">
+</cfif>
+<cfif compare(queryGetCell(scriptQ, "sku", 1), "SKU-MUG") NEQ 0>
+  <cfthrow message="Expected script query block SKU-MUG">
+</cfif>
+<cfoutput>queryExecute/script db tags ok#chr(10)#</cfoutput>

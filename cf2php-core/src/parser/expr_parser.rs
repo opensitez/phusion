@@ -34,7 +34,29 @@ pub fn lower_expr(pair: Pair<Rule>, file: &str) -> Expression {
         Rule::expr_postfix => lower_postfix(pair, file),
         Rule::expr_primary => lower_primary(pair, file),
         Rule::literal => lower_literal(pair, file),
+        // script_tag_attr_value / similar may surface bare string rules
+        Rule::string_literal_dq | Rule::string_literal_sq => {
+            let l = loc(&pair, file);
+            let raw = pair.as_str();
+            let quote = if pair.as_rule() == Rule::string_literal_dq { '"' } else { '\'' };
+            let outer_start = pair.as_span().start();
+            if let Some(child) = pair.into_inner().next() {
+                lower_interpolated_attr(child, raw, outer_start, quote, file, l)
+            } else {
+                let content = &raw[1..raw.len() - 1];
+                let value = if quote == '"' {
+                    content.replace("\"\"", "\"").replace("##", "#")
+                } else {
+                    content.replace("''", "'").replace("##", "#")
+                };
+                Expression::StringLiteral { value, loc: l }
+            }
+        }
         Rule::function_call => lower_function_call(pair, file),
+        Rule::inline_component_expression => {
+            let mut diag = DiagnosticCollector::new();
+            lower_inline_component(pair, file, &mut diag)
+        }
         Rule::new_expression => lower_new(pair, file),
         Rule::variable => lower_variable(pair, file),
         Rule::anon_function => lower_anon_function(pair, file),
@@ -396,6 +418,10 @@ fn lower_primary(pair: Pair<Rule>, file: &str) -> Expression {
         Rule::ordered_struct_literal | Rule::struct_literal => lower_struct_literal(child, file),
         Rule::array_literal => lower_array_literal(child, file),
         Rule::function_call => lower_function_call(child, file),
+        Rule::inline_component_expression => {
+            let mut diag = DiagnosticCollector::new();
+            lower_inline_component(child, file, &mut diag)
+        }
         Rule::new_expression => lower_new(child, file),
         Rule::variable => lower_variable(child, file),
         // Parenthesized expression — the inner Rule::expression
@@ -575,7 +601,12 @@ fn lower_new(pair: Pair<Rule>, file: &str) -> Expression {
     let inner: Vec<Pair<Rule>> = pair.into_inner().collect();
     let class_name = inner
         .iter()
-        .find(|p| p.as_rule() == Rule::scoped_name || p.as_rule() == Rule::identifier)
+        .find(|p| {
+            matches!(
+                p.as_rule(),
+                Rule::new_component_path | Rule::scoped_name | Rule::identifier
+            )
+        })
         .map(|p| p.as_str().to_string())
         .unwrap_or_default();
     let args = inner
@@ -584,6 +615,24 @@ fn lower_new(pair: Pair<Rule>, file: &str) -> Expression {
         .map(|p| lower_arg_list(p, file))
         .unwrap_or_default();
     Expression::New { class_name, args, loc: l }
+}
+
+/// Lucee: `new component [extends="…"] { function … }`
+fn lower_inline_component(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Expression {
+    let l = loc(&pair, file);
+    let parts = crate::parser::script_parser::lower_component_parts(pair, file, diag);
+    Expression::InlineComponent {
+        extends: parts.extends,
+        implements: parts.implements,
+        properties: parts.properties,
+        init_body: parts.init_body,
+        functions: parts.functions,
+        loc: l,
+    }
 }
 
 // ─── Argument list ────────────────────────────────────────────────────────────

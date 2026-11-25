@@ -41,6 +41,10 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_invoke => lower_cf_invoke(inner, file, diag, l),
         Rule::cf_query => lower_cf_query(inner, file, diag, l),
         Rule::cf_transaction => lower_cf_transaction(inner, file, diag, l),
+        Rule::cf_storedproc => lower_cf_storedproc(inner, file, diag, l),
+        Rule::cf_dbinfo => lower_cf_dbinfo(inner, file, diag, l),
+        Rule::cf_insert => lower_cf_insert(inner, file, diag, l),
+        Rule::cf_update => lower_cf_update(inner, file, diag, l),
         Rule::cf_lock => lower_cf_lock(inner, file, diag, l),
         Rule::cf_application => lower_cf_application(inner, file, diag, l),
         Rule::cf_http => lower_cf_http(inner, file, diag, l),
@@ -67,10 +71,6 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_interface
         | Rule::cf_import
         | Rule::cf_object
-        | Rule::cf_storedproc
-        | Rule::cf_insert
-        | Rule::cf_update
-        | Rule::cf_dbinfo
         | Rule::cf_processingdirective
         | Rule::cf_htmlhead
         | Rule::cf_htmlbody
@@ -673,19 +673,20 @@ fn lower_cf_component(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
 
     let mut properties = Vec::new();
     let mut functions = Vec::new();
+    let mut init_body = Vec::new();
     for stmt in body_stmts {
         match stmt {
             Statement::Param { name: n, type_hint, default, loc: pl, .. } => {
                 properties.push(PropertyDecl { name: n, type_hint, default, hint: None, loc: pl });
             }
             f @ Statement::FunctionDecl { .. } => functions.push(f),
-            _ => {}
+            other => init_body.push(other),
         }
     }
 
     Statement::ComponentDecl {
         name, extends, implements, hint, display_name: None,
-        properties, functions, loc: l,
+        properties, init_body, functions, loc: l,
     }
 }
 
@@ -800,6 +801,14 @@ fn lower_cf_query(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
     let name = get_attr(&attrs, "name");
     let datasource = get_attr_expr(&attrs, "datasource");
     let result = get_attr(&attrs, "result");
+    let dbtype = get_attr(&attrs, "dbtype").map(|s| s.to_lowercase());
+    let max_rows = get_attr_expr(&attrs, "maxrows");
+    let timeout = get_attr_expr(&attrs, "timeout");
+    let username = get_attr_expr(&attrs, "username");
+    let password = get_attr_expr(&attrs, "password");
+    let cached_within = get_attr_expr(&attrs, "cachedwithin");
+    let cached_after = get_attr_expr(&attrs, "cachedafter");
+    let return_type = get_attr(&attrs, "returntype").map(|s| s.to_lowercase());
 
     let mut body_nodes = Vec::new();
     for child in pair.into_inner() {
@@ -811,22 +820,9 @@ fn lower_cf_query(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
                             let inner = part.into_inner().next().unwrap();
                             match inner.as_rule() {
                                 Rule::cf_queryparam => {
-                                    let pl = loc_of(&inner, file);
-                                    let pattrs = attrs_of(&inner, file);
-                                    let value = get_attr_expr(&pattrs, "value")
-                                        .unwrap_or(Expression::NullLiteral { loc: pl.clone() });
-                                    let cf_sql_type = get_attr(&pattrs, "cfsqltype")
-                                        .unwrap_or_else(|| "CF_SQL_VARCHAR".to_string());
-                                    let null = get_attr(&pattrs, "null")
-                                        .map(|v| v.to_lowercase() == "true")
-                                        .unwrap_or(false);
-                                    let list = get_attr(&pattrs, "list")
-                                        .map(|v| v.to_lowercase() == "true")
-                                        .unwrap_or(false);
-                                    let separator = get_attr(&pattrs, "separator");
-                                    body_nodes.push(QueryBodyNode::QueryParam(QueryParamNode {
-                                        value, cf_sql_type, null, list, separator, loc: pl,
-                                    }));
+                                    body_nodes.push(QueryBodyNode::QueryParam(lower_queryparam(
+                                        &inner, file,
+                                    )));
                                 }
                                 Rule::query_sql_text => {
                                     body_nodes.push(QueryBodyNode::SqlLiteral(inner.as_str().to_string()));
@@ -842,27 +838,206 @@ fn lower_cf_query(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
         }
     }
 
-    // E006: query without cfqueryparam
+    // E006: query without cfqueryparam (skip QoQ / empty DDL-ish bodies still warn)
+    let is_qoq = dbtype.as_deref() == Some("query");
     let has_params = body_nodes.iter().any(|n| matches!(n, QueryBodyNode::QueryParam(_)));
-    if !has_params {
+    if !has_params && !is_qoq {
         diag.warning(codes::E006, file, l.start_line, l.start_col,
             "cfquery without cfqueryparam — potential SQL injection risk");
     }
+    if dbtype.as_deref() == Some("hql") {
+        diag.warning(
+            codes::W003,
+            file,
+            l.start_line,
+            l.start_col,
+            "cfquery dbtype=hql (ORM) is not executed by cf2php",
+        );
+    }
 
-    Statement::Query { name, datasource, result, body: body_nodes, loc: l }
+    Statement::Query {
+        name,
+        datasource,
+        result,
+        dbtype,
+        max_rows,
+        timeout,
+        username,
+        password,
+        cached_within,
+        cached_after,
+        return_type,
+        body: body_nodes,
+        loc: l,
+    }
+}
+
+fn lower_queryparam(inner: &Pair<Rule>, file: &str) -> QueryParamNode {
+    let pl = loc_of(inner, file);
+    let pattrs = attrs_of(inner, file);
+    let value = get_attr_expr(&pattrs, "value")
+        .unwrap_or(Expression::NullLiteral { loc: pl.clone() });
+    let cf_sql_type = get_attr(&pattrs, "cfsqltype")
+        .or_else(|| get_attr(&pattrs, "sqltype"))
+        .unwrap_or_else(|| "CF_SQL_VARCHAR".to_string());
+    let null = get_attr(&pattrs, "null")
+        .map(|v| v.to_lowercase() == "true")
+        .unwrap_or(false);
+    let list = get_attr(&pattrs, "list")
+        .map(|v| v.to_lowercase() == "true")
+        .unwrap_or(false);
+    let separator = get_attr(&pattrs, "separator");
+    QueryParamNode {
+        value,
+        cf_sql_type,
+        null,
+        list,
+        separator,
+        max_length: get_attr_expr(&pattrs, "maxlength"),
+        scale: get_attr_expr(&pattrs, "scale"),
+        loc: pl,
+    }
 }
 
 fn lower_cf_transaction(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let attrs = attrs_of(&pair, file);
-    let action = match get_attr(&attrs, "action").as_deref() {
+    let action = match get_attr(&attrs, "action").as_deref().map(|s| s.to_lowercase()).as_deref() {
         Some("commit") => TransactionAction::Commit,
         Some("rollback") => TransactionAction::Rollback,
         _ => TransactionAction::Begin,
     };
+    let isolation = get_attr(&attrs, "isolation").map(|s| s.to_lowercase());
     let body = cf_body_pair(pair)
         .map(|p| lower_body(p, file, diag))
         .unwrap_or_default();
-    Statement::Transaction { action, body, loc: l }
+    Statement::Transaction {
+        action,
+        isolation,
+        body,
+        loc: l,
+    }
+}
+
+fn lower_cf_storedproc(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let procedure = get_attr_expr(&attrs, "procedure").unwrap_or_else(|| {
+        get_attr(&attrs, "procedure")
+            .map(|s| Expression::StringLiteral {
+                value: s,
+                loc: l.clone(),
+            })
+            .unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            })
+    });
+    let datasource = get_attr_expr(&attrs, "datasource");
+    let result = get_attr(&attrs, "result");
+    let return_code = get_attr(&attrs, "returncode")
+        .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+        .unwrap_or(false);
+    let mut params = Vec::new();
+    let mut results = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::cf_storedproc_body => {
+                for part in child.into_inner() {
+                    match part.as_rule() {
+                        Rule::cf_procparam => {
+                            let pl = loc_of(&part, file);
+                            let pa = attrs_of(&part, file);
+                            let cf_type = match get_attr(&pa, "type")
+                                .unwrap_or_else(|| "in".into())
+                                .to_lowercase()
+                                .as_str()
+                            {
+                                "out" => ProcParamType::Out,
+                                "inout" => ProcParamType::InOut,
+                                _ => ProcParamType::In,
+                            };
+                            params.push(ProcParamNode {
+                                cf_type,
+                                value: get_attr_expr(&pa, "value"),
+                                variable: get_attr(&pa, "variable"),
+                                cf_sql_type: get_attr(&pa, "cfsqltype")
+                                    .or_else(|| get_attr(&pa, "sqltype"))
+                                    .unwrap_or_else(|| "CF_SQL_VARCHAR".into()),
+                                null: get_attr(&pa, "null")
+                                    .map(|v| v.to_lowercase() == "true")
+                                    .unwrap_or(false),
+                                db_varname: get_attr(&pa, "dbvarname"),
+                                loc: pl,
+                            });
+                        }
+                        Rule::cf_procresult => {
+                            let pl = loc_of(&part, file);
+                            let pa = attrs_of(&part, file);
+                            results.push(ProcResultNode {
+                                name: get_attr(&pa, "name").unwrap_or_else(|| "procresult".into()),
+                                result_set: get_attr(&pa, "resultset")
+                                    .and_then(|s| s.parse().ok()),
+                                max_rows: get_attr_expr(&pa, "maxrows"),
+                                loc: pl,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = diag;
+    Statement::StoredProc {
+        procedure,
+        datasource,
+        result,
+        return_code,
+        params,
+        results,
+        loc: l,
+    }
+}
+
+fn lower_cf_dbinfo(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::DbInfo {
+        name: get_attr(&attrs, "name").unwrap_or_else(|| "dbinfo".into()),
+        info_type: get_attr(&attrs, "type").unwrap_or_else(|| "tables".into()).to_lowercase(),
+        datasource: get_attr_expr(&attrs, "datasource"),
+        table: get_attr_expr(&attrs, "table"),
+        pattern: get_attr_expr(&attrs, "pattern"),
+        dbname: get_attr_expr(&attrs, "dbname"),
+        loc: l,
+    }
+}
+
+fn lower_cf_insert(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::Insert {
+        datasource: get_attr_expr(&attrs, "datasource"),
+        table: get_attr(&attrs, "tablename")
+            .or_else(|| get_attr(&attrs, "table"))
+            .unwrap_or_default(),
+        form_fields: get_attr(&attrs, "formfields"),
+        username: get_attr_expr(&attrs, "username"),
+        password: get_attr_expr(&attrs, "password"),
+        loc: l,
+    }
+}
+
+fn lower_cf_update(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::Update {
+        datasource: get_attr_expr(&attrs, "datasource"),
+        table: get_attr(&attrs, "tablename")
+            .or_else(|| get_attr(&attrs, "table"))
+            .unwrap_or_default(),
+        form_fields: get_attr(&attrs, "formfields"),
+        username: get_attr_expr(&attrs, "username"),
+        password: get_attr_expr(&attrs, "password"),
+        loc: l,
+    }
 }
 
 fn lower_cf_lock(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -1071,8 +1246,14 @@ fn lower_cf_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
                 loc: l.clone(),
             })
     });
+    // CF `<cfswitch>` compares case-insensitively; fold with LCase on the discriminant.
+    let discriminant = Expression::FunctionCall {
+        name: "LCase".to_string(),
+        args: vec![Argument::Positional(disc)],
+        loc: l.clone(),
+    };
 
-    let mut cases: Vec<(Expression, Vec<Statement>)> = Vec::new();
+    let mut cases: Vec<SwitchCase> = Vec::new();
     let mut default_body: Option<Vec<Statement>> = None;
 
     let switch_body = pair
@@ -1084,19 +1265,30 @@ fn lower_cf_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
                 Rule::cf_case => {
                     let case_attrs = attrs_of(&child, file);
                     let delim = get_attr(&case_attrs, "delimiters").unwrap_or_else(|| ",".to_string());
-                    let case_body = child
+                    let mut case_body = child
                         .into_inner()
                         .find(|p| p.as_rule() == Rule::cf_body)
                         .map(|p| lower_body(p, file, diag))
                         .unwrap_or_default();
-                    let cond = match get_attr_expr(&case_attrs, "value") {
+                    // Tag cases do not fall through — emulate with an explicit break.
+                    if !case_body_ends_with_jump(&case_body) {
+                        case_body.push(Statement::Break { loc: l.clone() });
+                    }
+                    let values = match get_attr_expr(&case_attrs, "value") {
                         Some(Expression::StringLiteral { value, .. }) => {
-                            switch_case_condition(&disc, &value, &delim, &l)
+                            switch_case_values(&value, &delim, &l)
                         }
-                        Some(expr) => switch_case_expr_condition(&disc, expr, &l),
-                        None => switch_case_condition(&disc, "", &delim, &l),
+                        Some(expr) => vec![Expression::FunctionCall {
+                            name: "LCase".to_string(),
+                            args: vec![Argument::Positional(expr)],
+                            loc: l.clone(),
+                        }],
+                        None => switch_case_values("", &delim, &l),
                     };
-                    cases.push((cond, case_body));
+                    cases.push(SwitchCase {
+                        values,
+                        body: case_body,
+                    });
                 }
                 Rule::cf_defaultcase => {
                     default_body = Some(
@@ -1112,63 +1304,31 @@ fn lower_cf_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
         }
     }
 
-    if cases.is_empty() {
-        return Statement::If {
-            condition: Expression::BoolLiteral {
-                value: false,
-                loc: l.clone(),
-            },
-            consequent: vec![],
-            alternates: vec![],
-            else_body: default_body,
-            loc: l,
-        };
-    }
-
-    let (first_cond, first_body) = cases.remove(0);
-    let alternates = cases
-        .into_iter()
-        .map(|(condition, body)| ElseIf { condition, body })
-        .collect();
-    Statement::If {
-        condition: first_cond,
-        consequent: first_body,
-        alternates,
-        else_body: default_body,
+    Statement::Switch {
+        discriminant,
+        cases,
+        default: default_body,
         loc: l,
     }
 }
 
-/// Case match when `value` is a dynamic expression (e.g. `value="#target#"`).
-fn switch_case_expr_condition(
-    disc: &Expression,
-    value: Expression,
-    loc: &SourceLocation,
-) -> Expression {
-    Expression::BinaryOp {
-        op: BinaryOperator::Eq,
-        lhs: Box::new(Expression::FunctionCall {
-            name: "LCase".to_string(),
-            args: vec![Argument::Positional(disc.clone())],
-            loc: loc.clone(),
-        }),
-        rhs: Box::new(Expression::FunctionCall {
-            name: "LCase".to_string(),
-            args: vec![Argument::Positional(value)],
-            loc: loc.clone(),
-        }),
-        loc: loc.clone(),
-    }
+fn case_body_ends_with_jump(body: &[Statement]) -> bool {
+    matches!(
+        body.last(),
+        Some(
+            Statement::Break { .. }
+                | Statement::Continue { .. }
+                | Statement::Return { .. }
+                | Statement::Return_ { .. }
+                | Statement::Throw { .. }
+                | Statement::Rethrow { .. }
+                | Statement::Abort { .. }
+        )
+    )
 }
 
-/// Build a CF-like case match: case-insensitive string equality, with optional
-/// delimiter-separated value lists (`value="a,b"` + `delimiters=","`).
-fn switch_case_condition(
-    disc: &Expression,
-    value_str: &str,
-    delim: &str,
-    loc: &SourceLocation,
-) -> Expression {
+/// Delimiter-separated `<cfcase value="a,b">` → lowercased string labels for PHP `case`.
+fn switch_case_values(value_str: &str, delim: &str, loc: &SourceLocation) -> Vec<Expression> {
     let parts: Vec<&str> = value_str
         .split(delim)
         .map(|s| s.trim())
@@ -1179,37 +1339,13 @@ fn switch_case_condition(
     } else {
         parts
     };
-
-    let make_eq = |v: &str| -> Expression {
-        let lit = Expression::StringLiteral {
-            value: v.to_string(),
+    parts
+        .into_iter()
+        .map(|v| Expression::StringLiteral {
+            value: v.to_lowercase(),
             loc: loc.clone(),
-        };
-        // LCase(disc) EQ LCase(value) — mirrors CF case-insensitive switch matching
-        Expression::BinaryOp {
-            op: BinaryOperator::Eq,
-            lhs: Box::new(Expression::FunctionCall {
-                name: "LCase".to_string(),
-                args: vec![Argument::Positional(disc.clone())],
-                loc: loc.clone(),
-            }),
-            rhs: Box::new(Expression::FunctionCall {
-                name: "LCase".to_string(),
-                args: vec![Argument::Positional(lit)],
-                loc: loc.clone(),
-            }),
-            loc: loc.clone(),
-        }
-    };
-
-    let mut iter = parts.into_iter();
-    let first = make_eq(iter.next().unwrap_or(""));
-    iter.fold(first, |acc, part| Expression::BinaryOp {
-        op: BinaryOperator::Or,
-        lhs: Box::new(acc),
-        rhs: Box::new(make_eq(part)),
-        loc: loc.clone(),
-    })
+        })
+        .collect()
 }
 
 fn lower_cf_savecontent(

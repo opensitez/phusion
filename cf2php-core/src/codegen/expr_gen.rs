@@ -1,4 +1,5 @@
 use crate::ast::nodes::*;
+use crate::codegen::emit_ctx;
 use crate::codegen::fn_map;
 use crate::codegen::scope_map;
 use crate::diagnostics::{codes, DiagnosticCollector};
@@ -47,7 +48,11 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             }
             // `variables[...]` / `variables.foo` via path on bare name
             if scope.is_none() && name.eq_ignore_ascii_case("variables") {
-                let mut php = "$GLOBALS['variables']".to_string();
+                let mut php = if emit_ctx::in_class() {
+                    "$this->__cf_vars".to_string()
+                } else {
+                    "$GLOBALS['variables']".to_string()
+                };
                 for seg in path {
                     match seg {
                         PathSegment::Field(f) => {
@@ -86,10 +91,17 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             let mut php = scope_map::map_scope(scope_str, name, file, loc.start_line, loc.start_col, diag);
             for seg in path {
                 match seg {
-                    PathSegment::Field(f) => php.push_str(&format!("['{}']", f.to_lowercase())),
+                    // `.field` may be struct key or CFC public property
+                    PathSegment::Field(f) => {
+                        php = format!(
+                            "__cf_dot({}, '{}')",
+                            php,
+                            f.to_lowercase().replace('\'', "\\'")
+                        );
+                    }
                     PathSegment::Index(i) => {
                         let idx = emit_expr(i, file, diag);
-                        php.push_str(&format!("[__cf_i({})]", idx));
+                        php = format!("__cf_aget({}, {})", php, idx);
                     }
                 }
             }
@@ -188,6 +200,10 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                     &format!("Unmapped built-in function: {}", name),
                 );
                 format!("/* UNMAPPED: {}({}) */", name, php_args.join(", "))
+            } else if emit_ctx::in_class() {
+                // Inside a CFC, bare calls resolve to component methods first.
+                let joined = php_args.join(", ");
+                format!("$this->{}({})", name, joined)
             } else {
                 // Prefer a callable variable (closure) when present; else a named function.
                 let n = name.to_lowercase();
@@ -215,8 +231,8 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
 
         Expression::FieldAccess { object, field, .. } => {
             let obj = emit_expr(object, file, diag);
-            // CF struct keys are case-insensitive
-            format!("{}['{}']", obj, field.to_lowercase())
+            // CF `.` is struct key or object property (case-insensitive)
+            format!("__cf_dot({}, '{}')", obj, field.to_lowercase().replace('\'', "\\'"))
         }
 
         Expression::Subscript { base, index, .. } => {
@@ -233,9 +249,9 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         }
 
         Expression::StructLiteral { entries, .. } => {
-            // Always ArrayObject so struct values stay reference-like (arrayAppend, etc.).
+            // CfStruct (not bare ArrayObject) so empty `{}` is not isArray()/array_is_list.
             if entries.is_empty() {
-                return "new \\ArrayObject([])".to_string();
+                return "new \\CfStruct([])".to_string();
             }
             let pairs: Vec<String> = entries
                 .iter()
@@ -255,7 +271,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                     format!("{} => {}", key, val)
                 })
                 .collect();
-            format!("new \\ArrayObject([{}])", pairs.join(", "))
+            format!("new \\CfStruct([{}])", pairs.join(", "))
         }
 
         Expression::Ternary { cond, then_expr, else_expr, .. } => {
@@ -299,14 +315,121 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                     }
                 })
                 .collect();
-            format!("new {}({})", class_name, php_args.join(", "))
+            // Resolve CFC by name/package path, then construct (CF `init` is separate).
+            let joined = php_args.join(", ");
+            if joined.is_empty() {
+                format!(
+                    "__cf_create_object('component', '{}')",
+                    class_name.replace('\'', "\\'")
+                )
+            } else {
+                format!(
+                    "__cf_create_object('component', '{}', {})",
+                    class_name.replace('\'', "\\'"),
+                    joined
+                )
+            }
         }
+
+        Expression::InlineComponent {
+            extends,
+            implements,
+            properties,
+            init_body,
+            functions,
+            ..
+        } => emit_inline_component(
+            extends.as_deref(),
+            implements,
+            properties,
+            init_body,
+            functions,
+            file,
+            diag,
+        ),
 
         Expression::Closure { args, body, .. } => emit_closure(args, body, file, diag),
     }
 }
 
-/// L-value form for ++/-- and assignments into subscripts (not `__cf_aget(...)`).
+/// Lucee `new component { … }` → PHP anonymous class expression.
+fn emit_inline_component(
+    extends: Option<&str>,
+    implements: &[String],
+    properties: &[PropertyDecl],
+    init_body: &[Statement],
+    functions: &[Statement],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    let ext = extends
+        .map(|e| {
+            let base = e.rsplit('.').next().unwrap_or(e);
+            format!(" extends {}", base)
+        })
+        .unwrap_or_default();
+    let imp = if implements.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<&str> = implements
+            .iter()
+            .map(|i| i.rsplit('.').next().unwrap_or(i.as_str()))
+            .collect();
+        format!(" implements {}", list.join(", "))
+    };
+
+    let mut w = crate::codegen::php_writer::PhpWriter::new(file, false);
+    w.writeln(
+        &format!("new #[\\AllowDynamicProperties] class{}{} {{", ext, imp),
+        None,
+    );
+    w.indent();
+    w.writeln("public $__cf_vars = [];", None);
+    for p in properties {
+        let default_str = p
+            .default
+            .as_ref()
+            .map(|d| format!(" = {}", emit_expr(d, file, diag)))
+            .unwrap_or_default();
+        w.writeln(
+            &format!("public ${}{};", p.name.to_lowercase(), default_str),
+            Some(&p.loc),
+        );
+    }
+    w.writeln("public function __construct(...$__cf_ctor_args) {", None);
+    w.indent();
+    emit_ctx::with_in_class(true, || {
+        for s in init_body {
+            crate::codegen::tag_gen::emit_statement_in_class(s, &mut w, file, diag);
+        }
+    });
+    w.writeln(
+        "if (count($__cf_ctor_args) > 0 && method_exists($this, 'init')) { $this->init(...$__cf_ctor_args); }",
+        None,
+    );
+    w.dedent();
+    w.writeln("}", None);
+    emit_ctx::with_in_class(true, || {
+        for f in functions {
+            crate::codegen::tag_gen::emit_statement_in_class(f, &mut w, file, diag);
+        }
+    });
+    w.dedent();
+    w.write("}");
+    let (code, _) = w.finish();
+    format!("({})", code.trim())
+}
+
+/// Public l-value emitter for assignments into struct/object paths.
+pub fn emit_lvalue_expr(
+    expr: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    emit_lvalue(expr, file, diag)
+}
+
+/// L-value form for ++/-- and assignments into subscripts (not `__cf_aget(...)` / `__cf_dot(...)`).
 fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) -> String {
     match expr {
         Expression::Subscript { base, index, .. } => {
@@ -315,8 +438,42 @@ fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) ->
             format!("{}[__cf_idx({}, {})]", b, b, i)
         }
         Expression::FieldAccess { object, field, .. } => {
+            // Mutable array/struct slot (CFC property writes go through __cf_dot_set in Set).
             let obj = emit_expr(object, file, diag);
-            format!("{}['{}']", obj, field.to_lowercase())
+            format!("{}['{}']", obj, field.to_lowercase().replace('\'', "\\'"))
+        }
+        Expression::Variable {
+            scope,
+            name,
+            path,
+            loc,
+        } if !path.is_empty() => {
+            // Must not use __cf_dot()/__cf_aget() — those are rvalues only.
+            let scope_str = scope.as_deref().unwrap_or("");
+            let mut php =
+                scope_map::map_scope(scope_str, name, file, loc.start_line, loc.start_col, diag);
+            // Special-case bare `variables` / `arguments` roots (same as emit_expr).
+            if scope.is_none() && name.eq_ignore_ascii_case("variables") {
+                php = if emit_ctx::in_class() {
+                    "$this->__cf_vars".to_string()
+                } else {
+                    "$GLOBALS['variables']".to_string()
+                };
+            } else if scope.is_none() && name.eq_ignore_ascii_case("arguments") {
+                php = "$arguments".to_string();
+            }
+            for seg in path {
+                match seg {
+                    PathSegment::Field(f) => {
+                        php.push_str(&format!("['{}']", f.to_lowercase().replace('\'', "\\'")));
+                    }
+                    PathSegment::Index(i) => {
+                        let idx = emit_expr(i, file, diag);
+                        php = format!("{}[__cf_idx({}, {})]", php, php, idx);
+                    }
+                }
+            }
+            php
         }
         other => emit_expr(other, file, diag),
     }
@@ -386,6 +543,23 @@ fn collect_free_vars_stmts(stmts: &[Statement], bound: &[String], out: &mut Vec<
                 }
                 if let Some(eb) = else_body {
                     collect_free_vars_stmts(eb, bound, out);
+                }
+            }
+            Statement::Switch {
+                discriminant,
+                cases,
+                default,
+                ..
+            } => {
+                collect_free_vars_expr(discriminant, bound, out);
+                for c in cases {
+                    for val in &c.values {
+                        collect_free_vars_expr(val, bound, out);
+                    }
+                    collect_free_vars_stmts(&c.body, bound, out);
+                }
+                if let Some(body) = default {
+                    collect_free_vars_stmts(body, bound, out);
                 }
             }
             Statement::Loop { body, .. } => collect_free_vars_stmts(body, bound, out),

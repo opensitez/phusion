@@ -176,6 +176,15 @@ pub enum Expression {
         args: Vec<Argument>,
         loc: SourceLocation,
     },
+    /// Lucee inline component: `new component [extends=...] { function ...; }`
+    InlineComponent {
+        extends: Option<String>,
+        implements: Vec<String>,
+        properties: Vec<PropertyDecl>,
+        init_body: Vec<Statement>,
+        functions: Vec<Statement>,
+        loc: SourceLocation,
+    },
     /// Script anonymous function / closure: `function(a, b) { ... }`
     Closure {
         args: Vec<ArgumentDecl>,
@@ -203,6 +212,7 @@ impl Expression {
             Expression::Ternary { loc, .. } => loc,
             Expression::Interpolated { loc, .. } => loc,
             Expression::New { loc, .. } => loc,
+            Expression::InlineComponent { loc, .. } => loc,
             Expression::Closure { loc, .. } => loc,
         }
     }
@@ -265,6 +275,32 @@ pub enum TransactionAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ProcParamType {
+    In,
+    Out,
+    InOut,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcParamNode {
+    pub cf_type: ProcParamType,
+    pub value: Option<Expression>,
+    pub variable: Option<String>,
+    pub cf_sql_type: String,
+    pub null: bool,
+    pub db_varname: Option<String>,
+    pub loc: SourceLocation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcResultNode {
+    pub name: String,
+    pub result_set: Option<i32>,
+    pub max_rows: Option<Expression>,
+    pub loc: SourceLocation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FileAction {
     Read,
     Write,
@@ -311,6 +347,13 @@ pub struct ElseIf {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwitchCase {
+    /// One or more case match values (`case 1: case 2: …` → multiple values, one body).
+    pub values: Vec<Expression>,
+    pub body: Vec<Statement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CatchClause {
     pub cf_type: String,
     pub var_name: String,
@@ -324,6 +367,8 @@ pub struct QueryParamNode {
     pub null: bool,
     pub list: bool,
     pub separator: Option<String>,
+    pub max_length: Option<Expression>,
+    pub scale: Option<Expression>,
     pub loc: SourceLocation,
 }
 
@@ -378,6 +423,13 @@ pub enum Statement {
         else_body: Option<Vec<Statement>>,
         loc: SourceLocation,
     },
+    /// CFScript `switch` / lowered `<cfswitch>` — emitted as native PHP switch.
+    Switch {
+        discriminant: Expression,
+        cases: Vec<SwitchCase>,
+        default: Option<Vec<Statement>>,
+        loc: SourceLocation,
+    },
     Loop {
         kind: LoopKind,
         body: Vec<Statement>,
@@ -409,6 +461,8 @@ pub enum Statement {
         hint: Option<String>,
         display_name: Option<String>,
         properties: Vec<PropertyDecl>,
+        /// Pseudo-constructor body: top-level statements inside cfcomponent (not functions).
+        init_body: Vec<Statement>,
         functions: Vec<Statement>,
         loc: SourceLocation,
     },
@@ -434,7 +488,51 @@ pub enum Statement {
         name: Option<String>,
         datasource: Option<Expression>,
         result: Option<String>,
+        /// `dbtype="query"` → Query of Queries; `hql` left unsupported at codegen.
+        dbtype: Option<String>,
+        max_rows: Option<Expression>,
+        timeout: Option<Expression>,
+        username: Option<Expression>,
+        password: Option<Expression>,
+        cached_within: Option<Expression>,
+        cached_after: Option<Expression>,
+        /// CF `returntype` = query|array|struct|… — non-query forms noted at emit.
+        return_type: Option<String>,
         body: Vec<QueryBodyNode>,
+        loc: SourceLocation,
+    },
+    StoredProc {
+        procedure: Expression,
+        datasource: Option<Expression>,
+        result: Option<String>,
+        return_code: bool,
+        params: Vec<ProcParamNode>,
+        results: Vec<ProcResultNode>,
+        loc: SourceLocation,
+    },
+    DbInfo {
+        name: String,
+        info_type: String,
+        datasource: Option<Expression>,
+        table: Option<Expression>,
+        pattern: Option<Expression>,
+        dbname: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Insert {
+        datasource: Option<Expression>,
+        table: String,
+        form_fields: Option<String>,
+        username: Option<Expression>,
+        password: Option<Expression>,
+        loc: SourceLocation,
+    },
+    Update {
+        datasource: Option<Expression>,
+        table: String,
+        form_fields: Option<String>,
+        username: Option<Expression>,
+        password: Option<Expression>,
         loc: SourceLocation,
     },
     Include {
@@ -475,6 +573,7 @@ pub enum Statement {
     },
     Transaction {
         action: TransactionAction,
+        isolation: Option<String>,
         body: Vec<Statement>,
         loc: SourceLocation,
     },
@@ -614,6 +713,7 @@ impl Statement {
             Statement::Param { loc, .. } => loc,
             Statement::Output { loc, .. } => loc,
             Statement::If { loc, .. } => loc,
+            Statement::Switch { loc, .. } => loc,
             Statement::Loop { loc, .. } => loc,
             Statement::Break { loc } => loc,
             Statement::Continue { loc } => loc,
@@ -624,6 +724,10 @@ impl Statement {
             Statement::Try { loc, .. } => loc,
             Statement::Throw { loc, .. } => loc,
             Statement::Query { loc, .. } => loc,
+            Statement::StoredProc { loc, .. } => loc,
+            Statement::DbInfo { loc, .. } => loc,
+            Statement::Insert { loc, .. } => loc,
+            Statement::Update { loc, .. } => loc,
             Statement::Include { loc, .. } => loc,
             Statement::Invoke { loc, .. } => loc,
             Statement::Module { loc, .. } => loc,

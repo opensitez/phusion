@@ -72,6 +72,106 @@ fn lower_script_statement(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCol
     }
 }
 
+fn parse_script_tag_attr(pair: Pair<Rule>, file: &str, l: &SourceLocation) -> (String, Option<Expression>) {
+    let mut parts = pair.into_inner();
+    let name = parts.next().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let value = parts.next().map(|p| {
+        if p.as_rule() == Rule::script_tag_attr_value {
+            let mut inners = p.into_inner();
+            if let Some(inner) = inners.next() {
+                lower_expr(inner, file)
+            } else {
+                Expression::NullLiteral { loc: l.clone() }
+            }
+        } else {
+            lower_expr(p, file)
+        }
+    });
+    (name, value)
+}
+
+fn lower_procparam_from_script_attrs(
+    attrs: &[(String, Option<Expression>)],
+    l: SourceLocation,
+) -> ProcParamNode {
+    let cf_type = match get_attr(attrs, "type")
+        .unwrap_or_else(|| "in".into())
+        .to_lowercase()
+        .as_str()
+    {
+        "out" => ProcParamType::Out,
+        "inout" => ProcParamType::InOut,
+        _ => ProcParamType::In,
+    };
+    ProcParamNode {
+        cf_type,
+        value: get_attr_expr(attrs, "value"),
+        variable: get_attr(attrs, "variable"),
+        cf_sql_type: get_attr(attrs, "cfsqltype")
+            .or_else(|| get_attr(attrs, "sqltype"))
+            .unwrap_or_else(|| "CF_SQL_VARCHAR".into()),
+        null: get_attr(attrs, "null")
+            .map(|v| v.to_lowercase() == "true")
+            .unwrap_or(false),
+        db_varname: get_attr(attrs, "dbvarname"),
+        loc: l,
+    }
+}
+
+fn lower_procresult_from_script_attrs(
+    attrs: &[(String, Option<Expression>)],
+    l: SourceLocation,
+) -> ProcResultNode {
+    ProcResultNode {
+        name: get_attr(attrs, "name").unwrap_or_else(|| "procresult".into()),
+        result_set: get_attr(attrs, "resultset").and_then(|s| s.parse().ok()),
+        max_rows: get_attr_expr(attrs, "maxrows"),
+        loc: l,
+    }
+}
+
+fn lower_storedproc_script_body(
+    block: Pair<Rule>,
+    file: &str,
+    _diag: &mut DiagnosticCollector,
+) -> (Vec<ProcParamNode>, Vec<ProcResultNode>) {
+    let mut params = Vec::new();
+    let mut results = Vec::new();
+    let list = block
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::script_statement_list);
+    let Some(list) = list else {
+        return (params, results);
+    };
+    for stmt in list.into_inner().filter(|p| p.as_rule() == Rule::script_statement) {
+        let inner = match stmt.into_inner().next() {
+            Some(i) => i,
+            None => continue,
+        };
+        if inner.as_rule() != Rule::stmt_script_tag {
+            continue;
+        }
+        let l = loc_of(&inner, file);
+        let mut children: Vec<_> = inner.into_inner().collect();
+        if children.is_empty() {
+            continue;
+        }
+        let tag_kw = children.remove(0).as_str().to_lowercase();
+        let mut attrs = Vec::new();
+        for child in children {
+            if child.as_rule() == Rule::script_tag_attr {
+                attrs.push(parse_script_tag_attr(child, file, &l));
+            }
+        }
+        match tag_kw.as_str() {
+            "procparam" => params.push(lower_procparam_from_script_attrs(&attrs, l)),
+            "procresult" => results.push(lower_procresult_from_script_attrs(&attrs, l)),
+            _ => {}
+        }
+    }
+    (params, results)
+}
+
 fn lower_stmt_script_tag(
     pair: Pair<Rule>,
     file: &str,
@@ -87,29 +187,36 @@ fn lower_stmt_script_tag(
             loc: l,
         };
     }
+    // stmt_script_tag_query / stmt_script_tag_other wrap the real children.
+    if matches!(
+        children.first().map(|c| c.as_rule()),
+        Some(Rule::stmt_script_tag_query | Rule::stmt_script_tag_other)
+    ) {
+        children = children.remove(0).into_inner().collect();
+    }
+    if children.is_empty() {
+        return Statement::ErrorNode {
+            message: "empty script tag".into(),
+            raw,
+            loc: l,
+        };
+    }
     let kw = children.remove(0).as_str().to_lowercase();
     let mut attrs: Vec<(String, Option<Expression>)> = Vec::new();
     let mut body_stmts: Vec<Statement> = Vec::new();
     let mut body_nodes: Vec<TemplateNode> = Vec::new();
+    let mut stored_params: Vec<ProcParamNode> = Vec::new();
+    let mut stored_results: Vec<ProcResultNode> = Vec::new();
 
     for child in children {
         match child.as_rule() {
             Rule::script_tag_attr => {
-                let mut parts = child.into_inner();
-                let name = parts.next().map(|p| p.as_str().to_string()).unwrap_or_default();
-                let value = parts.next().map(|p| {
-                    if p.as_rule() == Rule::script_tag_attr_value {
-                        let mut inners = p.into_inner();
-                        if let Some(inner) = inners.next() {
-                            lower_expr(inner, file)
-                        } else {
-                            Expression::NullLiteral { loc: l.clone() }
-                        }
-                    } else {
-                        lower_expr(p, file)
-                    }
-                });
-                attrs.push((name, value));
+                attrs.push(parse_script_tag_attr(child, file, &l));
+            }
+            Rule::script_block if kw == "storedproc" => {
+                let (p, r) = lower_storedproc_script_body(child, file, diag);
+                stored_params = p;
+                stored_results = r;
             }
             Rule::script_block => {
                 body_stmts = lower_script_block(child, file, diag);
@@ -181,6 +288,111 @@ fn lower_stmt_script_tag(
                 loc: l,
             }
         }
+        "query" => {
+            // `query name="q" { SELECT … }` — raw block becomes SqlLiteral.
+            let sql_body: Vec<_> = body_nodes
+                .iter()
+                .filter_map(|n| match n {
+                    TemplateNode::HtmlLiteral { text, .. } => {
+                        Some(crate::ast::nodes::QueryBodyNode::SqlLiteral(text.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            Statement::Query {
+                name: get_attr(&attrs, "name"),
+                datasource: get_attr_expr(&attrs, "datasource"),
+                result: get_attr(&attrs, "result"),
+                dbtype: get_attr(&attrs, "dbtype").map(|s| s.to_lowercase()),
+                max_rows: get_attr_expr(&attrs, "maxrows"),
+                timeout: get_attr_expr(&attrs, "timeout"),
+                username: get_attr_expr(&attrs, "username"),
+                password: get_attr_expr(&attrs, "password"),
+                cached_within: get_attr_expr(&attrs, "cachedwithin"),
+                cached_after: get_attr_expr(&attrs, "cachedafter"),
+                return_type: get_attr(&attrs, "returntype").map(|s| s.to_lowercase()),
+                body: sql_body,
+                loc: l,
+            }
+        }
+        "transaction" => {
+            let action = match get_attr(&attrs, "action")
+                .unwrap_or_else(|| "begin".into())
+                .to_lowercase()
+                .as_str()
+            {
+                "commit" => crate::ast::nodes::TransactionAction::Commit,
+                "rollback" => crate::ast::nodes::TransactionAction::Rollback,
+                _ => crate::ast::nodes::TransactionAction::Begin,
+            };
+            Statement::Transaction {
+                action,
+                isolation: get_attr(&attrs, "isolation").map(|s| s.to_lowercase()),
+                body: body_stmts,
+                loc: l,
+            }
+        }
+        "storedproc" => {
+            let procedure = get_attr_expr(&attrs, "procedure").unwrap_or_else(|| {
+                get_attr(&attrs, "procedure")
+                    .map(|s| Expression::StringLiteral {
+                        value: s,
+                        loc: l.clone(),
+                    })
+                    .unwrap_or(Expression::StringLiteral {
+                        value: String::new(),
+                        loc: l.clone(),
+                    })
+            });
+            Statement::StoredProc {
+                procedure,
+                datasource: get_attr_expr(&attrs, "datasource"),
+                result: get_attr(&attrs, "result"),
+                return_code: get_attr(&attrs, "returncode")
+                    .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+                    .unwrap_or(false),
+                params: stored_params,
+                results: stored_results,
+                loc: l,
+            }
+        }
+        "dbinfo" => Statement::DbInfo {
+            name: get_attr(&attrs, "name").unwrap_or_else(|| "dbinfo".into()),
+            info_type: get_attr(&attrs, "type")
+                .unwrap_or_else(|| "tables".into())
+                .to_lowercase(),
+            datasource: get_attr_expr(&attrs, "datasource"),
+            table: get_attr_expr(&attrs, "table"),
+            pattern: get_attr_expr(&attrs, "pattern"),
+            dbname: get_attr_expr(&attrs, "dbname"),
+            loc: l,
+        },
+        "insert" => Statement::Insert {
+            datasource: get_attr_expr(&attrs, "datasource"),
+            table: get_attr(&attrs, "tablename")
+                .or_else(|| get_attr(&attrs, "table"))
+                .unwrap_or_default(),
+            form_fields: get_attr(&attrs, "formfields"),
+            username: get_attr_expr(&attrs, "username"),
+            password: get_attr_expr(&attrs, "password"),
+            loc: l,
+        },
+        "update" => Statement::Update {
+            datasource: get_attr_expr(&attrs, "datasource"),
+            table: get_attr(&attrs, "tablename")
+                .or_else(|| get_attr(&attrs, "table"))
+                .unwrap_or_default(),
+            form_fields: get_attr(&attrs, "formfields"),
+            username: get_attr_expr(&attrs, "username"),
+            password: get_attr_expr(&attrs, "password"),
+            loc: l,
+        },
+        // Nested only — absorbed by storedproc; ignore if seen alone.
+        "procparam" | "procresult" => Statement::UnsupportedTag {
+            name: kw,
+            raw,
+            loc: l,
+        },
         _ => Statement::UnsupportedTag {
             name: kw,
             raw,
@@ -476,30 +688,70 @@ fn lower_stmt_do_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollec
 // ─── switch ──────────────────────────────────────────────────────────────────
 
 fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // We don't have a Switch AST node — lower to a chain of If/ElseIf.
     let mut children: Vec<_> = pair.into_inner().collect();
     let discriminant = lower_expr(children.remove(0), file);
 
-    let mut cases: Vec<(Expression, Vec<Statement>)> = Vec::new();
+    let mut cases: Vec<SwitchCase> = Vec::new();
     let mut default_body: Option<Vec<Statement>> = None;
 
     for child in children {
         match child.as_rule() {
+            Rule::switch_section => {
+                let section = child.into_inner().next().unwrap();
+                match section.as_rule() {
+                    Rule::switch_case => {
+                        let mut inner: Vec<_> = section.into_inner().collect();
+                        // Pest still surfaces `kw_case_a` even though `kw_case` is silent.
+                        let val_idx = inner
+                            .iter()
+                            .position(|p| p.as_rule() == Rule::expression)
+                            .expect("switch case value expression");
+                        let val = lower_expr(inner.remove(val_idx), file);
+                        let stmts: Vec<Statement> = inner
+                            .into_iter()
+                            .filter(|p| p.as_rule() == Rule::script_statement)
+                            .map(|s| lower_script_statement(s, file, diag))
+                            .collect();
+                        // Empty body enables CFScript fall-through (`case 1: case 2: …`).
+                        cases.push(SwitchCase {
+                            values: vec![val],
+                            body: stmts,
+                        });
+                    }
+                    Rule::switch_default => {
+                        let stmts = section
+                            .into_inner()
+                            .filter(|p| p.as_rule() == Rule::script_statement)
+                            .map(|s| lower_script_statement(s, file, diag))
+                            .collect();
+                        default_body = Some(stmts);
+                    }
+                    _ => {}
+                }
+            }
+            // Legacy flat children (if grammar ever exposes them directly)
             Rule::switch_case => {
                 let mut inner: Vec<_> = child.into_inner().collect();
-                let val = lower_expr(inner.remove(0), file);
-                let stmts = inner.into_iter()
+                let val_idx = inner
+                    .iter()
+                    .position(|p| p.as_rule() == Rule::expression)
+                    .expect("switch case value expression");
+                let val = lower_expr(inner.remove(val_idx), file);
+                let stmts = inner
+                    .into_iter()
                     .filter(|p| p.as_rule() == Rule::script_statement)
                     .map(|s| lower_script_statement(s, file, diag))
-                    .filter(|s| !matches!(s, Statement::Break { .. }))
                     .collect();
-                cases.push((val, stmts));
+                cases.push(SwitchCase {
+                    values: vec![val],
+                    body: stmts,
+                });
             }
             Rule::switch_default => {
-                let stmts = child.into_inner()
+                let stmts = child
+                    .into_inner()
                     .filter(|p| p.as_rule() == Rule::script_statement)
                     .map(|s| lower_script_statement(s, file, diag))
-                    .filter(|s| !matches!(s, Statement::Break { .. }))
                     .collect();
                 default_body = Some(stmts);
             }
@@ -507,38 +759,39 @@ fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
         }
     }
 
-    // Build If/ElseIf chain: if (disc == case1) { } else if (disc == case2) { } else { default }
-    if cases.is_empty() {
-        return Statement::If {
-            condition: Expression::BoolLiteral { value: false, loc: l.clone() },
-            consequent: vec![],
-            alternates: vec![],
-            else_body: default_body,
-            loc: l,
-        };
+    // Fold `case 1: case 2: body` empty fall-throughs into multi-value cases.
+    let cases = coalesce_switch_cases(cases);
+
+    Statement::Switch {
+        discriminant,
+        cases,
+        default: default_body,
+        loc: l,
     }
+}
 
-    let (first_val, first_body) = cases.remove(0);
-    let condition = Expression::BinaryOp {
-        op: BinaryOperator::Eq,
-        lhs: Box::new(discriminant.clone()),
-        rhs: Box::new(first_val),
-        loc: l.clone(),
-    };
-
-    let alternates = cases.into_iter().map(|(val, body)| {
-        ElseIf {
-            condition: Expression::BinaryOp {
-                op: BinaryOperator::Eq,
-                lhs: Box::new(discriminant.clone()),
-                rhs: Box::new(val),
-                loc: l.clone(),
-            },
-            body,
+fn coalesce_switch_cases(cases: Vec<SwitchCase>) -> Vec<SwitchCase> {
+    let mut out: Vec<SwitchCase> = Vec::new();
+    let mut pending: Vec<Expression> = Vec::new();
+    for c in cases {
+        if c.body.is_empty() {
+            pending.extend(c.values);
+            continue;
         }
-    }).collect();
-
-    Statement::If { condition, consequent: first_body, alternates, else_body: default_body, loc: l }
+        let mut values = std::mem::take(&mut pending);
+        values.extend(c.values);
+        out.push(SwitchCase {
+            values,
+            body: c.body,
+        });
+    }
+    if !pending.is_empty() {
+        out.push(SwitchCase {
+            values: pending,
+            body: vec![],
+        });
+    }
+    out
 }
 
 // ─── return / break / continue ───────────────────────────────────────────────
@@ -808,6 +1061,40 @@ pub fn lower_stmt_component_decl_pair(pair: Pair<Rule>, file: &str, diag: &mut D
 
 fn lower_stmt_component_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     // stmt_component_decl = "component" component_attr* script_block
+    let parts = lower_component_parts(pair, file, diag);
+    Statement::ComponentDecl {
+        name: parts
+            .display_name
+            .clone()
+            .unwrap_or_else(|| "Component".to_string()),
+        extends: parts.extends,
+        implements: parts.implements,
+        hint: parts.hint,
+        display_name: parts.display_name,
+        properties: parts.properties,
+        init_body: parts.init_body,
+        functions: parts.functions,
+        loc: l,
+    }
+}
+
+/// Shared fields from `component … { … }` / `new component { … }` bodies.
+pub(crate) struct ComponentParts {
+    pub extends: Option<String>,
+    pub implements: Vec<String>,
+    pub hint: Option<String>,
+    pub display_name: Option<String>,
+    pub properties: Vec<PropertyDecl>,
+    pub init_body: Vec<Statement>,
+    pub functions: Vec<Statement>,
+}
+
+/// Lower `component_attr*` + `script_block` children (stmt or inline expression).
+pub(crate) fn lower_component_parts(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> ComponentParts {
     let mut extends = None;
     let mut implements = Vec::new();
     let mut hint = None;
@@ -818,15 +1105,22 @@ fn lower_stmt_component_decl(pair: Pair<Rule>, file: &str, diag: &mut Diagnostic
         match child.as_rule() {
             Rule::component_attr => {
                 let mut inner = child.into_inner();
-                let key = inner.next().map(|p| p.as_str().to_lowercase()).unwrap_or_default();
-                let val = inner.next().map(|p| p.as_str().trim_matches('"').trim_matches('\'').to_string());
+                let key = inner
+                    .next()
+                    .map(|p| p.as_str().to_lowercase())
+                    .unwrap_or_default();
+                let val = inner
+                    .next()
+                    .map(|p| p.as_str().trim_matches('"').trim_matches('\'').to_string());
                 match key.as_str() {
                     "extends" => extends = val,
                     "implements" => {
-                        implements = val.map(|s| s.split(',').map(|p| p.trim().to_string()).collect()).unwrap_or_default();
+                        implements = val
+                            .map(|s| s.split(',').map(|p| p.trim().to_string()).collect())
+                            .unwrap_or_default();
                     }
                     "hint" => hint = val,
-                    "displayname" => display_name = val,
+                    "displayname" | "name" => display_name = val,
                     _ => {}
                 }
             }
@@ -841,26 +1135,38 @@ fn lower_stmt_component_decl(pair: Pair<Rule>, file: &str, diag: &mut Diagnostic
 
     let mut properties = Vec::new();
     let mut functions = Vec::new();
+    let mut init_body = Vec::new();
 
     for stmt in body_stmts {
         match stmt {
-            Statement::Param { name: n, type_hint, default, loc: pl, .. } => {
-                properties.push(PropertyDecl { name: n, type_hint, default, hint: None, loc: pl });
+            Statement::Param {
+                name: n,
+                type_hint,
+                default,
+                loc: pl,
+                ..
+            } => {
+                properties.push(PropertyDecl {
+                    name: n,
+                    type_hint,
+                    default,
+                    hint: None,
+                    loc: pl,
+                });
             }
             f @ Statement::FunctionDecl { .. } => functions.push(f),
-            _ => {}
+            other => init_body.push(other),
         }
     }
 
-    Statement::ComponentDecl {
-        name: display_name.clone().unwrap_or_else(|| "Component".to_string()),
+    ComponentParts {
         extends,
         implements,
         hint,
         display_name,
         properties,
+        init_body,
         functions,
-        loc: l,
     }
 }
 
