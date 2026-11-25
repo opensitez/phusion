@@ -352,11 +352,20 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 .iter()
                 .map(|a| match a {
                     Argument::Positional(e) => emit_expr(e, file, diag),
+                    Argument::Named { name: n, value: v } if n.eq_ignore_ascii_case("argumentcollection") => {
+                        format!("...\\Cf\\arg_collection({})", emit_expr(v, file, diag))
+                    }
                     Argument::Named { name: n, value: v } => {
                         format!("{}: {}", n.to_lowercase(), emit_expr(v, file, diag))
                     }
                 })
                 .collect();
+            // `super.method(args)` inside a CFC → PHP `parent::method(args)`.
+            if let Expression::Variable { scope: None, name, path, .. } = object.as_ref() {
+                if path.is_empty() && name.eq_ignore_ascii_case("super") && emit_ctx::in_class() {
+                    return format!("parent::{}({})", method, php_args.join(", "));
+                }
+            }
             // Struct/array members may hold callables (`callbacks.transform(x)`).
             format!(
                 "(\\Cf\\Access::property({}, '{}'))({})",
@@ -372,6 +381,9 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 .iter()
                 .map(|a| match a {
                     Argument::Positional(e) => emit_expr(e, file, diag),
+                    Argument::Named { name: n, value: v } if n.eq_ignore_ascii_case("argumentcollection") => {
+                        format!("...\\Cf\\arg_collection({})", emit_expr(v, file, diag))
+                    }
                     Argument::Named { name: n, value: v } => {
                         format!("{}: {}", n.to_lowercase(), emit_expr(v, file, diag))
                     }

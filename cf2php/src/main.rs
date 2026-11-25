@@ -34,6 +34,18 @@ struct Args {
     /// Write .php.map source map files alongside output
     #[arg(long)]
     source_map: bool,
+
+    /// Do not embed/require the Cf runtime (on-the-fly module bodies only)
+    #[arg(long)]
+    omit_runtime: bool,
+
+    /// Use shared Cf/bootstrap.php (require_once) instead of inlining the runtime
+    #[arg(long)]
+    shared: bool,
+
+    /// App root for shared Cf/ materialization and relative require_once paths
+    #[arg(long)]
+    app_root: Option<PathBuf>,
 }
 
 fn main() {
@@ -44,12 +56,21 @@ fn main() {
         _ => DiagnosticFormat::Text,
     };
 
+    let runtime_mode = if args.shared || args.app_root.is_some() {
+        cf2php_core::runtime::RuntimeMode::Shared
+    } else {
+        cf2php_core::runtime::RuntimeMode::Inline
+    };
+
     let opts = Options {
         recursive: args.recursive,
         dry_run: args.dry_run,
         strict: args.strict,
         format,
         source_map: args.source_map,
+        omit_runtime: args.omit_runtime,
+        runtime_mode,
+        app_root: args.app_root,
         ..Options::default()
     };
 

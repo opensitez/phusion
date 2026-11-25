@@ -165,6 +165,16 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_statement(f);
             }
         }
+        Statement::InterfaceDecl { functions, .. } => {
+            for f in functions {
+                v.visit_statement(f);
+            }
+        }
+        Statement::Property { default, .. } => {
+            if let Some(d) = default {
+                v.visit_expression(d);
+            }
+        }
         Statement::Try {
             body,
             catches,
@@ -320,6 +330,24 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             }
         }
         Statement::Include { template, .. } => v.visit_expression(template),
+        Statement::Module {
+            template,
+            attribute_collection,
+            attributes,
+            body,
+            ..
+        } => {
+            v.visit_expression(template);
+            if let Some(c) = attribute_collection {
+                v.visit_expression(c);
+            }
+            for (_, e) in attributes {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
         Statement::Invoke {
             component,
             arg_collection,

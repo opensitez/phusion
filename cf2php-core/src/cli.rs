@@ -17,6 +17,8 @@ pub struct Options {
     pub app_root: Option<std::path::PathBuf>,
     /// Output path of the file being generated (for relative Cf bootstrap requires).
     pub current_output: Option<std::path::PathBuf>,
+    /// Skip embedding/requiring the Cf runtime (CFC requires, on-the-fly modules).
+    pub omit_runtime: bool,
 }
 
 impl Default for Options {
@@ -32,6 +34,7 @@ impl Default for Options {
             runtime_groups: Vec::new(),
             app_root: None,
             current_output: None,
+            omit_runtime: false,
         }
     }
 }

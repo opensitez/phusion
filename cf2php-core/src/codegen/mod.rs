@@ -33,48 +33,58 @@ pub fn generate(
 
     match doc {
         Document::Template { nodes, .. } => {
-            emit_cf_runtime(&mut w, opts, file_name);
-            w.blank_line();
+            let wrap_global = matches!(opts.runtime_mode, crate::runtime::RuntimeMode::Inline);
+            if !opts.omit_runtime {
+                emit_cf_runtime(&mut w, opts, file_name);
+                w.blank_line();
+            }
             // Braced inline `namespace Cf { }` requires every later top-level block
             // in this file to also be braced (global page body → `namespace { }`).
-            let wrap_global = matches!(opts.runtime_mode, crate::runtime::RuntimeMode::Inline);
-            if wrap_global {
+            // Module bodies use omit_runtime and stay in the caller's scope (no wrap).
+            if wrap_global && !opts.omit_runtime {
                 w.writeln("namespace {", None);
             }
-            // Settings boot; full lifecycle via Cf\Kernel::run (cfrun).
-            w.writeln(
-                "if (!\\Cf\\Kernel::booted()) { \\Cf\\Kernel::boot(!empty($GLOBALS['app_root']) ? $GLOBALS['app_root'] : __DIR__, __DIR__); }",
-                None,
-            );
-            w.writeln("$application = \\Cf\\ApplicationScope::bag();", None);
-            w.writeln("$request = \\Cf\\Request::bag();", None);
-            w.blank_line();
+            if !opts.omit_runtime {
+                // Settings boot; full lifecycle via Cf\Kernel::run (cfrun).
+                w.writeln(
+                    "if (!\\Cf\\Kernel::booted()) { \\Cf\\Kernel::boot(!empty($GLOBALS['app_root']) ? $GLOBALS['app_root'] : __DIR__, __DIR__); }",
+                    None,
+                );
+                w.writeln("$application = \\Cf\\ApplicationScope::bag();", None);
+                w.writeln("$request = \\Cf\\Request::bag();", None);
+                w.blank_line();
+            }
             for node in nodes {
                 emit_template_node(node, &mut w, file_name, diag);
             }
-            if wrap_global {
+            if wrap_global && !opts.omit_runtime {
                 w.writeln("}", None);
             }
         }
         Document::Component { decl, .. } => {
             let ns = emit_ctx::app_namespace_for_file(file_name);
-            match opts.runtime_mode {
-                crate::runtime::RuntimeMode::Inline => {
-                    // Braced Cf runtime + braced App namespace (cannot mix brace styles).
+            let use_shared = matches!(opts.runtime_mode, crate::runtime::RuntimeMode::Shared)
+                || opts.app_root.is_some();
+            if use_shared {
+                // Shared: require_once the one app-root Cf/bootstrap.php.
+                w.writeln(&format!("namespace {};", ns), None);
+                w.blank_line();
+                if !opts.omit_runtime {
+                    emit_cf_runtime_shared(&mut w, opts);
+                    w.blank_line();
+                }
+                tag_gen::emit_statement(decl, &mut w, file_name, diag);
+            } else {
+                // Inline: paste Cf into this file as its own braced namespace, then the
+                // component namespace. CF_RUNTIME_LOADED makes a second paste (e.g. page
+                // + required CFC both Inline) a no-op — same idea as include_once.
+                if !opts.omit_runtime {
                     emit_cf_runtime(&mut w, opts, file_name);
                     w.blank_line();
-                    w.writeln(&format!("namespace {} {{", ns), None);
-                    tag_gen::emit_statement(decl, &mut w, file_name, diag);
-                    w.writeln("}", None);
                 }
-                crate::runtime::RuntimeMode::Shared => {
-                    // `require` of bootstrap is not a namespace decl — unbracketed App is fine.
-                    w.writeln(&format!("namespace {};", ns), None);
-                    w.blank_line();
-                    emit_cf_runtime(&mut w, opts, file_name);
-                    w.blank_line();
-                    tag_gen::emit_statement(decl, &mut w, file_name, diag);
-                }
+                w.writeln(&format!("namespace {} {{", ns), None);
+                tag_gen::emit_statement(decl, &mut w, file_name, diag);
+                w.writeln("}", None);
             }
         }
     }
@@ -93,7 +103,8 @@ fn emit_cf_runtime(w: &mut PhpWriter, opts: &Options, file_name: &str) {
 
     match opts.runtime_mode {
         RuntimeMode::Inline => {
-            // inline_groups already includes `<?php` — strip so we don't double-open.
+            // Paste into `namespace Cf { if (!CF_RUNTIME_LOADED) { … } }`. Safe to paste
+            // into every generated file; the flag dedupes like include_once.
             let block = runtime::inline_groups(&group_refs);
             let body = block
                 .strip_prefix("<?php")
@@ -103,26 +114,29 @@ fn emit_cf_runtime(w: &mut PhpWriter, opts: &Options, file_name: &str) {
                 w.writeln(line, None);
             }
         }
-        RuntimeMode::Shared => {
-            if let (Some(root), Some(out)) = (opts.app_root.as_ref(), opts.current_output.as_ref()) {
-                w.writeln(&runtime::bootstrap_require_expr(root, out), None);
-            } else if let Some(root) = opts.app_root.as_ref() {
-                // Fallback when output path unknown: absolute from app root global.
-                let _ = file_name;
-                w.writeln(
-                    &format!(
-                        "require_once (isset($GLOBALS['app_root']) ? $GLOBALS['app_root'] : '{}') . '/Cf/bootstrap.php';",
-                        root.display().to_string().replace('\\', "\\\\").replace('\'', "\\'")
-                    ),
-                    None,
-                );
-            } else {
-                w.writeln(
-                    "require_once (isset($GLOBALS['app_root']) ? $GLOBALS['app_root'] : __DIR__) . '/Cf/bootstrap.php';",
-                    None,
-                );
-            }
-        }
+        RuntimeMode::Shared => emit_cf_runtime_shared(w, opts),
+    }
+    let _ = file_name;
+}
+
+/// `require_once` the single app-root `Cf/bootstrap.php` (deduped by PHP).
+fn emit_cf_runtime_shared(w: &mut PhpWriter, opts: &Options) {
+    use crate::runtime;
+    if let (Some(root), Some(out)) = (opts.app_root.as_ref(), opts.current_output.as_ref()) {
+        w.writeln(&runtime::bootstrap_require_expr(root, out), None);
+    } else if let Some(root) = opts.app_root.as_ref() {
+        w.writeln(
+            &format!(
+                "require_once (isset($GLOBALS['app_root']) ? $GLOBALS['app_root'] : '{}') . '/Cf/bootstrap.php';",
+                root.display().to_string().replace('\\', "\\\\").replace('\'', "\\'")
+            ),
+            None,
+        );
+    } else {
+        w.writeln(
+            "require_once (isset($GLOBALS['app_root']) ? $GLOBALS['app_root'] : __DIR__) . '/Cf/bootstrap.php';",
+            None,
+        );
     }
 }
 

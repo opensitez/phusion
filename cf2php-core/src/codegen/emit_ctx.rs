@@ -193,6 +193,23 @@ pub fn app_fqcn_from_cf_path(cf_path: &str) -> String {
     format!("\\App\\{}", parts.join("\\"))
 }
 
+/// Resolve a CF type path for `extends` / `implements`.
+/// A bare name (`Greeter`) stays in the current CFC's package; dotted paths are absolute under `App\`.
+pub fn app_type_fqcn(cf_path: &str, current_file: &str) -> String {
+    let parts: Vec<&str> = cf_path
+        .split(['.', '/', '\\'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "\\App\\Application".to_string();
+    }
+    if parts.len() == 1 {
+        let ns = app_namespace_for_file(current_file);
+        return format!("\\{}\\{}", ns, parts[0]);
+    }
+    format!("\\App\\{}", parts.join("\\"))
+}
+
 /// Record that a Cf runtime group is needed.
 pub fn cf_use(group: &'static str) {
     CF_GROUPS.with(|g| {

@@ -555,6 +555,9 @@ fn is_cf_scope(s: &str) -> bool {
             | "cgi"
             | "client"
             | "this"
+            | "attributes"
+            | "caller"
+            | "thistag"
     )
 }
 

@@ -203,7 +203,7 @@ custom_tag_qname = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ ":"
 // Body stops before </ so closing tags are not pulled into nested template_nodes
 cf_custom_tag = { "<" ~ custom_tag_qname ~ attribute_list ~ (
                     "/>"
-                  | ">" ~ (!"</" ~ template_node)* ~ "</" ~ custom_tag_qname ~ ">"
+                  | tag_open_gt ~ (!"</" ~ template_node)* ~ "</" ~ custom_tag_qname ~ ">"
                   | ">"
                 ) }
 
@@ -252,7 +252,10 @@ cf_rethrow = { ^"<cfrethrow" ~ attribute_list ~ ("/>" | ">" ~ (^"</cfrethrow>")?
 
 // Include & Invocation Tags
 cf_include        = { ^"<cfinclude"        ~ attribute_list ~ (^"</cfinclude>" | "/>" | ">") }
-cf_module         = { ^"<cfmodule"         ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfmodule>" | "/>" | ">") }
+// `>` plus any directly following whitespace, kept as one atomic token so the implicit
+// WHITESPACE skip does not swallow leading body whitespace of custom tags / cfmodule.
+tag_open_gt       = @{ ">" ~ (" " | "\t" | "\r" | "\n")* }
+cf_module         = { ^"<cfmodule"         ~ attribute_list ~ (tag_open_gt ~ cf_body ~ ^"</cfmodule>" | "/>" | ">") }
 cf_invoke         = { ^"<cfinvoke"         ~ attribute_list ~ (">" ~ cf_invokeargument* ~ ^"</cfinvoke>" | "/>" | ">") }
 cf_invokeargument = { ^"<cfinvokeargument" ~ attribute_list ~ ("/>" | ">") }
 cf_import         = { ^"<cfimport"         ~ attribute_list ~ ("/>" | ">" | ^"</cfimport>") }
@@ -391,7 +394,7 @@ cf_mediaplayer = { ^"<cfmediaplayer" ~ attribute_list ~ ("/>" | ">" | ^"</cfmedi
 cf_script = { ^"<cfscript" ~ ">" ~ script_statement_list ~ ^"</cfscript>" }
 
 // Catch-all for unrecognised CF tags
-cf_unknown_tag = { "<" ~ cf_unknown_tag_name ~ attribute_list ~ (">" ~ cf_body ~ "</" ~ cf_tag_name ~ ">" | "/>" | ">") }
+cf_unknown_tag = { "<" ~ cf_unknown_tag_name ~ attribute_list ~ (tag_open_gt ~ cf_body ~ "</" ~ cf_tag_name ~ ">" | "/>" | ">") }
 
 // General CF tag dispatcher (nested-only tags like cfcase/cfmailparam stay out)
 cf_tag = { cf_output | cf_set | cf_param
@@ -510,7 +513,9 @@ fn_access_mod = @{ (^"public" | ^"private" | ^"protected" | ^"remote" | ^"packag
                   | ^"static" | ^"final" | ^"abstract" | ^"async")
                   ~ !(ASCII_ALPHANUMERIC | "_") }
 fn_return_type = { !kw_function ~ identifier }
-fn_param      = { kw_required? ~ ((identifier ~ identifier) | identifier) ~ ("=" ~ expression)? }
+// Component types may be dotted (`components.Greeter`); keep as one type token.
+fn_type_name  = { identifier ~ ("." ~ identifier)* }
+fn_param      = { kw_required? ~ ((fn_type_name ~ identifier) | identifier) ~ ("=" ~ expression)? }
 fn_param_list = { (fn_param ~ ("," ~ fn_param)*)? }
 // Attributes between ) and { : output=false returntype="string" hint="…"
 fn_script_attr_value = { string_literal_dq | string_literal_sq | boolean_literal | float_literal
@@ -521,7 +526,7 @@ stmt_function_decl = { fn_access_mod* ~ fn_return_type? ~ kw_function ~ identifi
                        ~ "(" ~ fn_param_list ~ ")"
                        ~ (":" ~ identifier)?
                        ~ fn_script_attr*
-                       ~ script_block }
+                       ~ (script_block | ";") }
 anon_function  = { kw_function ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ identifier)? ~ fn_script_attr* ~ script_block }
 
 component_attr = { identifier ~ "=" ~ ("\"" ~ attr_interp_dq ~ "\"" | "'" ~ attr_interp_sq ~ "'" | expression) }

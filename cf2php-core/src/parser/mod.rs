@@ -65,7 +65,10 @@ fn lower_document(
             Rule::component_document => {
                 let inner = child.into_inner().next().unwrap();
                 let stmt = match inner.as_rule() {
-                    Rule::cf_component => tag_parser::lower_tag(inner, file, diag),
+                    Rule::cf_component | Rule::cf_interface => tag_parser::lower_tag(inner, file, diag),
+                    Rule::stmt_interface_decl => {
+                        script_parser::lower_stmt_interface_decl_pair(inner, file, diag)
+                    }
                     Rule::stmt_component_decl => {
                         script_parser::lower_stmt_component_decl_pair(inner, file, diag)
                     }
@@ -136,29 +139,8 @@ fn lower_template_node(
             TemplateNode::CfTag { stmt: Box::new(stmt), loc }
         }
         Rule::cf_custom_tag => {
-            let name = inner
-                .as_str()
-                .trim_start_matches('<')
-                .trim_start_matches('/')
-                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                .next()
-                .unwrap_or("custom")
-                .to_lowercase();
-            diag.error(
-                codes::E002,
-                file,
-                loc.start_line,
-                loc.start_col,
-                &format!("Unsupported tag: <{}>", name),
-            );
-            TemplateNode::CfTag {
-                stmt: Box::new(Statement::UnsupportedTag {
-                    name,
-                    raw: inner.as_str().to_string(),
-                    loc: loc.clone(),
-                }),
-                loc,
-            }
+            let stmt = tag_parser::lower_custom_tag_stmt(inner, file, diag, loc.clone());
+            TemplateNode::CfTag { stmt: Box::new(stmt), loc }
         }
         _ => TemplateNode::HtmlLiteral {
             text: inner.as_str().to_string(),

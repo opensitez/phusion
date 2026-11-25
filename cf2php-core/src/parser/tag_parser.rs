@@ -34,6 +34,8 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_return => lower_cf_return(inner, file, diag, l),
         Rule::cf_component => lower_cf_component(inner, file, diag, l),
         Rule::cf_property => lower_cf_property(inner, file, diag, l),
+        Rule::cf_interface => lower_cf_interface(inner, file, diag, l),
+        Rule::cf_object => lower_cf_object(inner, file, diag, l),
         Rule::cf_try => lower_cf_try(inner, file, diag, l),
         Rule::cf_throw => lower_cf_throw(inner, file, diag, l),
         Rule::cf_include => lower_cf_include(inner, file, diag, l),
@@ -66,17 +68,15 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_setting => lower_cf_setting(inner, file, diag, l),
         Rule::cf_exit => lower_cf_exit(inner, file, l),
         Rule::cf_rethrow => Statement::Rethrow { loc: l },
-        Rule::cf_unknown_tag => unsupported_tag_stmt(inner, file, diag, l),
+        Rule::cf_unknown_tag | Rule::cf_custom_tag => lower_custom_tag_stmt(inner, file, diag, l),
+        Rule::cf_import => lower_cf_import(inner, file, diag, l),
+        Rule::cf_associate => lower_cf_associate(inner, file, diag, l),
         // Recognized but not yet codegen-mapped
-        Rule::cf_interface
-        | Rule::cf_import
-        | Rule::cf_object
-        | Rule::cf_processingdirective
+        Rule::cf_processingdirective
         | Rule::cf_htmlhead
         | Rule::cf_htmlbody
         | Rule::cf_cache
         | Rule::cf_error
-        | Rule::cf_associate
         | Rule::cf_timer
         | Rule::cf_trace
         | Rule::cf_sleep
@@ -134,8 +134,7 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         | Rule::cf_mapitem
         | Rule::cf_menu
         | Rule::cf_menuitem
-        | Rule::cf_mediaplayer
-        | Rule::cf_custom_tag => unsupported_tag_stmt(inner, file, diag, l),
+        | Rule::cf_mediaplayer => unsupported_tag_stmt(inner, file, diag, l),
         _ => Statement::ErrorNode {
             message: format!("Unexpected rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -198,7 +197,7 @@ fn lower_template_node(
         Rule::cf_tag => vec![lower_tag(pair, file, diag)],
         Rule::cf_custom_tag => {
             let l = loc_of(&pair, file);
-            vec![unsupported_tag_stmt(pair, file, diag, l)]
+            vec![lower_custom_tag_stmt(pair, file, diag, l)]
         }
         Rule::html_literal => {
             let l = loc_of(&pair, file);
@@ -246,7 +245,7 @@ pub fn lower_body_as_template(
                     loc: l,
                 },
                 Rule::cf_custom_tag => TemplateNode::CfTag {
-                    stmt: Box::new(unsupported_tag_stmt(inner, file, diag, l.clone())),
+                    stmt: Box::new(lower_custom_tag_stmt(inner, file, diag, l.clone())),
                     loc: l,
                 },
                 _ => TemplateNode::HtmlLiteral {
@@ -277,6 +276,32 @@ fn attrs_of(pair: &Pair<Rule>, file: &str) -> Vec<(String, Option<Expression>)> 
         .unwrap_or_default()
 }
 
+/// Whitespace that directly follows a custom tag / cfmodule start tag's `>` (kept verbatim).
+fn open_ws_node(pair: &Pair<Rule>, file: &str) -> Option<TemplateNode> {
+    let g = pair
+        .clone()
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::tag_open_gt)?;
+    let text = g.as_str().get(1..).unwrap_or("").to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let l = loc_of(&g, file);
+    Some(TemplateNode::HtmlLiteral { text, loc: l })
+}
+
+/// Lower a tag body, re-attaching the leading whitespace captured by `tag_open_gt`.
+fn lower_tag_body_with_ws(
+    tag: &Pair<Rule>,
+    body: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Vec<TemplateNode> {
+    let mut nodes: Vec<TemplateNode> = open_ws_node(tag, file).into_iter().collect();
+    nodes.extend(lower_body_as_template(body, file, diag));
+    nodes
+}
+
 fn cf_body_pair(pair: Pair<Rule>) -> Option<Pair<Rule>> {
     pair.into_inner()
         .find(|p| matches!(p.as_rule(), Rule::cf_body | Rule::cf_mail_body))
@@ -302,8 +327,43 @@ fn lower_cf_set(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l
 
     // Prefer `lhs = expr`; fall back to expression statement.
     if let Some(eq) = find_assignment_eq(&body) {
-        let lhs = body[..eq].trim();
-        let rhs = body[eq + 1..].trim();
+        let mut lhs = body[..eq].trim();
+        let mut rhs_owned = body[eq + 1..].trim().to_string();
+        // Compound assignment in tag form: &=, +=, -=, *=, /=, %=
+        if let Some(op) = lhs.chars().last().filter(|c| matches!(c, '&' | '+' | '-' | '*' | '/' | '%')) {
+            let base = lhs[..lhs.len() - 1].trim_end();
+            if !base.is_empty() {
+                rhs_owned = format!("({}) {} ({})", base, op, rhs_owned);
+                lhs = base;
+            }
+        }
+        let rhs = rhs_owned.as_str();
+        // `<cfset var x = 1>` declares a function-local (same as script `var x = 1`).
+        let mut var_decl = false;
+        if lhs.len() > 4
+            && lhs[..3].eq_ignore_ascii_case("var")
+            && lhs[3..].starts_with(char::is_whitespace)
+        {
+            lhs = lhs[3..].trim_start();
+            var_decl = true;
+        }
+        if var_decl
+            && !lhs.is_empty()
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            if let Some(value) = crate::parser::parse_expression_str(rhs, file) {
+                return Statement::Set {
+                    target: Expression::Variable {
+                        scope: Some("local".to_string()),
+                        name: lhs.to_string(),
+                        path: vec![],
+                        loc: l.clone(),
+                    },
+                    value,
+                    loc: l,
+                };
+            }
+        }
         if let (Some(target), Some(value)) = (
             parse_cf_set_lhs(lhs, file, &l),
             crate::parser::parse_expression_str(rhs, file),
@@ -351,6 +411,7 @@ fn lower_cf_param(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector,
         required,
         min,
         max,
+        hint: None,
         loc: l,
     }
 }
@@ -598,10 +659,14 @@ fn lower_cf_loop(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l
 fn lower_cf_function(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let attrs = attrs_of(&pair, file);
     let name = get_attr(&attrs, "name").unwrap_or_else(|| "anonymous".to_string());
-    let access = match get_attr(&attrs, "access").as_deref() {
+    let access = match get_attr(&attrs, "access")
+        .map(|a| a.to_lowercase())
+        .as_deref()
+    {
         Some("private") => AccessModifier::Private,
         Some("protected") => AccessModifier::Protected,
         Some("remote") => AccessModifier::Remote,
+        Some("package") => AccessModifier::Package,
         _ => AccessModifier::Public,
     };
     let return_type = get_attr(&attrs, "returntype");
@@ -616,14 +681,16 @@ fn lower_cf_function(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     let mut body = Vec::new();
     for stmt in body_stmts {
         match stmt {
-            Statement::Param { name, type_hint, default, required, .. } => {
-                args.push(ArgumentDecl { name, type_hint, required, default, hint: None });
+            Statement::Param { name, type_hint, default, required, hint, .. } => {
+                args.push(ArgumentDecl { name, type_hint, required, default, hint });
             }
             other => body.push(other),
         }
     }
 
-    Statement::FunctionDecl { name, access, return_type, output, args, body, loc: l }
+    let hint = get_attr(&attrs, "hint");
+    let display_name = get_attr(&attrs, "displayname");
+    Statement::FunctionDecl { name, access, return_type, output, args, body, hint, display_name, loc: l }
 }
 
 fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -643,6 +710,7 @@ fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
         required,
         min: None,
         max: None,
+        hint: get_attr(&attrs, "hint"),
         loc: l,
     }
 }
@@ -673,6 +741,8 @@ fn lower_cf_component(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
         .map(|s| s.split(',').map(|p| p.trim().to_string()).collect())
         .unwrap_or_default();
     let hint = get_attr(&attrs, "hint");
+    let display_name = get_attr(&attrs, "displayname");
+    let accessors = attr_bool(&attrs, "accessors").unwrap_or(false);
 
     let body_stmts = cf_body_pair(pair)
         .map(|p| lower_body(p, file, diag))
@@ -683,8 +753,13 @@ fn lower_cf_component(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
     let mut init_body = Vec::new();
     for stmt in body_stmts {
         match stmt {
+            Statement::Property { name: n, type_hint, default, getter, setter, hint, required, loc: pl } => {
+                properties.push(PropertyDecl { name: n, type_hint, default, hint, getter, setter, required, loc: pl });
+            }
             Statement::Param { name: n, type_hint, default, loc: pl, .. } => {
-                properties.push(PropertyDecl { name: n, type_hint, default, hint: None, loc: pl });
+                properties.push(PropertyDecl {
+                    name: n, type_hint, default, hint: None, getter: None, setter: None, required: false, loc: pl,
+                });
             }
             f @ Statement::FunctionDecl { .. } => functions.push(f),
             other => init_body.push(other),
@@ -692,9 +767,92 @@ fn lower_cf_component(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
     }
 
     Statement::ComponentDecl {
-        name, extends, implements, hint, display_name: None,
-        properties, init_body, functions, loc: l,
+        name, extends, implements, hint, display_name,
+        properties, init_body, functions, accessors, loc: l,
     }
+}
+
+/// Parse a boolean tag attribute (`true|yes|1` / `false|no|0`); `None` when absent/unrecognised.
+pub(crate) fn attr_bool(attrs: &[(String, Option<Expression>)], name: &str) -> Option<bool> {
+    get_attr(attrs, name).and_then(|v| match v.trim().to_lowercase().as_str() {
+        "true" | "yes" | "1" => Some(true),
+        "false" | "no" | "0" => Some(false),
+        _ => None,
+    })
+}
+
+/// `<cfinterface extends="A,B"> <cffunction …/> </cfinterface>` — function stubs only.
+fn lower_cf_interface(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let name = get_attr(&attrs, "displayname")
+        .or_else(|| get_attr(&attrs, "name"))
+        .unwrap_or_else(|| "Interface".to_string());
+    let extends = get_attr(&attrs, "extends")
+        .map(|s| {
+            s.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let body_stmts = cf_body_pair(pair)
+        .map(|p| lower_body(p, file, diag))
+        .unwrap_or_default();
+    let functions = body_stmts
+        .into_iter()
+        .filter(|s| matches!(s, Statement::FunctionDecl { .. }))
+        .collect();
+    Statement::InterfaceDecl { name, extends, functions, loc: l }
+}
+
+/// `<cfobject type="component" component="pkg.Name" name="var">` → `var = createObject("component", "pkg.Name")`.
+fn lower_cf_object(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let raw = pair.as_str().to_string();
+    let attrs = attrs_of(&pair, file);
+    let obj_type = get_attr(&attrs, "type")
+        .unwrap_or_else(|| "component".to_string())
+        .to_lowercase();
+    if obj_type != "component" {
+        diag.error(
+            codes::E002,
+            file,
+            l.start_line,
+            l.start_col,
+            &format!("Unsupported <cfobject> type: {}", obj_type),
+        );
+        return Statement::UnsupportedTag {
+            name: format!("cfobject type={}", obj_type),
+            raw,
+            loc: l,
+        };
+    }
+    let class_expr = get_attr_expr(&attrs, "component").or_else(|| get_attr_expr(&attrs, "class"));
+    let var_name = get_attr(&attrs, "name");
+    let (Some(class_expr), Some(var_name)) = (class_expr, var_name) else {
+        return Statement::ErrorNode {
+            message: "cfobject: requires name and component attributes".to_string(),
+            raw,
+            loc: l,
+        };
+    };
+    let target = parse_cf_set_lhs(&var_name, file, &l).unwrap_or(Expression::Variable {
+        scope: None,
+        name: var_name,
+        path: vec![],
+        loc: l.clone(),
+    });
+    let value = Expression::FunctionCall {
+        name: "createObject".to_string(),
+        args: vec![
+            Argument::Positional(Expression::StringLiteral {
+                value: "component".to_string(),
+                loc: l.clone(),
+            }),
+            Argument::Positional(class_expr),
+        ],
+        loc: l.clone(),
+    };
+    Statement::Set { target, value, loc: l }
 }
 
 fn lower_cf_property(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -702,15 +860,14 @@ fn lower_cf_property(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
     let name = get_attr(&attrs, "name").unwrap_or_default();
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");
-    // Reuse Param to carry property info
-    Statement::Param {
+    Statement::Property {
         name,
-        name_expr: None,
         type_hint,
         default,
-        required: false,
-        min: None,
-        max: None,
+        getter: attr_bool(&attrs, "getter"),
+        setter: attr_bool(&attrs, "setter"),
+        hint: get_attr(&attrs, "hint"),
+        required: attr_bool(&attrs, "required").unwrap_or(false),
         loc: l,
     }
 }
@@ -775,13 +932,176 @@ fn lower_cf_include(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollecto
     Statement::Include { template, loc: l }
 }
 
-fn lower_cf_module(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+fn lower_cf_module(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let attrs = attrs_of(&pair, file);
     let template = get_attr_expr(&attrs, "template")
         .unwrap_or(Expression::StringLiteral { value: String::new(), loc: l.clone() });
     let name = get_attr(&attrs, "name");
     let attribute_collection = get_attr_expr(&attrs, "attributecollection");
-    Statement::Module { template, name, attribute_collection, loc: l }
+    let mut attributes = Vec::new();
+    for (k, v) in &attrs {
+        let lk = k.to_lowercase();
+        if matches!(lk.as_str(), "template" | "name" | "attributecollection") {
+            continue;
+        }
+        let expr = v.clone().or_else(|| get_attr_expr(&attrs, k)).unwrap_or(
+            Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            },
+        );
+        attributes.push((k.clone(), expr));
+    }
+    // Paired `<cfmodule …>…</cfmodule>` → cf_body present → run end execution mode too.
+    let (body, has_end_tag) = match cf_body_pair(pair.clone()) {
+        Some(b) => (lower_tag_body_with_ws(&pair, b, file, diag), true),
+        None => (Vec::new(), false),
+    };
+    Statement::Module {
+        template,
+        name,
+        attribute_collection,
+        attributes,
+        body,
+        has_end_tag,
+        loc: l,
+    }
+}
+
+/// Build a `Statement::Module` from parsed tag attributes (shared by cfmodule and cf_/colon tags).
+fn module_from_attrs(
+    attrs: &[(String, Option<Expression>)],
+    name: Option<String>,
+    template: Expression,
+    body: Vec<TemplateNode>,
+    has_end_tag: bool,
+    l: SourceLocation,
+    skip_reserved: bool,
+) -> Statement {
+    let attribute_collection = get_attr_expr(attrs, "attributecollection");
+    let mut attributes = Vec::new();
+    for (k, v) in attrs {
+        let lk = k.to_lowercase();
+        if lk == "attributecollection" {
+            continue;
+        }
+        if skip_reserved && matches!(lk.as_str(), "template" | "name") {
+            continue;
+        }
+        let expr = v.clone().unwrap_or(Expression::StringLiteral {
+            value: String::new(),
+            loc: l.clone(),
+        });
+        attributes.push((k.clone(), expr));
+    }
+    Statement::Module {
+        template,
+        name,
+        attribute_collection,
+        attributes,
+        body,
+        has_end_tag,
+        loc: l,
+    }
+}
+
+/// Lower `<cf_name …>…</cf_name>` (cf_unknown_tag) or `<prefix:name …>…</prefix:name>` (cf_custom_tag)
+/// to a `Statement::Module`. Non-`cf_` unknown tags stay unsupported.
+pub fn lower_custom_tag_stmt(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let rule = pair.as_rule();
+    let raw = pair.as_str().to_string();
+    let attrs = attrs_of(&pair, file);
+    let empty = Expression::StringLiteral {
+        value: String::new(),
+        loc: l.clone(),
+    };
+
+    match rule {
+        Rule::cf_custom_tag => {
+            let qname = pair
+                .clone()
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::custom_tag_qname)
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_default();
+            let closing = format!("</{}>", qname);
+            let has_end_tag = raw.trim_end().ends_with(&closing);
+            let body = if has_end_tag {
+                lower_tag_body_with_ws(&pair.clone(), pair, file, diag)
+            } else {
+                Vec::new()
+            };
+            module_from_attrs(
+                &attrs,
+                Some(qname.replace(':', ".")),
+                empty,
+                body,
+                has_end_tag,
+                l,
+                false,
+            )
+        }
+        Rule::cf_unknown_tag => {
+            let tag_name = pair
+                .clone()
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::cf_unknown_tag_name)
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_default();
+            // Only `cf_name` (underscore) tags are custom tags; `cffoo` stays unsupported.
+            let rest = tag_name.get(2..).unwrap_or("");
+            if !rest.starts_with('_') || rest.len() < 2 {
+                return unsupported_tag_stmt(pair, file, diag, l);
+            }
+            // Keep the `cf_` prefix: getBaseTagList()/cfassociate identify the tag as CF_NAME.
+            let name = tag_name.clone();
+            let (body, has_end_tag) = match cf_body_pair(pair.clone()) {
+                Some(b) => (lower_tag_body_with_ws(&pair, b, file, diag), true),
+                None => (Vec::new(), false),
+            };
+            module_from_attrs(&attrs, Some(name), empty, body, has_end_tag, l, false)
+        }
+        _ => unsupported_tag_stmt(pair, file, diag, l),
+    }
+}
+
+fn lower_cf_associate(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::Associate {
+        base_tag: get_attr(&attrs, "basetag").unwrap_or_default(),
+        data_collection: get_attr(&attrs, "datacollection"),
+        loc: l,
+    }
+}
+
+fn lower_cf_import(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    match (get_attr(&attrs, "taglib"), get_attr(&attrs, "prefix")) {
+        (Some(taglib), Some(prefix)) if !taglib.is_empty() && !prefix.is_empty() => {
+            Statement::ImportTaglib { taglib, prefix, loc: l }
+        }
+        _ => {
+            // `<cfimport path=…>` (Java/CFC import) is not a custom-tag taglib.
+            let raw = pair.as_str().to_string();
+            diag.error(
+                codes::E002,
+                file,
+                l.start_line,
+                l.start_col,
+                "Unsupported tag: <cfimport> (requires taglib and prefix attributes)",
+            );
+            Statement::UnsupportedTag {
+                name: "cfimport".to_string(),
+                raw,
+                loc: l,
+            }
+        }
+    }
 }
 
 fn lower_cf_invoke(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -792,6 +1112,20 @@ fn lower_cf_invoke(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
     let return_var = get_attr(&attrs, "returnvariable");
 
     let mut named_args = Vec::new();
+    // Extra tag attributes (`<cfinvoke ... name="Ann">`) are method arguments.
+    for (k, v) in attrs.iter() {
+        let lk = k.to_lowercase();
+        if matches!(
+            lk.as_str(),
+            "component" | "method" | "argumentcollection" | "returnvariable" | "webservice"
+                | "username" | "password" | "output"
+        ) {
+            continue;
+        }
+        if let Some(e) = v {
+            named_args.push((k.clone(), e.clone()));
+        }
+    }
     for child in pair.into_inner() {
         if child.as_rule() == Rule::cf_invokeargument {
             let iattrs = attrs_of(&child, file);
@@ -1231,7 +1565,9 @@ fn lower_cf_script(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
     let stmts = stmts_pair
         .map(|p| crate::parser::script_parser::lower_script_statement_list(p, file, diag))
         .unwrap_or_default();
-    if stmts.len() == 1 {
+    // A lone expression statement must not be treated like an inline interpolation
+    // (which echoes), so keep it inside the transparent container below.
+    if stmts.len() == 1 && !matches!(stmts[0], Statement::Expr { .. }) {
         stmts.into_iter().next().unwrap()
     } else {
         // Transparent multi-statement container (no catch/finally → codegen emits body only)

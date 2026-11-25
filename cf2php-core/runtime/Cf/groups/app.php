@@ -514,9 +514,40 @@ function resolve_component_path($name)
     return null;
 }
 
+function ensure_component_autoload(): void
+{
+    static $registered = false;
+    if ($registered) {
+        return;
+    }
+    $registered = true;
+    \spl_autoload_register(function ($class) {
+        $class = \ltrim((string) $class, '\\');
+        if ($class === '' || \stripos($class, 'App\\') !== 0) {
+            return;
+        }
+        $dotted = \str_replace('\\', '.', $class);
+        // App.components.Greeter → try components.Greeter and Greeter
+        $candidates = [$dotted];
+        if (\stripos($dotted, 'App.') === 0) {
+            $candidates[] = \substr($dotted, 4);
+        }
+        $leaf = \strrchr($dotted, '.');
+        if ($leaf !== false) {
+            $candidates[] = \substr($leaf, 1);
+        }
+        foreach ($candidates as $cand) {
+            if (load_component($cand)) {
+                return;
+            }
+        }
+    });
+}
+
 function load_component($name)
 {
     static $loaded = [];
+    ensure_component_autoload();
     $key = \strtolower((string) $name);
     if (isset($loaded[$key])) {
         return true;
@@ -525,9 +556,669 @@ function load_component($name)
     if ($path === null) {
         return false;
     }
-    require_once $path;
+    // Mark before require so recursive parent autoload does not re-enter.
     $loaded[$key] = true;
+    require_once $path;
     return true;
+}
+
+/**
+ * Locate cf2php for on-the-fly .cfm → .php (dynamic cfmodule templates).
+ */
+function cf2php_bin(): string
+{
+    if (!empty($GLOBALS['CF2PHP']) && \is_file($GLOBALS['CF2PHP'])) {
+        return (string) $GLOBALS['CF2PHP'];
+    }
+    $env = \getenv('CF2PHP');
+    if (\is_string($env) && $env !== '' && \is_file($env)) {
+        return $env;
+    }
+    // When inlined into a page, walk up from app_root looking for a built binary.
+    $start = $GLOBALS['app_root'] ?? \getcwd();
+    $dir = \realpath((string) $start) ?: (string) $start;
+    for ($i = 0; $i < 8; $i++) {
+        foreach (['target/debug/cf2php', 'target/release/cf2php'] as $rel) {
+            $cand = $dir . DIRECTORY_SEPARATOR . $rel;
+            if (\is_file($cand)) {
+                return $cand;
+            }
+        }
+        $parent = \dirname($dir);
+        if ($parent === $dir) {
+            break;
+        }
+        $dir = $parent;
+    }
+    return 'cf2php';
+}
+
+/** Transpile a .cfm/.cfc to a cached .php without re-embedding the Cf runtime. */
+function transpile_template($path): string
+{
+    $path = (string) $path;
+    if (\preg_match('/\.php$/i', $path)) {
+        return $path;
+    }
+    if (!\is_file($path)) {
+        throw new MissingIncludeException('Missing template: ' . $path);
+    }
+    $cacheDir = \rtrim(\sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'cf2php_modules';
+    if (!\is_dir($cacheDir)) {
+        @\mkdir($cacheDir, 0777, true);
+    }
+    $mtime = (int) @\filemtime($path);
+    $out = $cacheDir . DIRECTORY_SEPARATOR . \md5($path . '|' . $mtime) . '.php';
+    if (\is_file($out) && (int) @\filemtime($out) >= $mtime) {
+        return $out;
+    }
+    $bin = \escapeshellarg(cf2php_bin());
+    $cmd = $bin
+        . ' --omit-runtime'
+        . ' --input ' . \escapeshellarg($path)
+        . ' --output ' . \escapeshellarg($out)
+        . ' 2>&1';
+    $lines = [];
+    $code = 0;
+    \exec($cmd, $lines, $code);
+    if ($code !== 0 || !\is_file($out)) {
+        throw new ExpressionException(
+            'Failed to transpile module template: ' . $path . ' — ' . \implode("\n", $lines)
+        );
+    }
+    return $out;
+}
+
+/**
+ * Proxy so `caller.x` reads/writes the calling template's variables bag.
+ *
+ * The bag lives in a holder object so it stays valid while the tag's own
+ * (isolated) variables scope is swapped into `$GLOBALS['variables']`.
+ */
+final class CallerProxy implements \ArrayAccess
+{
+    /** @var \stdClass holder with a public array `$vars` (the caller's variables) */
+    private $h;
+
+    /**
+     * Caller proxy of the enclosing tag when this tag was started from inside another tag's
+     * template; plain `caller.x = v` writes are mirrored there so values keep flowing up to the page.
+     *
+     * @var CallerProxy|null
+     */
+    private $up;
+
+    public function __construct($holder = null, $up = null)
+    {
+        $this->up = $up;
+        if ($holder === null) {
+            $holder = new \stdClass();
+            $holder->vars = &$GLOBALS['variables'];
+        }
+        $this->h = $holder;
+    }
+
+    public function offsetExists($offset): bool
+    {
+        $k = \strtolower((string) $offset);
+        return \array_key_exists($k, (array) ($this->h->vars ?? []));
+    }
+
+    public function &offsetGet($offset): mixed
+    {
+        $k = \strtolower((string) $offset);
+        if (!\is_array($this->h->vars ?? null) || !\array_key_exists($k, $this->h->vars)) {
+            $none = null;
+            return $none;
+        }
+        return $this->h->vars[$k];
+    }
+
+    public function offsetSet($offset, $value): void
+    {
+        $k = \strtolower((string) $offset);
+        if (!\is_array($this->h->vars ?? null)) {
+            $this->h->vars = [];
+        }
+        $this->h->vars[$k] = $value;
+        if ($this->up !== null) {
+            $this->up->offsetSet($offset, $value);
+        }
+    }
+
+    public function offsetUnset($offset): void
+    {
+        $k = \strtolower((string) $offset);
+        if (\is_array($this->h->vars ?? null)) {
+            unset($this->h->vars[$k]);
+        }
+    }
+
+    public function __isset($name): bool
+    {
+        return $this->offsetExists($name);
+    }
+
+    public function __get($name)
+    {
+        return $this->offsetGet($name);
+    }
+
+    public function __set($name, $value): void
+    {
+        $this->offsetSet($name, $value);
+    }
+}
+
+/** Directory of the template currently executing (innermost custom tag, else the page). */
+function module_current_dir(): string
+{
+    $st = $GLOBALS['__cf_module_stack'] ?? [];
+    if ($st) {
+        $top = $st[\count($st) - 1];
+        if (!empty($top['dir'])) {
+            return (string) $top['dir'];
+        }
+    }
+    $sf = $_SERVER['SCRIPT_FILENAME'] ?? '';
+    if (\is_string($sf) && $sf !== '' && \is_file($sf)) {
+        return \dirname($sf);
+    }
+    $root = $GLOBALS['app_root'] ?? \getcwd();
+    return (string) $root;
+}
+
+/** Case-insensitive file lookup: exact path first, then scan the leaf directory. */
+function module_find_file($dir, $rel): ?string
+{
+    $dir = \rtrim((string) $dir, '/\\');
+    if ($dir === '' || !\is_dir($dir)) {
+        return null;
+    }
+    $hit = module_find_file_exact($dir, (string) $rel);
+    if ($hit !== null) {
+        return $hit;
+    }
+    // Tag templates transpiled up front live next to (or instead of) their .cfm source as .php.
+    if (\preg_match('/\.cfm$/i', (string) $rel)) {
+        return module_find_file_exact($dir, (string) \preg_replace('/\.cfm$/i', '.php', (string) $rel));
+    }
+    return null;
+}
+
+/** Exact-then-case-insensitive lookup of a single file name under `$dir`. */
+function module_find_file_exact(string $dir, string $rel): ?string
+{
+    $full = $dir . DIRECTORY_SEPARATOR . $rel;
+    if (\is_file($full)) {
+        return $full;
+    }
+    $leafDir = \dirname($full);
+    $leaf = \basename($full);
+    if (!\is_dir($leafDir)) {
+        return null;
+    }
+    foreach ((array) @\scandir($leafDir) as $f) {
+        if (\is_string($f) && \strcasecmp($f, $leaf) === 0 && \is_file($leafDir . DIRECTORY_SEPARATOR . $f)) {
+            return $leafDir . DIRECTORY_SEPARATOR . $f;
+        }
+    }
+    return null;
+}
+
+/** An existing tag template: the path itself, or its pre-transpiled `.php` sibling when only that exists. */
+function module_existing_template(string $p): ?string
+{
+    if (\is_file($p)) {
+        return $p;
+    }
+    if (\preg_match('/\.cfm$/i', $p)) {
+        $php = (string) \preg_replace('/\.cfm$/i', '.php', $p);
+        if (\is_file($php)) {
+            return $php;
+        }
+    }
+    return null;
+}
+
+/** Find `$rel` (e.g. "foo.cfm") under `$root` or any sub-directory (CF searches custom-tag roots recursively). */
+function module_find_file_deep($root, $rel, $depth = 4): ?string
+{
+    $hit = module_find_file($root, $rel);
+    if ($hit !== null) {
+        return $hit;
+    }
+    if ($depth <= 0 || !\is_dir((string) $root)) {
+        return null;
+    }
+    foreach ((array) @\scandir((string) $root) as $f) {
+        if (!\is_string($f) || $f === '.' || $f === '..') {
+            continue;
+        }
+        $sub = \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . $f;
+        if (\is_dir($sub)) {
+            $hit = module_find_file_deep($sub, $rel, $depth - 1);
+            if ($hit !== null) {
+                return $hit;
+            }
+        }
+    }
+    return null;
+}
+
+/** Register a `<cfimport taglib prefix>` directory for `<prefix:tag>` lookup. */
+function import_taglib($taglib, $prefix): void
+{
+    $taglib = (string) $taglib;
+    $cands = [];
+    if ($taglib !== '' && $taglib[0] !== '/' && !(\strlen($taglib) > 2 && $taglib[1] === ':')) {
+        $cands[] = module_current_dir() . DIRECTORY_SEPARATOR . $taglib;
+    }
+    $cands[] = $taglib;
+    $cands[] = expand_path(\ltrim($taglib, '/\\'));
+    $dir = null;
+    foreach ($cands as $c) {
+        if ($c !== '' && \is_dir($c)) {
+            $dir = $c;
+            break;
+        }
+    }
+    if ($dir === null) {
+        $dir = expand_path(\ltrim($taglib, '/\\'));
+    }
+    if (!isset($GLOBALS['__cf_taglib']) || !\is_array($GLOBALS['__cf_taglib'])) {
+        $GLOBALS['__cf_taglib'] = [];
+    }
+    $GLOBALS['__cf_taglib'][\strtolower((string) $prefix)] = $dir;
+}
+
+/**
+ * Resolve a custom tag name (`foo`, `cf_foo`, `_foo`, `a.b`, `prefix.tag`) to a template path.
+ * Search: cfimport taglibs, calling dir, app root, customTagPaths, <app_root>/customtags.
+ */
+function resolve_custom_tag($name): string
+{
+    $name = \trim((string) $name);
+    if ($name === '') {
+        throw new MissingIncludeException('Custom tag name is empty');
+    }
+    $name = \str_replace(':', '.', $name);
+    $parts = \explode('.', $name);
+
+    // prefix.tag via cfimport
+    if (\count($parts) === 2) {
+        $tl = $GLOBALS['__cf_taglib'][\strtolower($parts[0])] ?? null;
+        if ($tl !== null) {
+            $hit = module_find_file($tl, $parts[1] . '.cfm');
+            if ($hit === null) {
+                $hit = module_find_file_deep($tl, $parts[1] . '.cfm');
+            }
+            if ($hit !== null) {
+                return $hit;
+            }
+        }
+    }
+
+    // Normalise `cf_foo` / `_foo` / `foo`.
+    $leaf = (string) \array_pop($parts);
+    if (\stripos($leaf, 'cf_') === 0) {
+        $leaf = \substr($leaf, 3);
+    } elseif ($leaf !== '' && $leaf[0] === '_') {
+        $leaf = \substr($leaf, 1);
+    }
+    $parts[] = $leaf;
+    $rel = \implode(DIRECTORY_SEPARATOR, $parts) . '.cfm';
+
+    $dirs = [module_current_dir()];
+    $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : \getcwd());
+    $dirs[] = (string) $root;
+    $deep = [];
+    $paths = Config::get('customTagPaths');
+    if (\is_string($paths)) {
+        $paths = \preg_split('/\s*,\s*/', \trim($paths), -1, PREG_SPLIT_NO_EMPTY);
+    }
+    foreach ((array) ($paths ?: []) as $p) {
+        $p = (string) $p;
+        if ($p === '') {
+            continue;
+        }
+        $abs = (\is_dir($p)) ? $p : expand_path(\ltrim($p, '/\\'));
+        $deep[] = $abs;
+    }
+    $deep[] = \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . 'customtags';
+
+    foreach ($dirs as $d) {
+        $hit = module_find_file($d, $rel);
+        if ($hit !== null) {
+            return $hit;
+        }
+    }
+    foreach ($deep as $d) {
+        $hit = module_find_file_deep($d, $rel);
+        if ($hit !== null) {
+            return $hit;
+        }
+    }
+    throw new MissingIncludeException('Custom tag not found: ' . $name);
+}
+
+/**
+ * Display name used by getBaseTagList(): `CF_NAME`, `PREFIX:TAG` or `CFMODULE`.
+ */
+function module_tag_name($name): string
+{
+    $n = \trim((string) $name);
+    if ($n !== '' && \strpos($n, '.') === false && \stripos($n, 'cf_') === 0) {
+        return \strtoupper($n);
+    }
+    if ($n !== '' && \strpos($n, '.') !== false) {
+        [$pfx, $rest] = \explode('.', $n, 2);
+        if (isset($GLOBALS['__cf_taglib'][\strtolower($pfx)])) {
+            return \strtoupper($pfx . ':' . $rest);
+        }
+    }
+    return 'CFMODULE';
+}
+
+/**
+ * Start a custom tag / cfmodule: build attributes/caller/thisTag, run the start pass.
+ * Returns a context for `module_end`.
+ *
+ * @param array<string,mixed> $attrs
+ * @return array<string,mixed>
+ */
+function module_begin($template, $attrs = [], $name = null, $hasEndTag = false): array
+{
+    $path = (string) $template;
+    if ($path === '' && $name !== null && $name !== '') {
+        $path = resolve_custom_tag((string) $name);
+    }
+    if ($path !== '' && $path[0] !== '/' && !(\strlen($path) > 2 && $path[1] === ':')) {
+        // Relative template: calling template's directory first (like CF), then cwd, then app root.
+        foreach ([module_current_dir() . DIRECTORY_SEPARATOR . $path, $path, expand_path($path)] as $cand) {
+            $hit = module_existing_template($cand);
+            if ($hit !== null) {
+                $path = $hit;
+                break;
+            }
+        }
+    } elseif ($path !== '') {
+        $path = module_existing_template($path) ?? $path;
+    }
+    $php = transpile_template($path);
+
+    if (!isset($GLOBALS['variables']) || !\is_array($GLOBALS['variables'])) {
+        $GLOBALS['variables'] = [];
+    }
+    $attrMap = [];
+    foreach ((array) $attrs as $k => $v) {
+        $attrMap[\strtolower((string) $k)] = $v;
+    }
+    $attributes = new Struct($attrMap);
+    $holder = new \stdClass();
+    $holder->vars = [];
+    $execStack = $GLOBALS['__cf_exec_callers'] ?? [];
+    $up = $execStack ? $execStack[\count($execStack) - 1] : null;
+    $caller = new CallerProxy($holder, $up);
+    $thisTag = new Struct([
+        'executionmode' => 'start',
+        'hasendtag' => (bool) $hasEndTag,
+        'generatedcontent' => '',
+        'assocattribs' => [],
+    ]);
+
+    if (!isset($GLOBALS['__cf_module_stack']) || !\is_array($GLOBALS['__cf_module_stack'])) {
+        $GLOBALS['__cf_module_stack'] = [];
+    }
+    $label = ($name !== null && $name !== '') ? (string) $name : \pathinfo($path, PATHINFO_FILENAME);
+    $GLOBALS['__cf_module_stack'][] = [
+        'name' => $label,
+        'tagname' => module_tag_name($name),
+        'template' => $path,
+        'dir' => \dirname($path),
+        'thistag' => $thisTag,
+        'attributes' => $attributes,
+        'caller' => $caller,
+    ];
+    $depth = \count($GLOBALS['__cf_module_stack']);
+    $GLOBALS['__cf_exit_module'] = null;
+
+    $ctx = [
+        'php' => $php,
+        'attributes' => $attributes,
+        'thisTag' => $thisTag,
+        'caller' => $caller,
+        'holder' => $holder,
+        'tagvars' => [],
+        'hasEndTag' => (bool) $hasEndTag,
+        'usesThisTag' => module_uses_thistag($php),
+        'skipEnd' => false,
+        'acc' => '',
+        'depth' => $depth,
+    ];
+
+    try {
+        module_run($ctx);
+    } catch (\Throwable $e) {
+        \array_splice($GLOBALS['__cf_module_stack'], $depth - 1);
+        throw $e;
+    }
+
+    if (($GLOBALS['__cf_exit_module'] ?? null) === 'template') {
+        $ctx['skipEnd'] = true;
+    }
+    $GLOBALS['__cf_exit_module'] = null;
+
+    return $ctx;
+}
+
+/**
+ * Execute the tag template inside its own variables scope.
+ *
+ * The caller's variables bag is parked in the holder (so `caller.x` keeps working)
+ * and `$GLOBALS['variables']` is swapped for the tag's private bag, which survives
+ * between the start and end passes but never leaks into the caller.
+ *
+ * @param array<string,mixed> $ctx
+ */
+function module_run(array &$ctx): void
+{
+    $holder = $ctx['holder'];
+    $holder->vars = $GLOBALS['variables'] ?? [];
+    $GLOBALS['variables'] = $ctx['tagvars'];
+    $GLOBALS['__cf_exec_callers'][] = $ctx['caller'];
+    try {
+        module_exec($ctx['php'], $ctx['attributes'], $ctx['caller'], $ctx['thisTag']);
+    } finally {
+        \array_pop($GLOBALS['__cf_exec_callers']);
+        $ctx['tagvars'] = $GLOBALS['variables'];
+        $GLOBALS['variables'] = $holder->vars;
+    }
+}
+
+/** Include the transpiled tag template with a minimal, collision-resistant local scope. */
+function module_exec($__cf_php, $attributes, $caller, $thisTag): void
+{
+    if (isset($GLOBALS['variables']) && \is_array($GLOBALS['variables'])) {
+        \extract($GLOBALS['variables'], EXTR_OVERWRITE | EXTR_REFS);
+    }
+    $thistag = $thisTag;
+    include $__cf_php;
+}
+
+/** True when the transpiled template references thisTag (so the end pass is meaningful). */
+function module_uses_thistag($php): bool
+{
+    static $memo = [];
+    if (!isset($memo[$php])) {
+        $src = (string) @\file_get_contents((string) $php);
+        $memo[$php] = \stripos($src, 'thistag') !== false;
+    }
+    return $memo[$php];
+}
+
+/**
+ * Finish a custom tag: run the end pass (when paired), echo generated content, pop the stack.
+ *
+ * Returns true when the end pass asked to loop (`<cfexit method="loop">`); the caller must
+ * then re-run the tag body and call `module_end` again. The module stack entry is kept.
+ *
+ * @param array<string,mixed> $ctx
+ */
+function module_end(array &$ctx, $generatedContent = ''): bool
+{
+    $thisTag = $ctx['thisTag'];
+    $depth = (int) $ctx['depth'];
+    $loop = false;
+
+    // Body may have left deeper entries behind (error recovery); drop to this tag.
+    if (\count($GLOBALS['__cf_module_stack'] ?? []) > $depth) {
+        \array_splice($GLOBALS['__cf_module_stack'], $depth);
+    }
+
+    try {
+        if (!$ctx['skipEnd'] && $ctx['hasEndTag']) {
+            $content = (string) ($ctx['acc'] ?? '') . (string) $generatedContent;
+            if ($ctx['usesThisTag']) {
+                $thisTag['executionmode'] = 'end';
+                $thisTag['generatedcontent'] = $content;
+                $GLOBALS['__cf_exit_module'] = null;
+                module_run($ctx);
+                $exit = $GLOBALS['__cf_exit_module'] ?? null;
+                $GLOBALS['__cf_exit_module'] = null;
+                if ($exit === 'loop') {
+                    // Re-run the body: its output is appended to what generatedContent holds now.
+                    $loop = true;
+                    $ctx['acc'] = (string) $thisTag['generatedcontent'];
+                } else {
+                    echo $thisTag['generatedcontent'];
+                }
+            } else {
+                // Template never reads thisTag: run once (start) and pass the body through.
+                echo $content;
+            }
+        }
+    } finally {
+        if (!$loop) {
+            \array_splice($GLOBALS['__cf_module_stack'], $depth - 1);
+        }
+    }
+    return $loop;
+}
+
+/** Abort a started tag when its body threw: pop the module stack. */
+function module_abort($ctx): void
+{
+    $depth = (int) ($ctx['depth'] ?? 1);
+    if (isset($GLOBALS['__cf_module_stack']) && \is_array($GLOBALS['__cf_module_stack'])) {
+        \array_splice($GLOBALS['__cf_module_stack'], $depth - 1);
+    }
+}
+
+/**
+ * Run a custom tag / cfmodule template with attributes + caller + thisTag scopes.
+ *
+ * @param array<string,mixed> $attrs
+ */
+function run_module($template, $attrs = [], $name = null, $hasEndTag = false, $generatedContent = ''): void
+{
+    $ctx = module_begin($template, $attrs, $name, $hasEndTag);
+    module_end($ctx, $generatedContent);
+}
+
+/** Normalise an attributeCollection value to a lower-cased-key array (explicit attributes override it). */
+function module_attr_collection($collection): array
+{
+    $out = [];
+    foreach (as_array($collection) as $k => $v) {
+        $out[\strtolower((string) $k)] = $v;
+    }
+    return $out;
+}
+
+/**
+ * getBaseTagList(): comma-delimited, upper-case names of the enclosing custom tags
+ * (innermost first, starting with the tag currently executing).
+ */
+function get_base_tag_list(): string
+{
+    $names = [];
+    foreach (\array_reverse($GLOBALS['__cf_module_stack'] ?? []) as $e) {
+        $names[] = (string) ($e['tagname'] ?? 'CFMODULE');
+    }
+    return \implode(',', $names);
+}
+
+/**
+ * getBaseTagData(tagName [, instance]): data of an enclosing custom tag.
+ * Returns a struct with `attributes`, `thisTag` and `caller`.
+ */
+function get_base_tag_data($tagName, $instance = 1): Struct
+{
+    $want = \strtoupper(\trim((string) $tagName));
+    $n = \max(1, (int) $instance);
+    foreach (\array_reverse($GLOBALS['__cf_module_stack'] ?? []) as $e) {
+        $have = \strtoupper((string) ($e['tagname'] ?? ''));
+        if ($have === $want || ($have !== '' && 'CF_' . $want === $have)) {
+            if (--$n === 0) {
+                return new Struct([
+                    'attributes' => $e['attributes'],
+                    'thistag' => $e['thistag'],
+                    'caller' => $e['caller'],
+                ]);
+            }
+        }
+    }
+    throw new ExpressionException('Could not find an ancestor tag named "' . $tagName . '"');
+}
+
+/**
+ * cfassociate: append the current tag's attributes to the base (parent) tag's thisTag.
+ */
+function associate($baseTag, $dataCollection = null): void
+{
+    $stack = $GLOBALS['__cf_module_stack'] ?? [];
+    $n = \count($stack);
+    if ($n < 2) {
+        throw new ExpressionException('cfassociate must be called from a custom tag nested in a base tag');
+    }
+    $norm = static function ($s) {
+        $s = \strtolower((string) $s);
+        $s = \preg_replace('/\.cfm$/', '', $s);
+        $s = \preg_replace('/^(cf_|_)/', '', (string) $s);
+        $pos = \strrpos((string) $s, '.');
+        return $pos === false ? (string) $s : \substr((string) $s, $pos + 1);
+    };
+    $want = $norm($baseTag);
+    $parentIdx = null;
+    for ($i = $n - 2; $i >= 0; $i--) {
+        $e = $stack[$i];
+        if ($want === '' || $norm($e['name']) === $want || $norm(\pathinfo((string) $e['template'], PATHINFO_FILENAME)) === $want) {
+            $parentIdx = $i;
+            break;
+        }
+    }
+    if ($parentIdx === null) {
+        throw new ExpressionException('cfassociate: base tag "' . $baseTag . '" is not an ancestor of the current tag');
+    }
+    $parent = $stack[$parentIdx]['thistag'];
+    $current = $stack[$n - 1]['attributes'];
+    $copy = new Struct($current instanceof \ArrayObject ? $current->getArrayCopy() : (array) $current);
+
+    $list = $parent['assocattribs'] ?? [];
+    $list = \is_array($list) ? $list : (array) $list;
+    $list[] = $copy;
+    $parent['assocattribs'] = $list;
+
+    if ($dataCollection !== null && $dataCollection !== '') {
+        $key = \strtolower((string) $dataCollection);
+        if ($key !== 'assocattribs') {
+            $dc = $parent[$key] ?? [];
+            $dc = \is_array($dc) ? $dc : (array) $dc;
+            $dc[] = $copy;
+            $parent[$key] = $dc;
+        }
+    }
 }
 
 /** Map CF dotted name / path to PHP FQCN under App\. */
@@ -546,29 +1237,176 @@ function cf_name_to_fqcn($name): string
 function find_class($name)
 {
     $fqcn = cf_name_to_fqcn($name);
-    if (\class_exists($fqcn, false)) {
+    if (\class_exists($fqcn, false) || \interface_exists($fqcn, false)) {
         return $fqcn;
     }
-    foreach (\get_declared_classes() as $c) {
+    $declared = \array_merge(\get_declared_classes(), \get_declared_interfaces());
+    foreach ($declared as $c) {
         if (\strcasecmp($c, $fqcn) === 0) {
             return $c;
         }
     }
-    // Legacy: bare leaf name (pre-App\ emit)
+    // Leaf name match: App\components\Counter ↔ createObject("Counter")
     $parts = \explode('.', \str_replace(['\\', '/'], '.', (string) $name));
     $want = \end($parts);
-    if (\class_exists($want, false)) {
+    if (\class_exists($want, false) || \interface_exists($want, false)) {
         return $want;
     }
-    foreach (\get_declared_classes() as $c) {
+    foreach ($declared as $c) {
         if (\strcasecmp($c, $want) === 0) {
             return $c;
         }
         if (\strcasecmp($c, 'App\\' . $want) === 0) {
             return $c;
         }
+        $leaf = \strrchr($c, '\\');
+        $leaf = $leaf === false ? $c : \substr($leaf, 1);
+        if (\strcasecmp($leaf, $want) === 0) {
+            return $c;
+        }
     }
     return $fqcn;
+}
+
+/** isInstanceOf(obj, "pkg.Type") — resolves CF type names (components + interfaces). */
+function is_instance_of($obj, $type): bool
+{
+    if (!\is_object($obj)) {
+        return false;
+    }
+    if (\is_object($type)) {
+        return $obj instanceof $type;
+    }
+    $type = (string) $type;
+    $cls = find_class($type);
+    if (!\class_exists($cls, false) && !\interface_exists($cls, false)) {
+        load_component($type);
+        $cls = find_class($type);
+    }
+    if (\class_exists($cls, false) || \interface_exists($cls, false)) {
+        return $obj instanceof $cls;
+    }
+    return false;
+}
+
+function component_cf_name($fqcn): string
+{
+    $n = \ltrim((string) $fqcn, '\\');
+    if (\stripos($n, 'App\\') === 0) {
+        $n = \substr($n, 4);
+    }
+    return \str_replace('\\', '.', $n);
+}
+
+/** JSON-decoded `__CF_META` for the class itself (not inherited), or null. */
+function component_meta_const(\ReflectionClass $rc): ?array
+{
+    if (!$rc->hasConstant('__CF_META')) {
+        return null;
+    }
+    $c = $rc->getReflectionConstant('__CF_META');
+    if (!$c || $c->getDeclaringClass()->getName() !== $rc->getName()) {
+        return null;
+    }
+    $d = \json_decode((string) $c->getValue(), true);
+    return \is_array($d) ? $d : null;
+}
+
+/** Decoded JSON → CF Struct (assoc) / array (list). */
+function component_meta_value($v)
+{
+    if (!\is_array($v)) {
+        return $v;
+    }
+    if (\array_is_list($v)) {
+        return new \ArrayObject(\array_map(__NAMESPACE__ . '\\component_meta_value', $v));
+    }
+    $out = new Struct();
+    foreach ($v as $k => $x) {
+        $out[$k] = component_meta_value($x);
+    }
+    return $out;
+}
+
+function component_metadata(\ReflectionClass $rc): Struct
+{
+    $name = component_cf_name($rc->getName());
+    $meta = component_meta_const($rc);
+    $functions = [];
+    if ($meta !== null && isset($meta['functions'])) {
+        foreach ($meta['functions'] as $f) {
+            $functions[] = component_meta_value($f);
+        }
+    } else {
+        foreach ($rc->getMethods() as $m) {
+            if ($m->getDeclaringClass()->getName() !== $rc->getName() || \strpos($m->getName(), '__') === 0) {
+                continue;
+            }
+            $access = $m->isPrivate() ? 'private' : ($m->isProtected() ? 'protected' : 'public');
+            $functions[] = new Struct(['name' => $m->getName(), 'access' => $access]);
+        }
+    }
+    $properties = [];
+    if ($meta !== null && isset($meta['properties'])) {
+        foreach ($meta['properties'] as $p) {
+            $properties[] = component_meta_value($p);
+        }
+    } else {
+        foreach ($rc->getProperties() as $p) {
+            if ($p->isStatic() || $p->getDeclaringClass()->getName() !== $rc->getName() || $p->getName() === 'variables') {
+                continue;
+            }
+            $properties[] = new Struct(['name' => $p->getName()]);
+        }
+    }
+    $implements = [];
+    foreach ($rc->getInterfaceNames() as $i) {
+        $implements[] = component_cf_name($i);
+    }
+    $md = new Struct([
+        'name' => $name,
+        'fullname' => $name,
+        'type' => $rc->isInterface() ? 'interface' : 'component',
+        'functions' => new \ArrayObject($functions),
+        'properties' => new \ArrayObject($properties),
+        'implements' => new \ArrayObject($implements),
+    ]);
+    if ($meta !== null) {
+        foreach (['displayname', 'hint'] as $k) {
+            if (isset($meta[$k])) {
+                $md[$k] = $meta[$k];
+            }
+        }
+    }
+    $parent = $rc->getParentClass();
+    if ($parent) {
+        $md['extends'] = component_metadata($parent);
+    }
+    return $md;
+}
+
+/** getMetaData(obj) / getComponentMetaData("pkg.Name") via reflection. */
+function get_metadata($objOrName)
+{
+    if (\is_object($objOrName)) {
+        if ($objOrName instanceof \ArrayObject || $objOrName instanceof \Closure) {
+            // Non-component values: minimal struct so callers can still read .name
+            return new Struct(['name' => \get_class($objOrName), 'type' => 'object']);
+        }
+        return component_metadata(new \ReflectionObject($objOrName));
+    }
+    $name = (string) $objOrName;
+    $cls = find_class($name);
+    if (!\class_exists($cls, false) && !\interface_exists($cls, false)) {
+        if (!load_component($name)) {
+            throw new Exception('Object', 'Cannot find component ' . $name);
+        }
+        $cls = find_class($name);
+    }
+    if (!\class_exists($cls, false) && !\interface_exists($cls, false)) {
+        throw new Exception('Object', 'Component class not defined: ' . $name);
+    }
+    return component_metadata(new \ReflectionClass($cls));
 }
 
 function resolve_application_class($path): ?string

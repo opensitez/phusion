@@ -70,6 +70,11 @@ pub fn map_scope(
         "cookie" => format!("$_COOKIE['{}']", name),
         "this" => format!("$this->{}", name),
 
+        // Custom tag / cfmodule scopes
+        "attributes" => format!("$attributes['{}']", name.to_lowercase()),
+        "caller" => format!("$caller['{}']", name.to_lowercase()),
+        "thistag" => format!("$thisTag['{}']", name.to_lowercase()),
+
         "server" => {
             if let Some(sv) = lookup_server_var(name) {
                 format!("$_SERVER['{}']", sv)

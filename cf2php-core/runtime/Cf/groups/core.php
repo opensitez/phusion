@@ -831,7 +831,13 @@ function param_assert_type($value, string $type): void
             $ok = \function_exists(__NAMESPACE__.'\\is_date') && is_date($value);
             break;
         default:
-            $ok = true;
+            // Component / interface type name (possibly dotted: components.Greeter).
+            if (\function_exists(__NAMESPACE__.'\\is_instance_of')) {
+                $ok = is_instance_of($value, $type);
+            } else {
+                $ok = true;
+            }
+            break;
     }
     if (!$ok) {
         throw new ExpressionException("Value is not of type {$type}");
@@ -855,9 +861,59 @@ function arg_name_at($arguments, $n): string
     throw new ExpressionException('Array index out of range');
 }
 
-/** CF invoke(callable|name, argumentCollection?). */
-function invoke($fn, $args = null)
+/** CF function returnType coercion / validation (numeric, boolean, array, struct, query). */
+function coerce_return($result, string $type)
 {
+    switch ($type) {
+        case 'boolean':
+        case 'bool':
+            return Value::requireBool($result);
+        case 'array':
+        case 'struct':
+        case 'query':
+            param_assert_type($result, $type);
+            return $result;
+        default:
+            return Value::number($result);
+    }
+}
+
+/** Positional args → the `missingMethodArguments` struct (keys 1..n, or names). */
+function missing_method_args(array $args): Struct
+{
+    $bag = new Struct();
+    foreach ($args as $k => $v) {
+        $bag[\is_int($k) ? $k + 1 : \strtolower((string) $k)] = $v;
+    }
+    return $bag;
+}
+
+/** cfinvoke / invoke(obj, "method", args): dynamic component method call. */
+function invoke_method($comp, $name, $args = [])
+{
+    if (\is_string($comp)) {
+        $comp = create_object('component', $comp);
+    }
+    if (!\is_object($comp)) {
+        throw new ExpressionException('invoke: component is not an object');
+    }
+    $fn = Access::property($comp, (string) $name);
+    if (!\is_callable($fn)) {
+        throw new ExpressionException('Method ' . $name . ' not found in component');
+    }
+    return $fn(...(\is_array($args) ? $args : arg_collection($args)));
+}
+
+/** CF invoke(callable|name, argumentCollection?) / invoke(component, "method" [, args]). */
+function invoke($fn, $args = null, $extra = null)
+{
+    if (\is_object($fn) && !($fn instanceof \Closure) && \is_string($args)) {
+        return invoke_method($fn, $args, $extra === null ? [] : arg_collection($extra));
+    }
+
+    if (\is_string($fn) && \is_string($args) && !\function_exists($fn)) {
+        return invoke_method($fn, $args, $extra === null ? [] : arg_collection($extra));
+    }
     if (\is_string($fn) && \function_exists($fn)) {
         $callable = $fn;
     } elseif (\is_callable($fn)) {
@@ -946,4 +1002,49 @@ function bit_shl($n, $count): int
 function bit_shr($n, $count): int
 {
     return ((int) $n) >> ((int) $count);
+}
+
+/* ─── File / path helpers (custom-tag tests, general I/O) ─────────────────── */
+
+function get_temp_directory(): string
+{
+    $d = \rtrim(\sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR;
+    return $d;
+}
+
+function file_write($path, $data): bool
+{
+    $path = (string) $path;
+    $dir = \dirname($path);
+    if ($dir !== '' && $dir !== '.' && !\is_dir($dir)) {
+        @\mkdir($dir, 0777, true);
+    }
+    return \file_put_contents($path, (string) $data) !== false;
+}
+
+function file_exists_cf($path): bool
+{
+    return \is_file((string) $path) || \is_dir((string) $path);
+}
+
+function file_delete($path): bool
+{
+    $path = (string) $path;
+    if (\is_file($path)) {
+        return @\unlink($path);
+    }
+    return false;
+}
+
+function expand_path($path): string
+{
+    $path = (string) $path;
+    if ($path === '') {
+        return $path;
+    }
+    if ($path[0] === '/' || (\strlen($path) > 2 && $path[1] === ':')) {
+        return $path;
+    }
+    $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : \getcwd());
+    return \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . \ltrim($path, '/\\');
 }

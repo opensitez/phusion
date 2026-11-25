@@ -336,6 +336,14 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "PRECISIONEVALUATE" => format!("\\Cf\\precision_evaluate({})", get(args, 0)),
         "ISVALID" => format!("\\Cf\\is_valid({}, {})", get(args, 0), get(args, 1)),
         "CREATEUUID" => "strtoupper(sprintf('%04X%04X-%04X-%04X-%04X-%04X%04X%04X', random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0x0fff) | 0x4000, random_int(0, 0x3fff) | 0x8000, random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff)))".to_string(),
+        "GETBASETAGLIST" => "\\Cf\\get_base_tag_list()".to_string(),
+        "GETBASETAGDATA" => format!("\\Cf\\get_base_tag_data({})", args.join(", ")),
+        "GETTEMPDIRECTORY" => "\\Cf\\get_temp_directory()".to_string(),
+        "EXPANDPATH" => format!("\\Cf\\expand_path({})", get(args, 0)),
+        "FILEWRITE" => format!("\\Cf\\file_write({}, {})", get(args, 0), get(args, 1)),
+        "FILEEXISTS" => format!("\\Cf\\file_exists_cf({})", get(args, 0)),
+        "FILEDELETE" => format!("\\Cf\\file_delete({})", get(args, 0)),
+        "FILEREAD" => format!("file_get_contents({})", get(args, 0)),
         "BINARYENCODE" => {
             let enc = get(args, 1).to_lowercase();
             if enc.contains("hex") {
@@ -1061,14 +1069,19 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ISCUSTOMFUNCTION" => format!("is_callable({})", get(args, 0)),
         "ARGUMENTCOUNT" => "\\func_num_args()".to_string(),
         "INVOKE" => {
-            if args.len() >= 2 {
+            if args.len() >= 3 {
+                format!("\\Cf\\invoke({}, {}, {})", get(args, 0), get(args, 1), get(args, 2))
+            } else if args.len() >= 2 {
                 format!("\\Cf\\invoke({}, {})", get(args, 0), get(args, 1))
             } else {
                 format!("\\Cf\\invoke({})", get(args, 0))
             }
         }
         "TYPEOF" => format!("gettype({})", get(args, 0)),
-        "ISINSTANCE" | "ISINSTANCEOF" => format!("({} instanceof {})", get(args, 0), get(args, 1)),
+        "ISINSTANCE" | "ISINSTANCEOF" => {
+            format!("\\Cf\\is_instance_of({}, {})", get(args, 0), get(args, 1))
+        }
+        "GETMETADATA" | "GETCOMPONENTMETADATA" => format!("\\Cf\\get_metadata({})", get(args, 0)),
         "GETAPPLICATIONSETTINGS" => "\\Cf\\get_application_settings()".to_string(),
 
         // ─── Object / Component ────────────────────────────────────────────────

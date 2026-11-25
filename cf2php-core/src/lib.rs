@@ -39,6 +39,23 @@ pub fn transpile_file(
 
     let mut opts = opts.clone();
     opts.current_output = Some(output_path.to_path_buf());
+
+    // Shared mode: ensure the one app-root Cf/ tree exists before emit/require.
+    if !opts.dry_run
+        && !opts.omit_runtime
+        && matches!(opts.runtime_mode, runtime::RuntimeMode::Shared)
+    {
+        let root = opts
+            .app_root
+            .clone()
+            .or_else(|| output_path.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
+        if opts.app_root.is_none() {
+            opts.app_root = Some(root.clone());
+        }
+        runtime::materialize(opts.app_root.as_ref().unwrap())?;
+    }
+
     let (php, source_map) = transpile_str(&source, &file_name, &opts, diag)?;
 
     if !opts.dry_run {
@@ -64,16 +81,17 @@ pub fn transpile_dir(
     diag: &mut DiagnosticCollector,
 ) -> Result<(), TranspileError> {
     let mut opts = opts.clone();
-    // Folder convert: shared Cf/ tree + path-aware requires.
+    // Folder convert: one shared Cf/ tree at app_root (not per package subfolder).
     if opts.app_root.is_none() {
         opts.app_root = Some(output_dir.to_path_buf());
     }
     if matches!(opts.runtime_mode, runtime::RuntimeMode::Inline) {
-        // Directory output defaults to shared materialization.
         opts.runtime_mode = runtime::RuntimeMode::Shared;
     }
-    if !opts.dry_run {
-        runtime::materialize(output_dir)?;
+    // Materialize exactly once at the app root. Never nest Cf/ under components/.
+    if !opts.dry_run && !opts.omit_runtime {
+        let root = opts.app_root.as_ref().unwrap();
+        runtime::materialize(root)?;
     }
 
     let walker = build_walker(input_dir, opts.recursive);

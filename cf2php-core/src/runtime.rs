@@ -56,9 +56,16 @@ pub fn bootstrap_source() -> &'static str {
 ///
 /// Wrapped in braced `namespace Cf { ... }` so following page/CFC code can use a
 /// separate unbracketed namespace (or stay global) without PHP mix errors.
+///
+/// Guarded by `CF_RUNTIME_LOADED` so a second generated file that also inlines
+/// Cf is a no-op (same flag Shared `bootstrap.php` sets).
 pub fn inline_groups(groups: &[&str]) -> String {
     let resolved = resolve_groups(groups);
-    let mut out = String::from("<?php\n// Cf runtime (embedded groups, inline mode)\nnamespace Cf {\n");
+    // Guard must live *inside* `namespace Cf { }` — PHP rejects `namespace` inside `if`.
+    // Same `CF_RUNTIME_LOADED` flag as Shared bootstrap.php.
+    let mut out = String::from(
+        "<?php\n// Cf runtime (embedded groups, inline mode) — load at most once per request\nnamespace Cf {\nif (!\\defined('CF_RUNTIME_LOADED')) {\n\\define('CF_RUNTIME_LOADED', 1);\n",
+    );
     for g in resolved {
         let Some(file) = group_file(g) else { continue };
         let Some(src) = file.contents_utf8() else { continue };
@@ -68,7 +75,7 @@ pub fn inline_groups(groups: &[&str]) -> String {
         out.push_str(&strip_group_header(src));
         out.push('\n');
     }
-    out.push_str("}\n");
+    out.push_str("}\n}\n");
     out
 }
 
@@ -188,6 +195,21 @@ mod tests {
             s.contains("class Value") || s.contains("final class Value"),
             "expected Cf\\Value in core group"
         );
+    }
+
+    #[test]
+    fn inline_is_guarded_like_include_once() {
+        let s = inline_groups(&["core"]);
+        assert!(
+            s.contains("CF_RUNTIME_LOADED")
+                && s.contains("namespace Cf {")
+                && s.contains("if (!\\defined('CF_RUNTIME_LOADED'))"),
+            "inline paste must guard with CF_RUNTIME_LOADED inside namespace Cf:\n{s}"
+        );
+        // Braced Cf namespace first → caller can add another braced namespace in the same file.
+        let ns = s.find("namespace Cf {").expect("Cf namespace");
+        let guard = s.find("CF_RUNTIME_LOADED").expect("guard");
+        assert!(ns < guard, "namespace Cf must wrap the load guard");
     }
 
     #[test]

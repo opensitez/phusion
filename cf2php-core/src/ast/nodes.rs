@@ -272,6 +272,8 @@ pub enum AccessModifier {
     Private,
     Protected,
     Remote,
+    /// CFML `access="package"` — emitted as PHP public with a marker comment.
+    Package,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -346,6 +348,13 @@ pub struct PropertyDecl {
     pub type_hint: Option<String>,
     pub default: Option<Expression>,
     pub hint: Option<String>,
+    /// `getter="true|false"` on the property; `None` = inherit component `accessors`.
+    pub getter: Option<bool>,
+    /// `setter="true|false"` on the property; `None` = inherit component `accessors`.
+    pub setter: Option<bool>,
+    /// `required="true"` on the property (metadata only).
+    #[serde(default)]
+    pub required: bool,
     pub loc: SourceLocation,
 }
 
@@ -421,6 +430,9 @@ pub enum Statement {
         required: bool,
         min: Option<Expression>,
         max: Option<Expression>,
+        /// `<cfargument hint="…">` (component metadata only).
+        #[serde(default)]
+        hint: Option<String>,
         loc: SourceLocation,
     },
     Output {
@@ -463,6 +475,12 @@ pub enum Statement {
         output: bool,
         args: Vec<ArgumentDecl>,
         body: Vec<Statement>,
+        /// `hint="…"` (component metadata only).
+        #[serde(default)]
+        hint: Option<String>,
+        /// `displayname="…"` (component metadata only).
+        #[serde(default)]
+        display_name: Option<String>,
         loc: SourceLocation,
     },
     ComponentDecl {
@@ -475,6 +493,27 @@ pub enum Statement {
         /// Pseudo-constructor body: top-level statements inside cfcomponent (not functions).
         init_body: Vec<Statement>,
         functions: Vec<Statement>,
+        /// `accessors="true"` on the component → auto getX/setX for every property.
+        accessors: bool,
+        loc: SourceLocation,
+    },
+    /// `<cfinterface>` / script `interface { }` — function stubs only.
+    InterfaceDecl {
+        name: String,
+        extends: Vec<String>,
+        functions: Vec<Statement>,
+        loc: SourceLocation,
+    },
+    /// `<cfproperty>` / script `property` (component body only; folded into ComponentDecl).
+    Property {
+        name: String,
+        type_hint: Option<String>,
+        default: Option<Expression>,
+        getter: Option<bool>,
+        setter: Option<bool>,
+        hint: Option<String>,
+        #[serde(default)]
+        required: bool,
         loc: SourceLocation,
     },
     Return_ {
@@ -562,6 +601,24 @@ pub enum Statement {
         template: Expression,
         name: Option<String>,
         attribute_collection: Option<Expression>,
+        /// Tag attributes other than template/name/attributeCollection.
+        attributes: Vec<(String, Expression)>,
+        /// Body between `<cfmodule>` and `</cfmodule>` (thisTag.generatedContent on end).
+        body: Vec<TemplateNode>,
+        /// True when a paired closing tag was present (end execution mode runs).
+        has_end_tag: bool,
+        loc: SourceLocation,
+    },
+    /// `<cfassociate basetag="…" datacollection="…">`
+    Associate {
+        base_tag: String,
+        data_collection: Option<String>,
+        loc: SourceLocation,
+    },
+    /// `<cfimport taglib="…" prefix="…">`
+    ImportTaglib {
+        taglib: String,
+        prefix: String,
         loc: SourceLocation,
     },
     Abort {
@@ -732,6 +789,8 @@ impl Statement {
             Statement::Return_ { loc, .. } => loc,
             Statement::FunctionDecl { loc, .. } => loc,
             Statement::ComponentDecl { loc, .. } => loc,
+            Statement::InterfaceDecl { loc, .. } => loc,
+            Statement::Property { loc, .. } => loc,
             Statement::Try { loc, .. } => loc,
             Statement::Throw { loc, .. } => loc,
             Statement::Query { loc, .. } => loc,
@@ -742,6 +801,8 @@ impl Statement {
             Statement::Include { loc, .. } => loc,
             Statement::Invoke { loc, .. } => loc,
             Statement::Module { loc, .. } => loc,
+            Statement::Associate { loc, .. } => loc,
+            Statement::ImportTaglib { loc, .. } => loc,
             Statement::Abort { loc, .. } => loc,
             Statement::Location { loc, .. } => loc,
             Statement::Lock { loc, .. } => loc,
