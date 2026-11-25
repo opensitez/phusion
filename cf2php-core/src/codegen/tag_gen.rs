@@ -2,8 +2,12 @@ use crate::ast::nodes::*;
 use crate::codegen::{expr_gen, php_writer::PhpWriter};
 use crate::diagnostics::{codes, DiagnosticCollector};
 
-/// Emit PHP for a single `Statement` node.
+/// Emit PHP for a single `Statement` node (top-level / template context).
 pub fn emit_statement(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector) {
+    emit_statement_ctx(stmt, w, file, diag, false);
+}
+
+fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector, in_class: bool) {
     match stmt {
         Statement::Set { target, value, loc } => {
             let t = expr_gen::emit_expr(target, file, diag);
@@ -66,15 +70,19 @@ pub fn emit_statement(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         }
 
         Statement::FunctionDecl { name, access, return_type, args, body, loc, .. } => {
-            let vis = match access {
-                AccessModifier::Public | AccessModifier::Remote => "public",
-                AccessModifier::Private => "private",
-                AccessModifier::Protected => "protected",
-            };
-            let remote_comment = if *access == AccessModifier::Remote { " /* @remote */" } else { "" };
             let params = emit_param_list(args, file, diag);
             let ret = return_type.as_deref().map(|r| format!(": {}", php_type(r))).unwrap_or_default();
-            w.writeln(&format!("{}{} function {}({}){} {{", vis, remote_comment, name, params, ret), Some(loc));
+            if in_class {
+                let vis = match access {
+                    AccessModifier::Public | AccessModifier::Remote => "public",
+                    AccessModifier::Private => "private",
+                    AccessModifier::Protected => "protected",
+                };
+                let remote_comment = if *access == AccessModifier::Remote { " /* @remote */" } else { "" };
+                w.writeln(&format!("{}{} function {}({}){} {{", vis, remote_comment, name, params, ret), Some(loc));
+            } else {
+                w.writeln(&format!("function {}({}){} {{", name, params, ret), Some(loc));
+            }
             w.indent();
             for s in body { emit_statement(s, w, file, diag); }
             w.dedent();
@@ -93,12 +101,14 @@ pub fn emit_statement(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             for p in properties {
                 let type_str = p.type_hint.as_deref().map(|t| format!("/** @var {} */ ", t)).unwrap_or_default();
                 let default_str = p.default.as_ref()
-                    .map(|d| format!(" = {}", expr_gen::emit_expr(d, file, diag)))
+                    .map(|d| format!(" = {}", emit_typed_default(d, p.type_hint.as_deref(), file, diag)))
                     .unwrap_or_default();
                 w.writeln(&format!("{}public ${}{};", type_str, p.name, default_str), Some(&p.loc));
             }
-            w.blank_line();
-            for f in functions { emit_statement(f, w, file, diag); }
+            if !properties.is_empty() && !functions.is_empty() {
+                w.blank_line();
+            }
+            for f in functions { emit_statement_ctx(f, w, file, diag, true); }
             w.dedent();
             w.writeln("}", None);
         }
@@ -127,8 +137,12 @@ pub fn emit_statement(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         Statement::Throw { cf_type, message, detail, loc, .. } => {
             let cls = cf_exception_class(cf_type);
             let msg = message.as_ref().map(|e| expr_gen::emit_expr(e, file, diag)).unwrap_or_else(|| "\"\"".to_string());
-            let det = detail.as_ref().map(|e| expr_gen::emit_expr(e, file, diag)).unwrap_or_else(|| "\"\"".to_string());
-            w.writeln(&format!("throw new {}({}, {});", cls, msg, det), Some(loc));
+            if let Some(d) = detail {
+                let det = expr_gen::emit_expr(d, file, diag);
+                w.writeln(&format!("throw new {}({} . \": \" . {});", cls, msg, det), Some(loc));
+            } else {
+                w.writeln(&format!("throw new {}({});", cls, msg), Some(loc));
+            }
         }
 
         Statement::Query { name, datasource: _, result, body, loc } => {
@@ -416,7 +430,7 @@ pub fn emit_statement(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
     }
 }
 
-fn emit_template_nodes(nodes: &[TemplateNode], w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector, parent_loc: &SourceLocation) {
+fn emit_template_nodes(nodes: &[TemplateNode], w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector, _parent_loc: &SourceLocation) {
     for node in nodes {
         match node {
             TemplateNode::HtmlLiteral { text, loc } => {
@@ -424,7 +438,14 @@ fn emit_template_nodes(nodes: &[TemplateNode], w: &mut PhpWriter, file: &str, di
                 let escaped = text.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
                 w.writeln(&format!("echo \"{}\";", escaped), Some(loc));
             }
-            TemplateNode::CfTag { stmt, .. } => emit_statement(stmt, w, file, diag),
+            TemplateNode::CfTag { stmt, .. } => {
+                if let Statement::Expr { expr, loc } = stmt.as_ref() {
+                    let e = expr_gen::emit_expr(expr, file, diag);
+                    w.writeln(&format!("echo {};", e), Some(loc));
+                } else {
+                    emit_statement(stmt, w, file, diag);
+                }
+            }
             TemplateNode::ScriptBlock { stmts, .. } => {
                 for s in stmts { emit_statement(s, w, file, diag); }
             }
@@ -463,11 +484,41 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
     w.writeln("}", None);
 }
 
+fn emit_typed_default(
+    default: &Expression,
+    type_hint: Option<&str>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    if let (Some(th), Expression::StringLiteral { value, .. }) = (type_hint, default) {
+        match th.to_lowercase().as_str() {
+            "numeric" | "number" | "float" | "integer" | "int" => {
+                let trimmed = value.trim();
+                if let Ok(n) = trimmed.parse::<f64>() {
+                    if n.fract() == 0.0 && n.abs() < 1e15 {
+                        return format!("{}", n as i64);
+                    }
+                    return format!("{}", n);
+                }
+            }
+            "boolean" | "bool" => {
+                if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes") {
+                    return "true".to_string();
+                } else if value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("no") {
+                    return "false".to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    expr_gen::emit_expr(default, file, diag)
+}
+
 fn emit_param_list(args: &[ArgumentDecl], file: &str, diag: &mut DiagnosticCollector) -> String {
     args.iter().map(|a| {
         let type_hint = a.type_hint.as_deref().map(|t| format!("{} ", php_type(t))).unwrap_or_default();
         if let Some(d) = &a.default {
-            let dv = expr_gen::emit_expr(d, file, diag);
+            let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
             format!("{}${} = {}", type_hint, a.name, dv)
         } else if a.required {
             format!("{}${}", type_hint, a.name)

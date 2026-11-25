@@ -8,7 +8,7 @@ use crate::ast::nodes::*;
 use crate::diagnostics::DiagnosticCollector;
 use crate::parser::Rule;
 use crate::parser::expr_parser::{
-    get_attr, get_attr_expr, lower_attribute_list, lower_expr, lower_variable,
+    get_attr, get_attr_expr, lower_arg_list, lower_attribute_list, lower_expr,
 };
 
 /// Lower a `script_statement_list` pair to a Vec<Statement>.
@@ -30,6 +30,8 @@ fn lower_script_statement(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCol
 
     match inner.as_rule() {
         Rule::stmt_var => lower_stmt_var(inner, file, l),
+        Rule::stmt_compound_set => lower_stmt_compound_set(inner, file, l),
+        Rule::stmt_inc_dec => lower_stmt_inc_dec(inner, file, l),
         Rule::stmt_set => lower_stmt_set(inner, file, l),
         Rule::stmt_expr => lower_stmt_expr(inner, file, l),
         Rule::stmt_if => lower_stmt_if(inner, file, diag, l),
@@ -74,15 +76,75 @@ fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
 // ─── var / set / expr ────────────────────────────────────────────────────────
 
 fn lower_stmt_var(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    let mut children: Vec<_> = pair.into_inner().collect();
-    // stmt_var = "var" ~ identifier ~ "=" ~ expression ~ ";"
-    let name = children[0].as_str().to_string();
-    let value = lower_expr(children[1].clone(), file);
+    let children: Vec<_> = pair.into_inner().collect();
+    // stmt_var = kw_var ~ identifier ~ "=" ~ expression ~ ";"
+    let name = children
+        .iter()
+        .find(|p| p.as_rule() == Rule::identifier)
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_default();
+    let value = children
+        .iter()
+        .find(|p| is_expr_rule(p.as_rule()))
+        .map(|p| lower_expr(p.clone(), file))
+        .unwrap_or(Expression::NullLiteral { loc: l.clone() });
     Statement::Set {
         target: Expression::Variable { scope: None, name, path: vec![], loc: l.clone() },
         value,
         loc: l,
     }
+}
+
+fn lower_stmt_compound_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let mut children: Vec<_> = pair.into_inner().collect();
+    // stmt_compound_set = expression ~ compound_assign_op ~ expression ~ ";"
+    if children.len() >= 3 {
+        let target = lower_expr(children.remove(0), file);
+        let op_pair = children.remove(0);
+        let rhs = lower_expr(children.remove(0), file);
+        let op = match op_pair.as_str().trim() {
+            "-=" => BinaryOperator::Sub,
+            "*=" => BinaryOperator::Mul,
+            "/=" => BinaryOperator::Div,
+            "&=" => BinaryOperator::Concat,
+            _ => BinaryOperator::Add,
+        };
+        let value = Expression::BinaryOp {
+            op,
+            lhs: Box::new(target.clone()),
+            rhs: Box::new(rhs),
+            loc: l.clone(),
+        };
+        Statement::Set { target, value, loc: l }
+    } else {
+        Statement::ErrorNode {
+            message: "stmt_compound_set: malformed".to_string(),
+            raw: String::new(),
+            loc: l,
+        }
+    }
+}
+
+fn lower_stmt_inc_dec(pair: Pair<Rule>, _file: &str, l: SourceLocation) -> Statement {
+    let children: Vec<_> = pair.into_inner().collect();
+    let mut name = String::new();
+    let mut is_dec = false;
+    for c in children {
+        match c.as_rule() {
+            Rule::identifier => name = c.as_str().to_string(),
+            Rule::inc_dec_op => is_dec = c.as_str().trim() == "--",
+            _ => {}
+        }
+    }
+    let target = Expression::Variable { scope: None, name, path: vec![], loc: l.clone() };
+    let op = if is_dec { BinaryOperator::Sub } else { BinaryOperator::Add };
+    let value = Expression::BinaryOp {
+        op,
+        lhs: Box::new(target.clone()),
+        rhs: Box::new(Expression::NumberLiteral { value: 1.0, loc: l.clone() }),
+        loc: l.clone(),
+    };
+    Statement::Set { target, value, loc: l }
 }
 
 fn lower_stmt_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
@@ -152,36 +214,79 @@ fn is_expr_rule(r: Rule) -> bool {
 // ─── for loops ───────────────────────────────────────────────────────────────
 
 fn lower_stmt_for_index(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // stmt_for_index = "for" "(" ("var")? identifier "=" expression ";"
+    // stmt_for_index = "for" "(" kw_var? identifier "=" expression ";"
     //                            expression ";"
-    //                            expression ")" script_block
-    let mut children: Vec<_> = pair.into_inner().collect();
-    // children: identifier, expr(init), expr(cond), expr(step), script_block
+    //                            for_step ")" script_block
+    let children: Vec<_> = pair
+        .into_inner()
+        .filter(|p| p.as_rule() != Rule::kw_var_a)
+        .collect();
     let var = children[0].as_str().to_string();
     let from = lower_expr(children[1].clone(), file);
-    // The condition expression is the upper bound — convert `i < n` or `i <= n` to `n`
     let cond_expr = lower_expr(children[2].clone(), file);
-    // Extract the step from the increment expression — e.g. `i++` or `i += 1`
-    let step_expr = lower_expr(children[3].clone(), file);
+    let step_pair = children[3].clone();
     let body = lower_script_block(children[4].clone(), file, diag);
 
-    // For CFScript `for (i = start; i <= end; i++)` we emit as a plain for loop in PHP.
-    // We store the raw cond and step as the to/step of LoopKind::Index using best-effort.
+    // Derive upper bound `to` from standard `i <= N` or `i < N` condition
+    let to = match cond_expr {
+        Expression::BinaryOp { op: BinaryOperator::Lte, rhs, .. } => *rhs,
+        Expression::BinaryOp { op: BinaryOperator::Lt, rhs, .. } => Expression::BinaryOp {
+            op: BinaryOperator::Sub,
+            lhs: rhs,
+            rhs: Box::new(Expression::NumberLiteral { value: 1.0, loc: l.clone() }),
+            loc: l.clone(),
+        },
+        other => other,
+    };
+
+    // Derive step expression from `for_step`
+    let step = parse_for_step(step_pair, file, &l);
+
     Statement::Loop {
         kind: LoopKind::Index {
             var,
             from,
-            to: cond_expr,
-            step: Some(step_expr),
+            to,
+            step: Some(step),
         },
         body,
         loc: l,
     }
 }
 
+fn parse_for_step(pair: Pair<Rule>, file: &str, l: &SourceLocation) -> Expression {
+    let inner: Vec<_> = pair.into_inner().collect();
+    if let Some(op) = inner.iter().find(|p| p.as_rule() == Rule::inc_dec_op) {
+        let v = if op.as_str().trim() == "--" { -1.0 } else { 1.0 };
+        return Expression::NumberLiteral { value: v, loc: l.clone() };
+    }
+    if let Some(op) = inner.iter().find(|p| p.as_rule() == Rule::compound_assign_op) {
+        if let Some(expr_p) = inner.iter().find(|p| is_expr_rule(p.as_rule())) {
+            let e = lower_expr(expr_p.clone(), file);
+            return if op.as_str().trim() == "-=" {
+                Expression::UnaryOp { op: UnaryOperator::Neg, expr: Box::new(e), loc: l.clone() }
+            } else {
+                e
+            };
+        }
+    }
+    if let Some(expr_p) = inner.iter().find(|p| is_expr_rule(p.as_rule())) {
+        let e = lower_expr(expr_p.clone(), file);
+        // e.g. `i = i + 2` -> extract `2` if BinaryOp(Add/Sub, _, rhs)
+        if let Expression::BinaryOp { op: BinaryOperator::Add, rhs, .. } = &e {
+            return (**rhs).clone();
+        }
+        return e;
+    }
+    Expression::NumberLiteral { value: 1.0, loc: l.clone() }
+}
+
 fn lower_stmt_for_in(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // stmt_for_in = "for" "(" ("var")? identifier "in" expression ")" script_block
-    let mut children: Vec<_> = pair.into_inner().collect();
+    // stmt_for_in = "for" "(" kw_var? identifier kw_in expression ")" script_block
+    let children: Vec<_> = pair
+        .into_inner()
+        .filter(|p| !matches!(p.as_rule(), Rule::kw_var_a | Rule::kw_in_a))
+        .collect();
     let var = children[0].as_str().to_string();
     let collection = lower_expr(children[1].clone(), file);
     let body = lower_script_block(children[2].clone(), file, diag);
@@ -235,6 +340,7 @@ fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
                 let stmts = inner.into_iter()
                     .filter(|p| p.as_rule() == Rule::script_statement)
                     .map(|s| lower_script_statement(s, file, diag))
+                    .filter(|s| !matches!(s, Statement::Break { .. }))
                     .collect();
                 cases.push((val, stmts));
             }
@@ -242,6 +348,7 @@ fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
                 let stmts = child.into_inner()
                     .filter(|p| p.as_rule() == Rule::script_statement)
                     .map(|s| lower_script_statement(s, file, diag))
+                    .filter(|s| !matches!(s, Statement::Break { .. }))
                     .collect();
                 default_body = Some(stmts);
             }
@@ -294,6 +401,7 @@ fn lower_stmt_return(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Stateme
 
 fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let mut body = Vec::new();
+    let mut seen_try_body = false;
     let mut catches = Vec::new();
     let mut finally = None;
 
@@ -302,15 +410,14 @@ fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
     while i < children.len() {
         match children[i].as_rule() {
             Rule::script_block => {
-                if body.is_empty() {
+                if !seen_try_body {
                     body = lower_script_block(children[i].clone(), file, diag);
+                    seen_try_body = true;
                 } else {
-                    // This is the finally block
                     finally = Some(lower_script_block(children[i].clone(), file, diag));
                 }
             }
             Rule::catch_type_script => {
-                // catch ( type varname ) block
                 let cf_type = children[i].as_str().to_string();
                 let var_name = if i + 1 < children.len() && children[i + 1].as_rule() == Rule::identifier {
                     i += 1;
@@ -326,6 +433,17 @@ fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
                 };
                 catches.push(CatchClause { cf_type, var_name, body: catch_block });
             }
+            Rule::identifier => {
+                // catch (varName) without explicit type -> Any
+                let var_name = children[i].as_str().to_string();
+                let catch_block = if i + 1 < children.len() && children[i + 1].as_rule() == Rule::script_block {
+                    i += 1;
+                    lower_script_block(children[i].clone(), file, diag)
+                } else {
+                    vec![]
+                };
+                catches.push(CatchClause { cf_type: "Any".to_string(), var_name, body: catch_block });
+            }
             _ => {}
         }
         i += 1;
@@ -335,9 +453,37 @@ fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
 }
 
 fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    let expr = lower_expr(pair.into_inner().next().unwrap(), file);
-    // The throw expression is typically `new SomeException(msg)`
-    // Map to Throw with cf_type derived from the expression
+    let inner = pair.into_inner().next().unwrap();
+    if inner.as_rule() == Rule::arg_list {
+        let args = lower_arg_list(inner, file);
+        let mut cf_type = "Application".to_string();
+        let mut message = None;
+        let mut detail = None;
+        let mut error_code = None;
+        for (idx, arg) in args.into_iter().enumerate() {
+            match arg {
+                Argument::Named { name, value } => match name.to_lowercase().as_str() {
+                    "type" => {
+                        if let Expression::StringLiteral { value: s, .. } = value {
+                            cf_type = s;
+                        }
+                    }
+                    "message" => message = Some(value),
+                    "detail" => detail = Some(value),
+                    "errorcode" => error_code = Some(value),
+                    _ => {}
+                },
+                Argument::Positional(value) => {
+                    if idx == 0 && message.is_none() {
+                        message = Some(value);
+                    }
+                }
+            }
+        }
+        return Statement::Throw { cf_type, message, detail, error_code, loc: l };
+    }
+
+    let expr = lower_expr(inner, file);
     let cf_type = match &expr {
         Expression::New { class_name, .. } => class_name.clone(),
         _ => "Application".to_string(),
@@ -354,8 +500,11 @@ fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
 // ─── function / component declarations ───────────────────────────────────────
 
 fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // stmt_function_decl = fn_access_mod? "function" identifier "(" fn_param_list ")" (":" identifier)? script_block
-    let mut children: Vec<_> = pair.into_inner().collect();
+    // stmt_function_decl = fn_access_mod? kw_function identifier "(" fn_param_list ")" (":" identifier)? script_block
+    let children: Vec<_> = pair
+        .into_inner()
+        .filter(|p| p.as_rule() != Rule::kw_function_a)
+        .collect();
     let mut idx = 0;
 
     let access = if children[idx].as_rule() == Rule::fn_access_mod {
@@ -437,6 +586,11 @@ fn lower_fn_param(pair: Pair<Rule>, file: &str) -> ArgumentDecl {
     };
 
     ArgumentDecl { name, type_hint, required, default, hint: None }
+}
+
+pub fn lower_stmt_component_decl_pair(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Statement {
+    let l = loc_of(&pair, file);
+    lower_stmt_component_decl(pair, file, diag, l)
 }
 
 fn lower_stmt_component_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {

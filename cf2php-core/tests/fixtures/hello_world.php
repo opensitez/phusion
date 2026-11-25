@@ -1,3 +1,3 @@
 <?php
 
-echo "H";
+echo "Hello, World!";

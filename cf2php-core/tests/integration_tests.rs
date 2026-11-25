@@ -124,7 +124,7 @@ fn cftry_emits_try() {
     let php = transpile_fixture(
         "<cftry><cfcatch type=\"Any\"></cfcatch></cftry>",
     );
-    assert!(php.contains("try {"), "expected 'try {' in:\n{}", php);
+    assert!(php.contains("try {"), "expected 'try {{' in:\n{}", php);
     assert!(php.contains("catch"), "expected 'catch' in:\n{}", php);
 }
 

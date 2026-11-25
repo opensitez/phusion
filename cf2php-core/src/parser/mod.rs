@@ -60,26 +60,7 @@ fn lower_document(
                 let stmt = match inner.as_rule() {
                     Rule::cf_component => tag_parser::lower_tag(inner, file, diag),
                     Rule::stmt_component_decl => {
-                        let l = SourceLocation::synthetic(file);
-                        script_parser::lower_script_statement_list(
-                            // Wrap in a fake list by calling the inner lowerer directly
-                            inner.clone(), file, diag,
-                        );
-                        // lower_tag expects a cf_tag; handle component script form here
-                        let sl = inner.as_span().start_pos().line_col();
-                        let el = inner.as_span().end_pos().line_col();
-                        let loc2 = SourceLocation::new(file, sl.0 as u32, sl.1 as u32, el.0 as u32, el.1 as u32);
-                        // Use script_parser directly
-                        let stmts = script_parser::lower_script_statement_list(
-                            inner,
-                            file,
-                            diag,
-                        );
-                        stmts.into_iter().next().unwrap_or(Statement::ErrorNode {
-                            message: "empty component".to_string(),
-                            raw: String::new(),
-                            loc: loc2,
-                        })
+                        script_parser::lower_stmt_component_decl_pair(inner, file, diag)
                     }
                     _ => Statement::ErrorNode {
                         message: format!("unexpected component rule: {:?}", inner.as_rule()),

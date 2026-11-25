@@ -230,6 +230,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "STRUCTNEW" => "[]".to_string(),
         "STRUCTINSERT" => format!("{0}[{1}] = {2}", get(args, 0), get(args, 1), get(args, 2)),
         "STRUCTDELETE" => format!("unset({0}[{1}])", get(args, 0), get(args, 1)),
+        "STRUCTFIND" => format!("{0}[{1}]", get(args, 0), get(args, 1)),
         "STRUCTKEYEXISTS" | "STRUCTHASKEY" => format!("isset({0}[{1}])", get(args, 0), get(args, 1)),
         "STRUCTKEYLIST" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
@@ -249,7 +250,25 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
         "ISBOOLEAN" => format!("is_bool({}) /* CF boolean stub */", get(args, 0)),
         "ISSIMPLEVALUE" => format!("(!is_array({}) && !is_object({}))", get(args, 0), get(args, 0)),
-        "ISDEFINED" => format!("isset($${})", get(args, 0)),
+        "ISDEFINED" => {
+            let arg = get(args, 0);
+            let trimmed = arg.trim();
+            if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            {
+                let var_name = &trimmed[1..trimmed.len() - 1];
+                if var_name.contains('.') {
+                    let mut parts = var_name.split('.');
+                    let root = parts.next().unwrap_or("");
+                    let rest: String = parts.map(|p| format!("['{}']", p)).collect();
+                    format!("isset(${}{})", root, rest)
+                } else {
+                    format!("isset(${})", var_name)
+                }
+            } else {
+                format!("isset(${{{}}})", arg)
+            }
+        }
         "ISNULL" => format!("is_null({})", get(args, 0)),
         "ISOBJECT" => format!("is_object({})", get(args, 0)),
         "ISQUERY" => format!("is_array({}) /* IsQuery stub */", get(args, 0)),
@@ -277,6 +296,30 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
     };
 
     Some(result)
+}
+
+/// Returns true when `name` is a known CF built-in function that has no PHP mapping.
+pub fn is_known_unmapped_builtin(name: &str) -> bool {
+    matches!(
+        name.to_uppercase().as_str(),
+        "SPANEXCLUDING"
+            | "SPANINCLUDING"
+            | "GETTOKEN"
+            | "DAYOFWEEK"
+            | "DAYOFYEAR"
+            | "WEEKOFYEAR"
+            | "GETTIMEZONEINFO"
+            | "DATEPART"
+            | "LISTPREPEND"
+            | "LISTSETAT"
+            | "LISTDELETEAT"
+            | "LISTFINDNOCASE"
+            | "LISTCONTAINS"
+            | "LISTSORT"
+            | "LISTVALUECOUNT"
+            | "STRUCTFINDKEY"
+            | "STRUCTFINDVALUE"
+    )
 }
 
 /// Get the nth argument string, returning `"null"` if out of bounds.
