@@ -64,6 +64,25 @@ fn lower_script_statement(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCol
             // Lower known script-tag forms we can map; rest stay unsupported comments via ErrorNode
             lower_stmt_script_tag(inner, file, diag, l)
         }
+        Rule::cf_tag => crate::parser::tag_parser::lower_tag(inner, file, diag),
+        // Individual tag rules may surface when cf_tag is flattened by pest.
+        r if matches!(
+            r,
+            Rule::cf_function
+                | Rule::cf_set
+                | Rule::cf_if
+                | Rule::cf_try
+                | Rule::cf_throw
+                | Rule::cf_param
+                | Rule::cf_return
+                | Rule::cf_loop
+                | Rule::cf_switch
+                | Rule::cf_output
+                | Rule::cf_abort
+        ) =>
+        {
+            crate::parser::tag_parser::lower_tag(inner, file, diag)
+        }
         _ => Statement::ErrorNode {
             message: format!("Unknown script statement rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -660,11 +679,11 @@ fn lower_stmt_for_in(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     let var = children[0].as_str().to_string();
     let collection = lower_expr(children[1].clone(), file);
     let body = lower_script_block(children[2].clone(), file, diag);
+    // CF `for (k in collection)` binds keys for structs/arrays-as-structs.
     Statement::Loop {
-        kind: LoopKind::Array {
-            var,
-            index_var: None,
-            array: collection,
+        kind: LoopKind::Collection {
+            item: var,
+            collection,
         },
         body,
         loc: l,
@@ -805,7 +824,11 @@ fn coalesce_switch_cases(cases: Vec<SwitchCase>) -> Vec<SwitchCase> {
 // ─── return / break / continue ───────────────────────────────────────────────
 
 fn lower_stmt_return(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    let value = pair.into_inner().next().map(|e| lower_expr(e, file));
+    // `kw_return_a` (atomic) may surface as a child even though `kw_return` is silent.
+    let value = pair.into_inner().find_map(|p| match p.as_rule() {
+        Rule::kw_return_a | Rule::stmt_semi => None,
+        _ => Some(lower_expr(p, file)),
+    });
     Statement::Return { value, loc: l }
 }
 
@@ -865,7 +888,23 @@ fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
 }
 
 fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    let inner = pair.into_inner().next().unwrap();
+    // Skip atomic keyword tokens (`kw_throw_a`) that surface despite silent wrappers.
+    let inner = pair.into_inner().find(|p| {
+        !matches!(
+            p.as_rule(),
+            Rule::kw_throw_a | Rule::stmt_semi
+        )
+    });
+    let Some(inner) = inner else {
+        return Statement::Throw {
+            cf_type: "Application".to_string(),
+            message: None,
+            detail: None,
+            error_code: None,
+            extended_info: None,
+            loc: l,
+        };
+    };
     if inner.as_rule() == Rule::arg_list {
         let args = lower_arg_list(inner, file);
         let mut cf_type = "Application".to_string();
@@ -1191,12 +1230,16 @@ fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
     let required = get_attr(&attrs, "required")
         .map(|v| v.to_lowercase() == "true")
         .unwrap_or(false);
+    let min = get_attr_expr(&attrs, "min");
+    let max = get_attr_expr(&attrs, "max");
     Statement::Param {
         name,
         name_expr: None,
         type_hint,
         default,
         required,
+        min,
+        max,
         loc: l,
     }
 }
@@ -1215,6 +1258,8 @@ fn lower_stmt_property(pair: Pair<Rule>, file: &str, l: SourceLocation) -> State
         type_hint,
         default,
         required: false,
+        min: None,
+        max: None,
         loc: l,
     }
 }

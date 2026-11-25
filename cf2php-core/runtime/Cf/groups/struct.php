@@ -105,7 +105,9 @@ final class Access
         return $collection[self::key($collection, $cfKey)];
     }
 
-    public static function set(&$collection, $cfKey, $value): void
+    /** Mutate a CF collection. First arg is not by-ref so call sites may pass temporaries
+     *  (`child(x)[1]=…`); ArrayObject/Struct/Query are object handles. */
+    public static function set($collection, $cfKey, $value): void
     {
         if (self::isList($collection) && (\is_int($cfKey) || \is_float($cfKey) || (\is_string($cfKey) && \preg_match('/^[+-]?\d+$/', \trim((string) $cfKey))))) {
             $collection[self::key($collection, $cfKey)] = $value;
@@ -116,6 +118,29 @@ final class Access
             return;
         }
         $collection[self::key($collection, $cfKey)] = $value;
+    }
+
+    /** `q.col[row]` — query column cell, else property then list/struct get. */
+    public static function columnAt($object, string $name, $row)
+    {
+        if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($object)) {
+            return query_get_cell($object, $name, $row);
+        }
+        return self::get(self::property($object, $name), $row);
+    }
+
+    public static function setColumnAt($object, string $name, $row, $value): void
+    {
+        if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($object)) {
+            query_set_cell($object, $name, $value, $row);
+            return;
+        }
+        $col = self::property($object, $name);
+        self::set($col, $row, $value);
+        // Re-store when the column was a by-value array copy.
+        if (\is_array($col) && !($col instanceof \ArrayObject)) {
+            self::setProperty($object, $name, $col);
+        }
     }
 
     public static function property($object, string $name)
@@ -172,7 +197,7 @@ final class Access
         return null;
     }
 
-    public static function setProperty(&$object, string $name, $value): void
+    public static function setProperty($object, string $name, $value): void
     {
         if (\is_object($object) && !($object instanceof \ArrayObject) && !($object instanceof \stdClass)) {
             foreach (\get_object_vars($object) as $pk => $_) {

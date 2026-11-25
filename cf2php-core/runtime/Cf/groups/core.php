@@ -121,6 +121,62 @@ final class Value
         return (bool) $v;
     }
 
+    /** Strict boolean for typed CF arguments — rejects unrecognized text. */
+    public static function requireBool($v): bool
+    {
+        if (\is_bool($v)) {
+            return $v;
+        }
+        if (\is_int($v) || \is_float($v)) {
+            if ((float) $v == 0.0) {
+                return false;
+            }
+            if ((float) $v == 1.0) {
+                return true;
+            }
+            throw new ExpressionException('Value cannot be converted to a boolean');
+        }
+        if (\is_string($v)) {
+            $l = \strtolower(\trim($v));
+            if (\in_array($l, ['false', 'no', '0'], true)) {
+                return false;
+            }
+            if (\in_array($l, ['true', 'yes', '1'], true)) {
+                return true;
+            }
+            throw new ExpressionException('Value cannot be converted to a boolean');
+        }
+        throw new ExpressionException('Value cannot be converted to a boolean');
+    }
+
+    /** CF binary → PHP string of raw bytes (ArrayObject of bytes also accepted). */
+    public static function asBinary($v)
+    {
+        if (\is_string($v)) {
+            return $v;
+        }
+        if ($v instanceof \ArrayObject || \is_array($v)) {
+            $out = '';
+            foreach (self::toArray($v) as $b) {
+                $out .= \is_int($b) ? \chr($b & 0xff) : (string) $b;
+            }
+            return $out;
+        }
+        throw new ExpressionException('Value is not binary');
+    }
+
+    public static function isList($v): bool
+    {
+        if (\is_object($v) && \is_a($v, __NAMESPACE__ . '\\Struct', false)) {
+            return false;
+        }
+        if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($v)) {
+            return false;
+        }
+        $a = self::toArray($v);
+        return \is_array($a) && \array_is_list($a);
+    }
+
     public static function number($v)
     {
         if (\is_int($v) || \is_float($v)) {
@@ -585,4 +641,183 @@ function for_in($c)
         return \array_keys($c);
     }
     return $c;
+}
+
+/** Lowercase keys for `argumentCollection` named unpack (`MESSAGE` → `message`). */
+function arg_collection($bag): array
+{
+    $src = as_array($bag);
+    $out = [];
+    foreach ($src as $k => $v) {
+        $out[\is_string($k) ? \strtolower($k) : $k] = $v;
+    }
+    return $out;
+}
+
+/**
+ * Build CF `arguments` from a UDF `...$varargs` capture.
+ * Storage is name → value (and `"1"`,`"2"`,… for nameless extras). `arg_at` handles positions.
+ *
+ * @param list<string> $declared
+ * @param array<int|string,mixed> $varargs
+ */
+function args_bind(array $declared, array $varargs): \ArrayObject
+{
+    $bag = [];
+    $isList = $varargs === [] || \array_keys($varargs) === \range(0, \count($varargs) - 1);
+    if ($isList) {
+        foreach ($varargs as $i => $v) {
+            if (isset($declared[$i])) {
+                $bag[$declared[$i]] = $v;
+            } else {
+                $bag[(string) ($i + 1)] = $v;
+            }
+        }
+    } else {
+        $seen = [];
+        foreach ($varargs as $k => $v) {
+            if (\is_int($k) || (\is_string($k) && \ctype_digit((string) $k))) {
+                $i = (int) $k;
+                if (isset($declared[$i])) {
+                    $bag[$declared[$i]] = $v;
+                    $seen[$declared[$i]] = true;
+                } else {
+                    $bag[(string) ($i + 1)] = $v;
+                }
+            } else {
+                $lk = \strtolower((string) $k);
+                $bag[$lk] = $v;
+                $seen[$lk] = true;
+            }
+        }
+    }
+    return new \ArrayObject($bag);
+}
+
+/** Whether a named slot exists in an args_bind bag (null counts as present). */
+function arg_has($arguments, string $name): bool
+{
+    $name = \strtolower($name);
+    $args = as_array($arguments);
+    foreach ($args as $k => $_) {
+        if (\is_string($k) && \strcasecmp($k, $name) === 0) {
+            return true;
+        }
+    }
+    return \array_key_exists($name, $args);
+}
+
+/** CF 1-based `arguments[n]` or named `arguments[key]` against an args_bind bag. */
+function arg_at($arguments, $n)
+{
+    // Named / dynamic string key (not a pure digit index).
+    if (\is_string($n) && $n !== '' && !\preg_match('/^[+-]?\d+$/', \trim($n))) {
+        $want = \strtolower($n);
+        $args = as_array($arguments);
+        foreach ($args as $k => $v) {
+            if (\is_string($k) && \strcasecmp($k, $want) === 0) {
+                return $v;
+            }
+        }
+        return null;
+    }
+    $n = (int) $n;
+    if ($n < 1) {
+        throw new ExpressionException('Array index less than 1 is not valid');
+    }
+    $args = as_array($arguments);
+    $i = 0;
+    foreach ($args as $v) {
+        $i++;
+        if ($i === $n) {
+            return $v;
+        }
+    }
+    throw new ExpressionException('Array index out of range');
+}
+
+/** cfparam / argument type validation. */
+function param_assert_type($value, string $type): void
+{
+    $t = \strtolower(\trim($type));
+    if ($t === '' || $t === 'any') {
+        return;
+    }
+    $ok = true;
+    switch ($t) {
+        case 'string':
+            $ok = $value === null || \is_string($value) || \is_numeric($value) || \is_bool($value);
+            break;
+        case 'boolean':
+        case 'bool':
+            $ok = \is_bool($value)
+                || (\is_string($value) && \preg_match('/^(true|false|yes|no|0|1)$/i', \trim($value)))
+                || $value === 0 || $value === 1 || $value === '0' || $value === '1';
+            break;
+        case 'numeric':
+        case 'number':
+        case 'float':
+        case 'double':
+            $ok = \is_numeric($value);
+            break;
+        case 'integer':
+        case 'int':
+            $ok = \is_numeric($value) && (float) $value == (int) (float) $value;
+            break;
+        case 'array':
+            $ok = ($value instanceof \ArrayObject && !($value instanceof Struct) && \array_is_list($value->getArrayCopy()))
+                || (\is_array($value) && \array_is_list($value));
+            break;
+        case 'struct':
+            $ok = \function_exists(__NAMESPACE__.'\\is_structish') && is_structish($value);
+            break;
+        case 'query':
+            $ok = \function_exists(__NAMESPACE__.'\\is_query') && is_query($value);
+            break;
+        case 'date':
+            $ok = \function_exists(__NAMESPACE__.'\\is_date') && is_date($value);
+            break;
+        default:
+            $ok = true;
+    }
+    if (!$ok) {
+        throw new ExpressionException("Value is not of type {$type}");
+    }
+}
+
+/** Name (string key) of the n-th arguments entry (for l-values). */
+function arg_name_at($arguments, $n): string
+{
+    $n = (int) $n;
+    if ($n < 1) {
+        throw new ExpressionException('Array index less than 1 is not valid');
+    }
+    $i = 0;
+    foreach (as_array($arguments) as $k => $_) {
+        $i++;
+        if ($i === $n) {
+            return \is_string($k) ? $k : (string) $k;
+        }
+    }
+    throw new ExpressionException('Array index out of range');
+}
+
+/** CF invoke(callable|name, argumentCollection?). */
+function invoke($fn, $args = null)
+{
+    if (\is_string($fn) && \function_exists($fn)) {
+        $callable = $fn;
+    } elseif (\is_callable($fn)) {
+        $callable = $fn;
+    } else {
+        throw new ExpressionException('invoke: not a function');
+    }
+    if ($args === null) {
+        return $callable();
+    }
+    $bag = arg_collection($args);
+    if ($bag !== [] && \array_keys($bag) !== \range(0, \count($bag) - 1)) {
+        return $callable(...$bag);
+    }
+    return $callable(...\array_values($bag));
 }

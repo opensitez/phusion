@@ -66,9 +66,11 @@ expr_mul     =  { expr_unary ~ (mul_op ~ expr_unary)* }
 expr_unary   =  { (inc_dec_op ~ expr_unary) | (sign_op ~ expr_unary) | expr_power }
 expr_power   =  { expr_postfix ~ ("^" ~ expr_unary)? }
 expr_postfix =  { expr_primary ~ postfix_op* }
-postfix_op   =  { safe_method_call | safe_field_access | method_call | subscript | field_access | postfix_inc_dec }
+postfix_op   =  { safe_method_call | safe_field_access | method_call | call_args | subscript | field_access | postfix_inc_dec }
 subscript    =  { "[" ~ expression ~ "]" }
 method_call  =  { "." ~ identifier ~ "(" ~ arg_list ~ ")" }
+// Invoke a value: `a[1]()`, `make()()`, `returned("later")` after non-identifier primary.
+call_args    =  { "(" ~ arg_list ~ ")" }
 field_access =  { "." ~ identifier }
 safe_method_call  = { "?." ~ identifier ~ "(" ~ arg_list ~ ")" }
 safe_field_access = { "?." ~ identifier }
@@ -91,7 +93,8 @@ kw_required   = _{ kw_required_a }
 kw_function   = _{ kw_function_a }
 kw_component  = _{ kw_component_a }
 
-function_call  = { identifier ~ "(" ~ arg_list ~ ")" }
+// Exclude `function(...)` so anon_function / statement decls keep the keyword.
+function_call  = { !kw_function ~ identifier ~ "(" ~ arg_list ~ ")" }
 // Lucee inline/anonymous component: `new component [attrs] { ... }`
 // Must be distinct from `new Foo(...)` (requires parens).
 // Word-boundary on `component` so `new components.X()` is not swallowed.
@@ -113,9 +116,12 @@ struct_literal = { "{" ~ (struct_entry ~ ("," ~ struct_entry)* ~ ","?)? ~ "}" }
 ordered_struct_empty   = { "[" ~ ":" ~ "]" }
 ordered_struct_literal = { "[" ~ struct_entry ~ ("," ~ struct_entry)* ~ ","? ~ "]" }
 
-expr_primary = { literal | ordered_struct_empty | ordered_struct_literal | array_literal
-               | struct_literal | anon_function | arrow_function
-               | inline_component_expression | new_expression | function_call | variable
+// anon/new/call before literal so `yes()`/`no()` are calls (not bool+invoke) and
+// `function(...){...}` stays an anonymous function.
+expr_primary = { anon_function | arrow_function
+               | inline_component_expression | new_expression | function_call
+               | literal | ordered_struct_empty | ordered_struct_literal | array_literal
+               | struct_literal | variable
                | "(" ~ expression ~ ")" }
 
 // ─── Section 3: HTML & Interpolation ─────────────────────────────────────────
@@ -433,6 +439,8 @@ script_statement = { !kw_case ~ !kw_default ~ !kw_else ~ !kw_catch ~ !kw_finally
                    | stmt_throw | stmt_rethrow | stmt_param | stmt_property | stmt_include
                    | stmt_import | stmt_abort | stmt_exit
                    | stmt_script_tag
+                   // Tag-form CF inside <cfscript> (Adobe/Lucee allow <cffunction> etc.)
+                   | cf_tag
                    | stmt_var | stmt_inc_dec | stmt_compound_set | stmt_set | stmt_expr) }
 
 // Atomic so whitespace cannot appear before the word-boundary check (`case 1` vs `case1`).
@@ -474,16 +482,29 @@ switch_section = { switch_case | switch_default }
 switch_case    = { kw_case ~ expression ~ ":" ~ script_statement* }
 switch_default = { kw_default ~ ":" ~ script_statement* }
 
-stmt_return   = { ^"return" ~ expression? ~ stmt_semi }
-stmt_break    = { ^"break" ~ stmt_semi }
-stmt_continue = { ^"continue" ~ stmt_semi }
+kw_return_a   = @{ ^"return" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_break_a    = @{ ^"break" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_continue_a = @{ ^"continue" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_throw_a    = @{ ^"throw" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_rethrow_a  = @{ ^"rethrow" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_try_a      = @{ ^"try" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_return     = _{ kw_return_a }
+kw_break      = _{ kw_break_a }
+kw_continue   = _{ kw_continue_a }
+kw_throw      = _{ kw_throw_a }
+kw_rethrow    = _{ kw_rethrow_a }
+kw_try        = _{ kw_try_a }
 
-stmt_try     = { ^"try" ~ script_block
+stmt_return   = { kw_return ~ expression? ~ stmt_semi }
+stmt_break    = { kw_break ~ stmt_semi }
+stmt_continue = { kw_continue ~ stmt_semi }
+
+stmt_try     = { kw_try ~ script_block
                  ~ (kw_catch ~ "(" ~ (catch_type_script ~ identifier | identifier) ~ ")" ~ script_block)*
                  ~ (kw_finally ~ script_block)? }
 catch_type_script = { (identifier ~ ".")* ~ identifier }
-stmt_throw   = { ^"throw" ~ (("(" ~ arg_list ~ ")") | expression)? ~ stmt_semi }
-stmt_rethrow = { ^"rethrow" ~ stmt_semi }
+stmt_throw   = { kw_throw ~ (("(" ~ arg_list ~ ")") | expression)? ~ stmt_semi }
+stmt_rethrow = { kw_rethrow ~ stmt_semi }
 
 fn_access_mod = @{ (^"public" | ^"private" | ^"protected" | ^"remote" | ^"package"
                   | ^"static" | ^"final" | ^"abstract" | ^"async")

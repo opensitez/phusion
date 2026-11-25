@@ -2,22 +2,58 @@
 /** Cf runtime group: query — source of truth; embedded into cf2php. */
 namespace Cf;
 
-function query_colkey($q, $col) { $want = \strtolower((string)$col); foreach ($q['columns'] as $c) { if (\strtolower($c) === $want) return \strtolower($c); } return $want; }
+/** Object-backed query so mutations reach the caller (CF pass-by-reference). */
+if (!\class_exists(__NAMESPACE__.'\\Query', false)) {
+    class Query extends \ArrayObject
+    {
+        public function __construct($input = [])
+        {
+            parent::__construct($input, 0, 'ArrayIterator');
+        }
+    }
+}
+
+function query_wrap(array $q): Query
+{
+    if (!isset($q['query'])) {
+        $q['query'] = true;
+    }
+    if (!isset($q['currentrow'])) {
+        $q['currentrow'] = 1;
+    }
+    return new Query($q);
+}
+
+function query_data_get($q): array
+{
+    if ($q instanceof Query || $q instanceof \ArrayObject) {
+        $d = $q['data'] ?? [];
+        return \is_array($d) ? $d : as_array($d);
+    }
+    return \is_array($q['data'] ?? null) ? $q['data'] : [];
+}
+
+function query_data_set($q, array $data): void
+{
+    $q['data'] = $data;
+}
+
+function query_colkey($q, $col) { $want = \strtolower((string)$col); foreach (($q['columns'] ?? []) as $c) { if (\strtolower($c) === $want) return \strtolower($c); } return $want; }
 function query_coerce($type, $val) { if ($val === null) return null; $t = \strtolower((string)$type); if ($t === 'integer' || $t === 'int' || $t === 'bigint' || $t === 'smallint' || $t === 'tinyint') { if (\is_numeric($val)) return (int)$val; return $val; } if ($t === 'double' || $t === 'float' || $t === 'decimal' || $t === 'numeric') { if (\is_numeric($val)) return 0 + $val; return $val; } if ($t === 'bit' || $t === 'boolean' || $t === 'bool') return to_bool($val); return $val; }
 function query_row_get($row, $col) { $want = \strtolower((string)$col); foreach ($row as $k => $v) { if (\is_string($k) && \strcasecmp($k, $want) === 0) return $v; } return null; }
-function query_new($cols, $types = null, $data = null) { if (\is_string($cols)) { $cols = \preg_split('/\s*,\s*/', \trim($cols)); } $columns = []; foreach ((array)$cols as $c) { $c = \trim((string)$c); if ($c !== '') $columns[] = $c; } $typeMap = []; if (\is_string($types) && $types !== '') { $tl = \preg_split('/\s*,\s*/', \trim($types)); foreach ($columns as $i => $c) { $typeMap[\strtolower($c)] = isset($tl[$i]) ? \strtolower(\trim($tl[$i])) : 'varchar'; } } elseif (\is_array($types) || $types instanceof \ArrayObject) { $data = $types; $types = null; } $q = ['query'=>true,'columns'=>$columns,'types'=>$typeMap,'data'=>[]]; if ($data !== null) { foreach (as_array($data) as $src) { $row = []; foreach ($columns as $c) { $k = \strtolower($c); $v = query_row_get(as_array($src), $c); if (isset($typeMap[$k])) $v = query_coerce($typeMap[$k], $v); $row[$k] = $v; } $q['data'][] = $row; } } return $q; }
-function query_add_row(&$q, $count = 1) { $count = \max(1, (int)$count); for ($i = 0; $i < $count; $i++) { $row = []; foreach ($q['columns'] as $c) { $row[\strtolower($c)] = null; } $q['data'][] = $row; } return \count($q['data']); }
-function query_set_cell(&$q, $col, $val, $row = 1) { $col = query_colkey($q, $col); $i = ((int)$row) - 1; if ($i < 0 || $i >= \count($q['data'])) throw new ExpressionException('querySetCell row out of range'); if (!empty($q['types'][$col])) $val = query_coerce($q['types'][$col], $val); $q['data'][$i][$col] = $val; return true; }
-function query_get_cell($q, $col, $row = 1) { $col = query_colkey($q, $col); $i = ((int)$row) - 1; return $q['data'][$i][$col] ?? null; }
-function query_record_count($q) { return isset($q['data']) ? \count($q['data']) : 0; }
+function query_new($cols, $types = null, $data = null) { if (\is_string($cols)) { $cols = \preg_split('/\s*,\s*/', \trim($cols)); } $columns = []; foreach ((array)$cols as $c) { $c = \trim((string)$c); if ($c !== '') $columns[] = $c; } $typeMap = []; if (\is_string($types) && $types !== '') { $tl = \preg_split('/\s*,\s*/', \trim($types)); foreach ($columns as $i => $c) { $typeMap[\strtolower($c)] = isset($tl[$i]) ? \strtolower(\trim($tl[$i])) : 'varchar'; } } elseif (\is_array($types) || $types instanceof \ArrayObject) { $data = $types; $types = null; } $rows = []; if ($data !== null) { foreach (as_array($data) as $src) { $row = []; foreach ($columns as $c) { $k = \strtolower($c); $v = query_row_get(as_array($src), $c); if (isset($typeMap[$k])) $v = query_coerce($typeMap[$k], $v); $row[$k] = $v; } $rows[] = $row; } } return query_wrap(['query'=>true,'columns'=>$columns,'types'=>$typeMap,'data'=>$rows,'currentrow'=>1]); }
+function query_add_row($q, $count = 1) { if ($count === null || $count === '') { $count = 1; } $count = \max(1, (int)$count); $data = query_data_get($q); $cols = $q['columns'] ?? []; for ($i = 0; $i < $count; $i++) { $row = []; foreach ($cols as $c) { $row[\strtolower($c)] = null; } $data[] = $row; } query_data_set($q, $data); return \count($data); }
+function query_set_cell($q, $col, $val, $row = 1) { $col = query_colkey($q, $col); $i = ((int)$row) - 1; $data = query_data_get($q); if ($i < 0 || $i >= \count($data)) throw new ExpressionException('querySetCell row out of range'); if (!empty($q['types'][$col])) $val = query_coerce($q['types'][$col], $val); $data[$i][$col] = $val; query_data_set($q, $data); return true; }
+function query_get_cell($q, $col, $row = 1) { $col = query_colkey($q, $col); $i = ((int)$row) - 1; $data = query_data_get($q); return $data[$i][$col] ?? null; }
+function query_record_count($q) { return \count(query_data_get($q)); }
 function query_column_list($q) { return \implode(',', $q['columns'] ?? []); }
 function query_column_exists($q, $col) { $want = \strtolower((string)$col); foreach (($q['columns'] ?? []) as $c) { if (\strtolower($c) === $want) return true; } return false; }
-function query_add_column(&$q, $name, $typeOrData = null, $data = null) { $name = \trim((string)$name); if ($name === '') return false; if ($data === null && (\is_array($typeOrData) || $typeOrData instanceof \ArrayObject)) { $data = $typeOrData; $type = null; } else { $type = $typeOrData; } if ($data === null) $data = []; $data = \array_values(as_array($data)); if (!query_column_exists($q, $name)) { $q['columns'][] = $name; } $key = \strtolower($name); if ($type !== null && $type !== '') $q['types'][$key] = \strtolower((string)$type); $n = \count($q['data']); $m = \count($data); if ($m > $n) { for ($i = $n; $i < $m; $i++) { $row = []; foreach ($q['columns'] as $c) { $row[\strtolower($c)] = null; } $q['data'][] = $row; } $n = $m; } for ($i = 0; $i < $n; $i++) { $v = \array_key_exists($i, $data) ? $data[$i] : null; if (!empty($q['types'][$key])) $v = query_coerce($q['types'][$key], $v); $q['data'][$i][$key] = $v; } return true; }
-function query_delete_row(&$q, $row) { $i = ((int)$row) - 1; if ($i < 0 || $i >= \count($q['data'])) throw new ExpressionException('queryDeleteRow row out of range'); \array_splice($q['data'], $i, 1); return true; }
-function query_clear(&$q) { $q['data'] = []; return true; }
-function query_column_data($q, $col) { $col = query_colkey($q, $col); $out = []; foreach ($q['data'] as $row) { $out[] = $row[$col] ?? null; } return new \ArrayObject($out); }
-function is_query($q) { return \is_array($q) && !empty($q['query']); }
-function query_from_rows($rows) { $rows = \array_values(as_array($rows)); if (!$rows) return ['query'=>true,'columns'=>[],'types'=>[],'data'=>[],'currentrow'=>0]; $columns = []; foreach (\array_keys($rows[0]) as $c) { $columns[] = (string)$c; } $data = []; foreach ($rows as $src) { $row = []; foreach ($columns as $c) { $row[\strtolower($c)] = $src[$c] ?? null; } $data[] = $row; } return ['query'=>true,'columns'=>$columns,'types'=>[],'data'=>$data,'currentrow'=>0]; }
+function query_add_column($q, $name, $typeOrData = null, $data = null) { $name = \trim((string)$name); if ($name === '') return false; if ($data === null && (\is_array($typeOrData) || $typeOrData instanceof \ArrayObject)) { $data = $typeOrData; $type = null; } else { $type = $typeOrData; } if ($data === null) $data = []; $data = \array_values(as_array($data)); $cols = $q['columns'] ?? []; if (!query_column_exists($q, $name)) { $cols[] = $name; $q['columns'] = $cols; } $key = \strtolower($name); $types = $q['types'] ?? []; if ($type !== null && $type !== '') { $types[$key] = \strtolower((string)$type); $q['types'] = $types; } $rows = query_data_get($q); $n = \count($rows); $m = \count($data); if ($m > $n) { for ($i = $n; $i < $m; $i++) { $row = []; foreach ($cols as $c) { $row[\strtolower($c)] = null; } $rows[] = $row; } $n = $m; } for ($i = 0; $i < $n; $i++) { $v = \array_key_exists($i, $data) ? $data[$i] : null; if (!empty($types[$key])) $v = query_coerce($types[$key], $v); $rows[$i][$key] = $v; } query_data_set($q, $rows); return true; }
+function query_delete_row($q, $row) { $i = ((int)$row) - 1; $data = query_data_get($q); if ($i < 0 || $i >= \count($data)) throw new ExpressionException('queryDeleteRow row out of range'); \array_splice($data, $i, 1); query_data_set($q, $data); return true; }
+function query_clear($q) { query_data_set($q, []); return true; }
+function query_column_data($q, $col) { $col = query_colkey($q, $col); $out = []; foreach (query_data_get($q) as $row) { $out[] = $row[$col] ?? null; } return new \ArrayObject($out); }
+function is_query($q) { if ($q instanceof Query) return true; if ($q instanceof \ArrayObject) { $a = $q->getArrayCopy(); return !empty($a['query']); } return \is_array($q) && !empty($q['query']); }
+function query_from_rows($rows) { $rows = \array_values(as_array($rows)); if (!$rows) return query_wrap(['query'=>true,'columns'=>[],'types'=>[],'data'=>[],'currentrow'=>1]); $columns = []; foreach (\array_keys($rows[0]) as $c) { $columns[] = (string)$c; } $data = []; foreach ($rows as $src) { $row = []; foreach ($columns as $c) { $row[\strtolower($c)] = $src[$c] ?? null; } $data[] = $row; } return query_wrap(['query'=>true,'columns'=>$columns,'types'=>[],'data'=>$data,'currentrow'=>1]); }
 function query_cache_dir() { $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : sys_get_temp_dir()); $dir = \rtrim((string)$root, "/\\") . DIRECTORY_SEPARATOR . '.cf2php' . DIRECTORY_SEPARATOR . 'qcache'; if (!\is_dir($dir)) { @\mkdir($dir, 0777, true); } return $dir; }
 function query_cache_key($sql, $params, $opts = []) { $opts = as_array($opts); $id = map_get($opts, ['cacheID', 'cacheId', 'cacheid'], null); if ($id !== null && $id !== '') return 'id_' . md5((string)$id); return 'q_' . md5((string)$sql . "\0" . \serialize($params)); }
 function query_cache_get($key, $cachedWithin, $cachedAfter) { $path = query_cache_dir() . DIRECTORY_SEPARATOR . $key . '.cache'; if (!\is_file($path)) return null; $raw = @file_get_contents($path); if ($raw === false || $raw === '') return null; $entry = @\unserialize($raw); if (!\is_array($entry) || !isset($entry['q'], $entry['meta'], $entry['stored_at'])) return null; $stored = (float)$entry['stored_at']; if ($cachedAfter !== null && $cachedAfter !== '') { $afterTs = \is_numeric($cachedAfter) ? (float)$cachedAfter : (float)strtotime((string)$cachedAfter); if ($afterTs > 0 && $stored < $afterTs) return null; } if ($cachedWithin !== null && $cachedWithin !== '') { $ttl = \is_numeric($cachedWithin) ? (float)$cachedWithin : (float)strtotime((string)$cachedWithin, 0); if ($ttl > 0 && (\microtime(true) - $stored) > $ttl) return null; } $meta = $entry['meta']; $meta['cached'] = true; $meta['executiontime'] = 0; return ['q'=>$entry['q'], 'meta'=>$meta]; }

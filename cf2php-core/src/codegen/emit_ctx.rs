@@ -1,16 +1,35 @@
 //! Scoped codegen flags (e.g. emitting inside a CFC class body) and Cf group usage.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 thread_local! {
     static IN_CLASS: Cell<bool> = const { Cell::new(false) };
+    static IN_FUNCTION: Cell<u32> = const { Cell::new(0) };
     static LOOP_TMP: Cell<u32> = const { Cell::new(0) };
     static CF_GROUPS: RefCell<BTreeSet<&'static str>> = RefCell::new(BTreeSet::new());
     static APP_ROOT: RefCell<Option<PathBuf>> = RefCell::new(None);
     static CURRENT_OUTPUT: RefCell<Option<PathBuf>> = RefCell::new(None);
+    /// CF UDF name (lowercase) → PHP function name (may be renamed to avoid PHP builtins).
+    static UDFS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
 }
+
+/// PHP function names that cannot be redeclared — UDFs with these names are renamed.
+const PHP_FN_CONFLICTS: &[&str] = &[
+    "count", "next", "each", "key", "current", "reset", "end", "prev", "pos", "sizeof",
+    "list", "sort", "compact", "extract", "array", "unset", "isset", "empty", "eval",
+    "print", "printf", "sprintf", "die", "exit", "include", "require", "echo",
+    "length", "range", "mail", "header", "time", "date", "round", "ceil", "floor",
+    "abs", "min", "max", "sqrt", "log", "exp", "sin", "cos", "tan", "pow", "rand",
+    "trim", "ltrim", "rtrim", "strlen", "substr", "strpos", "strstr", "str_replace",
+    "explode", "implode", "join", "chr", "ord", "number_format", "is_array", "is_string",
+    "is_numeric", "is_bool", "is_object", "is_null", "intval", "floatval", "strval",
+    "define", "defined", "constant", "func_num_args", "func_get_args", "call_user_func",
+    "pack", "unpack", "link", "symlink", "readlink", "tmpdir", "tempnam", "tmpfile",
+    "fclose", "fopen", "fread", "fwrite", "fgets", "file", "copy", "rename", "unlink",
+    "mkdir", "rmdir", "chdir", "getcwd", "sleep", "usleep", "microtime", "gettimeofday",
+];
 
 /// Run `f` with `in_class` set for the duration of the call.
 pub fn with_in_class<R>(in_class: bool, f: impl FnOnce() -> R) -> R {
@@ -26,6 +45,21 @@ pub fn in_class() -> bool {
     IN_CLASS.with(|c| c.get())
 }
 
+/// Nesting depth of FunctionDecl emit (page UDFs and nested script functions).
+pub fn with_in_function<R>(f: impl FnOnce() -> R) -> R {
+    IN_FUNCTION.with(|c| {
+        let prev = c.get();
+        c.set(prev + 1);
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
+pub fn in_function() -> bool {
+    IN_FUNCTION.with(|c| c.get() > 0)
+}
+
 /// Unique temp name for nested cfloop/for bindings (avoids shared shared loop binders).
 pub fn next_loop_tmp(prefix: &str) -> String {
     LOOP_TMP.with(|c| {
@@ -38,6 +72,32 @@ pub fn next_loop_tmp(prefix: &str) -> String {
 /// Clear Cf group usage for the current generate() pass.
 pub fn cf_usage_reset() {
     CF_GROUPS.with(|g| g.borrow_mut().clear());
+    UDFS.with(|u| u.borrow_mut().clear());
+}
+
+/// Register a page/component UDF; returns the PHP function name to emit.
+pub fn register_udf(cf_name: &str) -> String {
+    let key = cf_name.to_lowercase();
+    let php = if PHP_FN_CONFLICTS.contains(&key.as_str()) {
+        format!("cf_udf_{}", key)
+    } else {
+        // Keep original spelling for readability when safe; PHP function names are case-insensitive.
+        cf_name.to_string()
+    };
+    UDFS.with(|u| {
+        u.borrow_mut().insert(key, php.clone());
+    });
+    php
+}
+
+/// PHP name for a declared UDF, if any.
+pub fn lookup_udf(cf_name: &str) -> Option<String> {
+    let key = cf_name.to_lowercase();
+    UDFS.with(|u| u.borrow().get(&key).cloned())
+}
+
+pub fn is_udf(cf_name: &str) -> bool {
+    lookup_udf(cf_name).is_some()
 }
 
 /// Set app root for the current generate() pass (used for `App\` namespaces).

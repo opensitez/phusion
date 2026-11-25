@@ -302,7 +302,7 @@ fn lower_power(pair: Pair<Rule>, file: &str) -> Expression {
 // ─── Postfix chain (left-fold) ────────────────────────────────────────────────
 
 fn lower_postfix(pair: Pair<Rule>, file: &str) -> Expression {
-    let l = loc(&pair, file);
+    let _l = loc(&pair, file);
     let mut children: Vec<Pair<Rule>> = pair.into_inner().collect();
     let mut result = lower_expr(children.remove(0), file);
 
@@ -312,6 +312,16 @@ fn lower_postfix(pair: Pair<Rule>, file: &str) -> Expression {
             Rule::postfix_op => {
                 let inner = op.into_inner().next().unwrap();
                 result = apply_postfix(result, inner, file, op_loc);
+            }
+            // When `postfix_op` is flattened by pest, the concrete op appears directly.
+            Rule::subscript
+            | Rule::field_access
+            | Rule::method_call
+            | Rule::call_args
+            | Rule::safe_field_access
+            | Rule::safe_method_call
+            | Rule::postfix_inc_dec => {
+                result = apply_postfix(result, op, file, op_loc);
             }
             _ => {}
         }
@@ -345,6 +355,15 @@ fn apply_postfix(base: Expression, op: Pair<Rule>, file: &str, l: SourceLocation
             Expression::MethodCall {
                 object: Box::new(base),
                 method,
+                args,
+                loc: l,
+            }
+        }
+        Rule::call_args => {
+            let args_pair = op.into_inner().next().unwrap();
+            let args = lower_arg_list(args_pair, file);
+            Expression::Invoke {
+                callee: Box::new(base),
                 args,
                 loc: l,
             }

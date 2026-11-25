@@ -48,15 +48,28 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                                         None | Some("") | Some("variables") | Some("local")
                                     )
                                 {
-                                    let rlower = rhs_name.to_lowercase();
-                                    w.writeln(&format!("${} = ${};", lower, rlower), Some(loc));
-                                    w.writeln(
-                                        &format!(
-                                            "if (is_array(${0}) || is_object(${0})) {{ ${1} = &${0}; }}",
-                                            rlower, lower
-                                        ),
-                                        None,
-                                    );
+                                    if let Some(php_name) = emit_ctx::lookup_udf(rhs_name) {
+                                        // `action = greet` — bind a callable, not an undefined $greet.
+                                        w.writeln(
+                                            &format!(
+                                                "${} = \\Closure::fromCallable('{}');",
+                                                lower, php_name
+                                            ),
+                                            Some(loc),
+                                        );
+                                    } else {
+                                        let rlower = rhs_name.to_lowercase();
+                                        w.writeln(&format!("${} = ${};", lower, rlower), Some(loc));
+                                        // Arrays/structs are reference-like; Closures must stay by-value
+                                        // so `old=f; f=new` does not alias.
+                                        w.writeln(
+                                            &format!(
+                                                "if ((is_array(${0}) || (is_object(${0}) && !(${0} instanceof \\Closure) && !is_callable(${0}))) ) {{ ${1} = &${0}; }}",
+                                                rlower, lower
+                                            ),
+                                            None,
+                                        );
+                                    }
                                 } else {
                                     w.writeln(&format!("${} = {};", lower, v), Some(loc));
                                 }
@@ -130,12 +143,85 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     emit_path_assignment(target, &v, w, file, diag, loc);
                 }
                 Expression::Subscript { base, index, .. } => {
-                    let b = expr_gen::emit_expr(base, file, diag);
-                    if expr_gen::fold_cf_list_index(index).is_some() {
-                        let slot = expr_gen::emit_index_lvalue(&b, index, file, diag);
-                        w.writeln(&format!("{} = {};", slot, v), Some(loc));
+                    // `q.col[row] = v` via FieldAccess base.
+                    if let Expression::FieldAccess { object, field, .. } = base.as_ref() {
+                        let obj = expr_gen::emit_expr(object, file, diag);
+                        let row = if let Some(zero) = expr_gen::fold_cf_list_index(index) {
+                            (zero + 1).to_string()
+                        } else {
+                            expr_gen::emit_expr(index, file, diag)
+                        };
+                        w.writeln(
+                            &format!(
+                                "\\Cf\\Access::setColumnAt({}, '{}', {}, {});",
+                                obj,
+                                field.replace('\\', "\\\\").replace('\'', "\\'"),
+                                row,
+                                v
+                            ),
+                            Some(loc),
+                        );
+                    } else if let Expression::Variable {
+                        scope,
+                        name,
+                        path,
+                        loc: vloc,
+                    } = base.as_ref()
+                    {
+                        if let Some(PathSegment::Field(f)) = path.last() {
+                            let obj = if path.len() == 1 {
+                                let scope_str = scope.as_deref().unwrap_or("");
+                                crate::codegen::scope_map::map_scope(
+                                    scope_str,
+                                    name,
+                                    file,
+                                    vloc.start_line,
+                                    vloc.start_col,
+                                    diag,
+                                )
+                            } else {
+                                expr_gen::emit_expr(
+                                    &Expression::Variable {
+                                        scope: scope.clone(),
+                                        name: name.clone(),
+                                        path: path[..path.len() - 1].to_vec(),
+                                        loc: vloc.clone(),
+                                    },
+                                    file,
+                                    diag,
+                                )
+                            };
+                            let row = if let Some(zero) = expr_gen::fold_cf_list_index(index) {
+                                (zero + 1).to_string()
+                            } else {
+                                expr_gen::emit_expr(index, file, diag)
+                            };
+                            w.writeln(
+                                &format!(
+                                    "\\Cf\\Access::setColumnAt({}, '{}', {}, {});",
+                                    obj,
+                                    f.replace('\\', "\\\\").replace('\'', "\\'"),
+                                    row,
+                                    v
+                                ),
+                                Some(loc),
+                            );
+                        } else {
+                            let b = expr_gen::emit_expr(base, file, diag);
+                            let i = expr_gen::emit_expr(index, file, diag);
+                            w.writeln(
+                                &format!("\\Cf\\Access::set({}, {}, {});", b, i, v),
+                                Some(loc),
+                            );
+                        }
                     } else {
-                        let i = expr_gen::emit_expr(index, file, diag);
+                        // FunctionCall/Invoke/etc. cannot be PHP write slots — use Access::set.
+                        let b = expr_gen::emit_expr(base, file, diag);
+                        let i = if let Some(zero) = expr_gen::fold_cf_list_index(index) {
+                            (zero + 1).to_string()
+                        } else {
+                            expr_gen::emit_expr(index, file, diag)
+                        };
                         w.writeln(
                             &format!("\\Cf\\Access::set({}, {}, {});", b, i, v),
                             Some(loc),
@@ -165,82 +251,17 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         Statement::Param {
             name,
             name_expr,
+            type_hint,
             default,
             required,
+            min,
+            max,
             loc,
-            ..
         } => {
-            let dv = default
-                .as_ref()
-                .map(|d| expr_gen::emit_expr(d, file, diag))
-                .unwrap_or_else(|| "null".to_string());
-            if let Some(ne) = name_expr {
-                // Dynamic name: name="#targetName#"
-                let ne_php = expr_gen::emit_expr(ne, file, diag);
-                w.writeln(&format!("$param = strtolower((string){});", ne_php), Some(loc));
-                if *required {
-                    w.writeln(
-                        "if (!isset($GLOBALS['variables'][$param]) && !isset(${$param})) { throw new \\InvalidArgumentException('Parameter is required.'); }",
-                        None,
-                    );
-                } else {
-                    w.writeln(
-                        &format!(
-                            "if (!isset($GLOBALS['variables'][$param]) && !isset(${{$param}})) {{ $GLOBALS['variables'][$param] = {}; ${{$param}} = &$GLOBALS['variables'][$param]; }}",
-                            dv
-                        ),
-                        None,
-                    );
-                }
-            } else if let Some((scope, var)) = name.split_once('.') {
-                // Explicit scope: name="variables.explicitParam"
-                let var = var.to_lowercase();
-                let target = crate::codegen::scope_map::map_scope(
-                    scope,
-                    &var,
-                    file,
-                    loc.start_line,
-                    loc.start_col,
-                    diag,
-                );
-                if *required {
-                    w.writeln(
-                        &format!(
-                            "if (!isset({0})) {{ throw new \\InvalidArgumentException('Parameter {1} is required.'); }}",
-                            target, var
-                        ),
-                        Some(loc),
-                    );
-                } else {
-                    w.writeln(
-                        &format!("if (!isset({0})) {{ {0} = {1}; }}", target, dv),
-                        Some(loc),
-                    );
-                }
-                if scope.eq_ignore_ascii_case("variables") {
-                    w.writeln(
-                        &format!("${0} = &{1};", var, target),
-                        None,
-                    );
-                }
-            } else {
-                let pname = name.to_lowercase();
-                if *required {
-                    w.writeln(
-                        &format!("if (!isset(${0})) {{ throw new \\InvalidArgumentException('Parameter {0} is required.'); }}", pname),
-                        Some(loc),
-                    );
-                } else if default.is_some() {
-                    w.writeln(
-                        &format!("if (!isset(${0})) {{ ${0} = {1}; }}", pname, dv),
-                        Some(loc),
-                    );
-                }
-                w.writeln(
-                    &format!("$GLOBALS['variables']['{0}'] = &${0};", pname),
-                    None,
-                );
-            }
+            emit_cfparam(
+                w, file, diag, loc, name, name_expr.as_ref(), type_hint.as_deref(),
+                default.as_ref(), *required, min.as_ref(), max.as_ref(),
+            );
         }
 
         Statement::Output { body, loc } => {
@@ -324,7 +345,20 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         }
 
         Statement::FunctionDecl { name, access, return_type, output, args, body, loc, .. } => {
-            let params = emit_param_list(args, file, diag);
+            let nested = !in_class && emit_ctx::in_function();
+            let php_name = if in_class {
+                name.clone()
+            } else if nested {
+                name.to_lowercase()
+            } else {
+                emit_ctx::register_udf(name)
+            };
+            let declared: Vec<String> = args.iter().map(|a| a.name.to_lowercase()).collect();
+            let declared_list = declared
+                .iter()
+                .map(|n| format!("'{}'", n))
+                .collect::<Vec<_>>()
+                .join(", ");
             let ret = return_type
                 .as_deref()
                 .and_then(|r| {
@@ -336,6 +370,8 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     }
                 })
                 .unwrap_or_default();
+            // Variadic capture so extra positional/named args land in `arguments`.
+            let sig = format!("...$__cf_args");
             if in_class {
                 let vis = match access {
                     AccessModifier::Public | AccessModifier::Remote => "public",
@@ -343,33 +379,108 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     AccessModifier::Protected => "protected",
                 };
                 let remote_comment = if *access == AccessModifier::Remote { " /* @remote */" } else { "" };
-                w.writeln(&format!("{}{} function {}({}){} {{", vis, remote_comment, name, params, ret), Some(loc));
+                w.writeln(&format!("{}{} function {}({}){} {{", vis, remote_comment, php_name, sig, ret), Some(loc));
+            } else if nested {
+                // Nested script functions → closures so enclosing locals are captured.
+                let use_clause = expr_gen::closure_use_clause(body, &declared);
+                w.writeln(
+                    &format!(
+                        "${0} = function({1}){2}{3} {{",
+                        php_name, sig, use_clause, ret
+                    ),
+                    Some(loc),
+                );
             } else {
-                w.writeln(&format!("function {}({}){} {{", name, params, ret), Some(loc));
+                w.writeln(&format!("function {}({}){} {{", php_name, sig, ret), Some(loc));
             }
             w.indent();
-            // Build CF `arguments` / `local` scopes; coerce/validate typed params.
-            w.writeln("$arguments = [];", None);
             w.writeln("$local = [];", None);
+            w.writeln(
+                &format!(
+                    "$arguments = \\Cf\\args_bind([{}], $__cf_args);",
+                    declared_list
+                ),
+                None,
+            );
+            // Defaults / required / omitted-optional, then bind locals.
             for a in args {
                 let pname = a.name.to_lowercase();
+                if let Some(d) = &a.default {
+                    let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
+                    w.writeln(
+                        &format!(
+                            "if (!\\Cf\\arg_has($arguments, '{0}')) {{ $arguments['{0}'] = {1}; }}",
+                            pname, dv
+                        ),
+                        None,
+                    );
+                } else if a.required {
+                    w.writeln(
+                        &format!(
+                            "if (!\\Cf\\arg_has($arguments, '{0}')) {{ throw new \\Cf\\ExpressionException('Missing required argument: {0}'); }}",
+                            pname
+                        ),
+                        None,
+                    );
+                }
+                // Omitted optional (no default) stays absent from arguments.
+                // Explicit null must bind (arg_has), matching CF enableNullSupport.
+                w.writeln(
+                    &format!(
+                        "if (\\Cf\\arg_has($arguments, '{0}')) {{ ${0} = &$arguments['{0}']; }} else {{ ${0} = null; }}",
+                        pname
+                    ),
+                    None,
+                );
                 match a.type_hint.as_deref().map(|t| t.to_lowercase()).as_deref() {
                     Some("boolean") | Some("bool") => {
-                        w.writeln(&format!("${0} = \\Cf\\Value::toBool(${0});", pname), None);
+                        w.writeln(
+                            &format!(
+                                "if (isset($arguments['{0}'])) {{ ${0} = \\Cf\\Value::requireBool(${0}); $arguments['{0}'] = ${0}; }}",
+                                pname
+                            ),
+                            None,
+                        );
                     }
                     Some("numeric") | Some("number") | Some("float") | Some("integer")
                     | Some("int") => {
                         w.writeln(
-                            &format!("${0} = \\Cf\\Value::number(${0});", pname),
+                            &format!(
+                                "if (isset($arguments['{0}'])) {{ ${0} = \\Cf\\Value::number(${0}); $arguments['{0}'] = ${0}; }}",
+                                pname
+                            ),
+                            None,
+                        );
+                    }
+                    Some("array") => {
+                        w.writeln(
+                            &format!("if (isset($arguments['{0}']) && !\\Cf\\Value::isList(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type array'); }}", pname),
+                            None,
+                        );
+                    }
+                    Some("struct") => {
+                        w.writeln(
+                            &format!("if (isset($arguments['{0}']) && !\\Cf\\is_structish(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type struct'); }}", pname),
+                            None,
+                        );
+                    }
+                    Some("query") => {
+                        w.writeln(
+                            &format!("if (\\Cf\\arg_has($arguments, '{0}') && !\\Cf\\is_query(${0})) {{ throw new \\Cf\\ExpressionException('Argument {0} is not of type query'); }}", pname),
+                            None,
+                        );
+                    }
+                    Some("binary") => {
+                        w.writeln(
+                            &format!(
+                                "if (isset($arguments['{0}'])) {{ ${0} = \\Cf\\Value::asBinary(${0}); $arguments['{0}'] = ${0}; }}",
+                                pname
+                            ),
                             None,
                         );
                     }
                     _ => {}
                 }
-                w.writeln(
-                    &format!("$arguments['{0}'] = &${0};", pname),
-                    None,
-                );
             }
             let ret_coerce = return_type
                 .as_deref()
@@ -388,9 +499,11 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                 w.writeln("try {", None);
                 w.indent();
             }
-            for s in body {
-                emit_statement_ctx(s, w, file, diag, in_class);
-            }
+            emit_ctx::with_in_function(|| {
+                for s in body {
+                    emit_statement_ctx(s, w, file, diag, in_class);
+                }
+            });
             if !*output {
                 w.dedent();
                 w.writeln("} finally {", None);
@@ -400,7 +513,15 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                 w.writeln("}", None);
             }
             w.dedent();
-            w.writeln("}", None);
+            if nested {
+                w.writeln("};", None);
+                w.writeln(
+                    &format!("$GLOBALS['variables']['{0}'] = &${0};", php_name),
+                    None,
+                );
+            } else {
+                w.writeln("}", None);
+            }
         }
 
         Statement::ComponentDecl {
@@ -1240,9 +1361,9 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
         LoopKind::Collection { item, collection } => {
             let c = expr_gen::emit_expr(collection, file, diag);
             let driver = loop_driver_var(item);
-            // CF collection loops bind `item` to each key; value unused.
+            // CF `for (x in c)`: list values, struct keys — see \\Cf\\for_in.
             w.writeln(
-                &format!("foreach ({} as ${} => $_) {{", c, driver),
+                &format!("foreach (\\Cf\\for_in({}) as ${}) {{", c, driver),
                 Some(loc),
             );
             emit_loop_var_bind(w, item, &driver);
@@ -1307,6 +1428,150 @@ fn savecontent_target(
     }
 }
 
+pub fn emit_typed_default_pub(
+    default: &Expression,
+    type_hint: Option<&str>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    emit_typed_default(default, type_hint, file, diag)
+}
+
+fn emit_cfparam(
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    loc: &crate::ast::nodes::SourceLocation,
+    name: &str,
+    name_expr: Option<&Expression>,
+    type_hint: Option<&str>,
+    default: Option<&Expression>,
+    required: bool,
+    min: Option<&Expression>,
+    max: Option<&Expression>,
+) {
+    let dv = default
+        .map(|d| expr_gen::emit_expr(d, file, diag))
+        .unwrap_or_else(|| "null".to_string());
+    let min_php = min.map(|e| expr_gen::emit_expr(e, file, diag));
+    let max_php = max.map(|e| expr_gen::emit_expr(e, file, diag));
+    let th = type_hint.unwrap_or("").to_lowercase();
+
+    // Resolve into `$__p` so type/min/max checks share one expression.
+    if let Some(ne) = name_expr {
+        let ne_php = expr_gen::emit_expr(ne, file, diag);
+        w.writeln(
+            &format!("$param = strtolower((string){});", ne_php),
+            Some(loc),
+        );
+        if required && default.is_none() {
+            w.writeln(
+                "if (!isset($GLOBALS['variables'][$param]) && !isset(${$param})) { throw new \\Cf\\ExpressionException('Parameter is required.'); }",
+                None,
+            );
+        } else if default.is_some() {
+            w.writeln(
+                &format!(
+                    "if (!array_key_exists($param, $GLOBALS['variables'] ?? []) && !isset(${{$param}})) {{ $GLOBALS['variables'][$param] = {}; ${{$param}} = &$GLOBALS['variables'][$param]; }}",
+                    dv
+                ),
+                None,
+            );
+        }
+        w.writeln(
+            "$__p = $GLOBALS['variables'][$param] ?? ${$param} ?? null;",
+            None,
+        );
+    } else if let Some((scope, var)) = name.split_once('.') {
+        let var = var.to_lowercase();
+        let target = crate::codegen::scope_map::map_scope(
+            scope,
+            &var,
+            file,
+            loc.start_line,
+            loc.start_col,
+            diag,
+        );
+        if required && default.is_none() {
+            w.writeln(
+                &format!(
+                    "if (!isset({0})) {{ throw new \\Cf\\ExpressionException('Parameter is required.'); }}",
+                    target
+                ),
+                Some(loc),
+            );
+        } else if default.is_some() {
+            w.writeln(
+                &format!("if (!isset({0})) {{ {0} = {1}; }}", target, dv),
+                Some(loc),
+            );
+        }
+        w.writeln(&format!("$__p = {};", target), None);
+        if scope.eq_ignore_ascii_case("variables") {
+            w.writeln(&format!("${0} = &{1};", var, target), None);
+        }
+    } else {
+        let pname = name.to_lowercase();
+        if required && default.is_none() {
+            w.writeln(
+                &format!(
+                    "if (!isset(${0}) && !array_key_exists('{0}', $GLOBALS['variables'] ?? [])) {{ throw new \\Cf\\ExpressionException('Parameter is required.'); }}",
+                    pname
+                ),
+                Some(loc),
+            );
+        } else if default.is_some() {
+            // Treat explicit null as present (array_key_exists), matching CF cfparam.
+            w.writeln(
+                &format!(
+                    "if (!isset(${0}) && !array_key_exists('{0}', $GLOBALS['variables'] ?? [])) {{ ${0} = {1}; }}",
+                    pname, dv
+                ),
+                Some(loc),
+            );
+        }
+        w.writeln(
+            &format!(
+                "$__p = ${0} ?? $GLOBALS['variables']['{0}'] ?? null;",
+                pname
+            ),
+            None,
+        );
+        w.writeln(
+            &format!("$GLOBALS['variables']['{0}'] = &${0}; ${0} = $__p;", pname),
+            None,
+        );
+    }
+
+    if !th.is_empty() {
+        w.writeln(
+            &format!(
+                "\\Cf\\param_assert_type($__p, '{}');",
+                th.replace('\\', "\\\\").replace('\'', "\\'")
+            ),
+            None,
+        );
+    }
+    if let Some(m) = min_php {
+        w.writeln(
+            &format!(
+                "if (($__p) < ({})) {{ throw new \\Cf\\ExpressionException('Parameter below minimum'); }}",
+                m
+            ),
+            None,
+        );
+    }
+    if let Some(m) = max_php {
+        w.writeln(
+            &format!(
+                "if (($__p) > ({})) {{ throw new \\Cf\\ExpressionException('Parameter above maximum'); }}",
+                m
+            ),
+            None,
+        );
+    }
+}
+
 fn emit_typed_default(
     default: &Expression,
     type_hint: Option<&str>,
@@ -1338,24 +1603,71 @@ fn emit_typed_default(
 }
 
 fn emit_param_list(args: &[ArgumentDecl], file: &str, diag: &mut DiagnosticCollector) -> String {
-    args.iter().map(|a| {
-        let th = a.type_hint.as_deref().unwrap_or("");
-        let php_th = php_type(th);
-        let type_hint = if php_th.is_empty() {
-            String::new()
-        } else {
-            format!("{} ", php_th)
-        };
-        let pname = a.name.to_lowercase();
-        if let Some(d) = &a.default {
-            let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
-            format!("{}${} = {}", type_hint, pname, dv)
-        } else if a.required {
-            format!("{}${}", type_hint, pname)
-        } else {
-            format!("{}${} = null", type_hint, pname)
-        }
-    }).collect::<Vec<_>>().join(", ")
+    emit_param_list_with_inits(args, file, diag).0
+}
+
+/// PHP parameter list + body lines for non-constant CF defaults (e.g. `hi=arrayLen(a)`).
+pub fn emit_param_list_with_inits_pub(
+    args: &[ArgumentDecl],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> (String, Vec<String>) {
+    emit_param_list_with_inits(args, file, diag)
+}
+
+fn emit_param_list_with_inits(
+    args: &[ArgumentDecl],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> (String, Vec<String>) {
+    let mut inits = Vec::new();
+    let params = args
+        .iter()
+        .map(|a| {
+            let th = a.type_hint.as_deref().unwrap_or("");
+            let php_th = php_type(th);
+            let type_hint = if php_th.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", php_th)
+            };
+            let pname = a.name.to_lowercase();
+            if let Some(d) = &a.default {
+                if default_is_php_constant(d) {
+                    let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
+                    format!("{}${} = {}", type_hint, pname, dv)
+                } else {
+                    let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
+                    inits.push(format!(
+                        "if (${0} === null) {{ ${0} = {1}; }}",
+                        pname, dv
+                    ));
+                    format!("{}${} = null", type_hint, pname)
+                }
+            } else if a.required {
+                format!("{}${}", type_hint, pname)
+            } else {
+                format!("{}${} = null", type_hint, pname)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    (params, inits)
+}
+
+fn default_is_php_constant(expr: &Expression) -> bool {
+    match expr {
+        Expression::StringLiteral { .. }
+        | Expression::NumberLiteral { .. }
+        | Expression::BoolLiteral { .. }
+        | Expression::NullLiteral { .. } => true,
+        Expression::UnaryOp {
+            op: UnaryOperator::Neg | UnaryOperator::Pos,
+            expr,
+            ..
+        } => default_is_php_constant(expr),
+        _ => false,
+    }
 }
 
 /// Map a ColdFusion type name to a PHP type hint.
@@ -1719,6 +2031,45 @@ fn emit_path_assignment(
         };
     } else if scope.is_none() && name.eq_ignore_ascii_case("arguments") {
         base = "$arguments".to_string();
+    }
+
+    // `q.col[row] = v` — Field then Index as the last two segments.
+    if path.len() >= 2 {
+        if let (PathSegment::Field(f), PathSegment::Index(i)) =
+            (&path[path.len() - 2], &path[path.len() - 1])
+        {
+            let mut parent = base.clone();
+            for seg in path.iter().take(path.len() - 2) {
+                match seg {
+                    PathSegment::Field(ff) => {
+                        parent = format!(
+                            "\\Cf\\Access::property({}, '{}')",
+                            parent,
+                            ff.replace('\\', "\\\\").replace('\'', "\\'")
+                        );
+                    }
+                    PathSegment::Index(ii) => {
+                        parent = expr_gen::emit_index_get(&parent, ii, file, diag);
+                    }
+                }
+            }
+            let row = if let Some(zero) = expr_gen::fold_cf_list_index(i) {
+                (zero + 1).to_string()
+            } else {
+                expr_gen::emit_expr(i, file, diag)
+            };
+            w.writeln(
+                &format!(
+                    "\\Cf\\Access::setColumnAt({}, '{}', {}, {});",
+                    parent,
+                    f.replace('\\', "\\\\").replace('\'', "\\'"),
+                    row,
+                    value_php
+                ),
+                Some(loc),
+            );
+            return;
+        }
     }
 
     // Navigate to parent of the last segment (rvalue reads for intermediates).

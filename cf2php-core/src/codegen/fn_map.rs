@@ -27,7 +27,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             }
         }
         "ARRAYPREPEND" => format!("\\Cf\\array_prepend({}, {})", get(args, 0), get(args, 1)),
-        "ARRAYLEN" | "ARRAYLENGTH" => format!("count({})", get(args, 0)),
+        "ARRAYLEN" | "ARRAYLENGTH" => format!("\\Cf\\array_len({})", get(args, 0)),
         "ARRAYISEMPTY" => format!("(count({}) === 0)", get(args, 0)),
         "ARRAYDELETEAT" => {
             format!(
@@ -376,9 +376,16 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "INT" => format!("(int)floor({})", get(args, 0)),
         "FIX" => format!("(int)({})", get(args, 0)),
         "SQR" | "SQRT" => format!("sqrt({})", get(args, 0)),
-        "LOG" => format!("log({})", get(args, 0)),
-        "LOG10" => format!("log10({})", get(args, 0)),
+        "LOG" => format!(
+            "(function($x){{ $x=(float)$x; if ($x <= 0.0) throw new \\Cf\\ExpressionException('Logarithm domain error'); return log($x); }})({})",
+            get(args, 0)
+        ),
+        "LOG10" => format!(
+            "(function($x){{ $x=(float)$x; if ($x <= 0.0) throw new \\Cf\\ExpressionException('Logarithm domain error'); return log10($x); }})({})",
+            get(args, 0)
+        ),
         "EXP" => format!("exp({})", get(args, 0)),
+        "SGN" | "SIGN" => format!("((($x={}) <=> 0))", get(args, 0)),
         "MAX" => format!("max({}, {})", get(args, 0), get(args, 1)),
         "MIN" => format!("min({}, {})", get(args, 0), get(args, 1)),
         "PI" => "M_PI".to_string(),
@@ -865,7 +872,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         // ─── Type-Check Functions ─────────────────────────────────────────────
         "ISARRAY" => format!("\\Cf\\is_list({})", get(args, 0)),
         "ISSTRUCT" => format!(
-            "({0} instanceof \\Cf\\Struct || (is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !({0} instanceof \\Cf\\Struct) && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass)",
+            "(!\\Cf\\is_query({0}) && ({0} instanceof \\Cf\\Struct || (is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !({0} instanceof \\Cf\\Struct) && !({0} instanceof \\Cf\\Query) && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass))",
             get(args, 0)
         ),
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
@@ -903,6 +910,14 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ISOBJECT" => format!("is_object({})", get(args, 0)),
         "ISQUERY" => format!("\\Cf\\is_query({})", get(args, 0)),
         "ISCUSTOMFUNCTION" => format!("is_callable({})", get(args, 0)),
+        "ARGUMENTCOUNT" => "\\func_num_args()".to_string(),
+        "INVOKE" => {
+            if args.len() >= 2 {
+                format!("\\Cf\\invoke({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\invoke({})", get(args, 0))
+            }
+        }
         "TYPEOF" => format!("gettype({})", get(args, 0)),
         "ISINSTANCE" | "ISINSTANCEOF" => format!("({} instanceof {})", get(args, 0), get(args, 1)),
         "GETAPPLICATIONSETTINGS" => "\\Cf\\get_application_settings()".to_string(),
@@ -953,6 +968,84 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
     };
 
     Some(result)
+}
+
+/// CF named-parameter order for builtins (lowercase names).
+fn builtin_param_names(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name.to_uppercase().as_str() {
+        "ARRAYAPPEND" => &["array", "value", "merge"],
+        "ARRAYPREPEND" => &["array", "value"],
+        "ARRAYLEN" | "ARRAYLENGTH" => &["array"],
+        "ARRAYFIND" | "ARRAYFINDNOCASE" => &["array", "value"],
+        "ARRAYDELETE" | "ARRAYDELETENOCASE" => &["array", "value"],
+        "ARRAYDELETEAT" | "ARRAYINSERTAT" => &["array", "position", "value"],
+        "ARRAYSLICE" => &["array", "offset", "length"],
+        "ARRAYSET" => &["array", "start", "end", "value"],
+        "ARRAYSWAP" => &["array", "position1", "position2"],
+        "STRUCTKEYEXISTS" => &["struct", "key"],
+        "STRUCTFIND" | "STRUCTDELETE" => &["struct", "key"],
+        "STRUCTINSERT" => &["struct", "key", "value", "allowoverwrite"],
+        "DATEADD" => &["datepart", "number", "date"],
+        "DATEDIFF" => &["datepart", "date1", "date2"],
+        "DATEFORMAT" | "TIMEFORMAT" => &["date", "mask"],
+        "LISTFIRST" | "LISTLAST" | "LISTLEN" => &["list", "delimiters"],
+        "LISTGETAT" | "LISTSETAT" => &["list", "position", "value", "delimiters"],
+        "MID" => &["string", "start", "count"],
+        "LEFT" | "RIGHT" => &["string", "count"],
+        "REPLACE" | "REPLACENOCASE" => &["string", "substring1", "substring2", "scope"],
+        "REFIND" | "REFINDNOCASE" => &["reg_expression", "string", "start", "returnsubexpressions"],
+        "REREPLACE" | "REREPLACENOCASE" => &["string", "reg_expression", "substring", "scope"],
+        "UCASE" | "LCASE" | "TRIM" | "LEN" | "REVERSE" => &["string"],
+        "VAL" | "ASC" | "CHR" | "SGN" | "SIGN" | "ABS" | "SQR" | "SQRT" | "LOG" | "LOG10"
+        | "EXP" | "INT" | "FIX" | "SIN" | "COS" | "TAN" => &["number"],
+        "MAX" | "MIN" => &["number1", "number2"],
+        "NUMBERFORMAT" => &["number", "mask"],
+        "YESNOFORMAT" | "TRUEFALSEFORMAT" | "DECIMALFORMAT" => &["value"],
+        "ISDEFINED" => &["variable"],
+        "ISARRAY" | "ISSTRUCT" | "ISQUERY" | "ISBOOLEAN" | "ISNUMERIC" | "ISDATE" | "ISBINARY"
+        | "ISNULL" | "ISOBJECT" | "ISCUSTOMFUNCTION" | "ISCLOSURE" => &["value"],
+        "TOBINARY" | "TOBASE64" => &["data"],
+        "INVOKE" => &["name", "arguments"],
+        "QUERYADDROW" => &["query", "number"],
+        "QUERYNEW" => &["columnlist", "columntypelist", "data"],
+        "QUERYSETCELL" => &["query", "column", "value", "row"],
+        "QUERYGETCELL" | "QUERYCELL" => &["query", "column", "row"],
+        _ => return None,
+    })
+}
+
+/// Turn CF named args into positional PHP arg strings for `map_function`.
+pub fn resolve_named_args(name: &str, named: &[(String, String)]) -> Option<Vec<String>> {
+    let params = builtin_param_names(name)?;
+    let mut out: Vec<Option<String>> = params.iter().map(|_| None).collect();
+    for (k, v) in named {
+        let key = k.to_lowercase();
+        if let Some(i) = params.iter().position(|p| *p == key) {
+            out[i] = Some(v.clone());
+        } else {
+            // Aliases
+            let alias = match (name.to_uppercase().as_str(), key.as_str()) {
+                ("ARRAYAPPEND", "element") => Some(1usize),
+                ("DATEADD", "datepart") => Some(0),
+                ("STRUCTKEYEXISTS", "key") => Some(1),
+                _ => None,
+            };
+            if let Some(i) = alias {
+                if i < out.len() {
+                    out[i] = Some(v.clone());
+                }
+            }
+        }
+    }
+    // Trim trailing Nones but keep holes as null for earlier slots.
+    while out.last().map(|x| x.is_none()).unwrap_or(false) {
+        out.pop();
+    }
+    Some(
+        out.into_iter()
+            .map(|x| x.unwrap_or_else(|| "null".to_string()))
+            .collect(),
+    )
 }
 
 /// Returns true when `name` is a known CF built-in function that has no PHP mapping.

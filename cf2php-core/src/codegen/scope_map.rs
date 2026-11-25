@@ -61,10 +61,12 @@ pub fn map_scope(
         "url" => format!("$_GET['{}']", name),
         "form" => format!("$_POST['{}']", name),
         "session" => format!("$_SESSION['{}']", name),
-        // CF application scope → Cf\ApplicationScope (not $GLOBALS, not App\Application).
-        "application" => format!("\\Cf\\ApplicationScope::bag()['{}']", name),
-        // CF request scope (mutable stash) — not $_SERVER / HTTP.
-        "request" => format!("\\Cf\\Request::bag()['{}']", name),
+        // CF application / request scopes are case-insensitive like variables.
+        "application" => format!(
+            "\\Cf\\ApplicationScope::bag()['{}']",
+            name.to_lowercase()
+        ),
+        "request" => format!("\\Cf\\Request::bag()['{}']", name.to_lowercase()),
         "cookie" => format!("$_COOKIE['{}']", name),
         "this" => format!("$this->{}", name),
 

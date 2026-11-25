@@ -2,6 +2,14 @@
 /** Cf runtime group: array — source of truth; embedded into cf2php. */
 namespace Cf;
 
+/** Length of CF array / binary (byte string). */
+function array_len($arr)
+{
+    if (\is_string($arr)) {
+        return \strlen($arr);
+    }
+    return \count(as_array($arr));
+}
 function array_sort($arr, $sort = 'text', $order = 'asc') { $data = as_array($arr); $sort = \strtolower((string)$sort); $desc = \strtolower((string)$order) === 'desc'; if ($sort === 'numeric') { \usort($data, function($x,$y){ return ((float)$x <=> (float)$y); }); } elseif ($sort === 'textnocase') { \usort($data, function($x,$y){ return \strcasecmp((string)$x,(string)$y); }); } else { \usort($data, function($x,$y){ return \strcmp((string)$x,(string)$y); }); } if ($desc) $data = array_reverse($data); if ($arr instanceof \ArrayObject) { $arr->exchangeArray($data); } else { foreach ($data as $i => $v) { $arr[$i] = $v; } \array_splice($arr, \count($data)); } return true; }
 /** Positions are PHP 0-based (codegen folds CF 1-based literals / emits `pos - 1`). */
 function array_slice($arr, $offset, $length = null) { $arr = as_array($arr); $offset = (int)$offset; $slice = ($length === null) ? \array_slice($arr, $offset) : \array_slice($arr, $offset, (int)$length); return new \ArrayObject(\array_values($slice)); }
@@ -13,7 +21,38 @@ function array_delete($arr, $val, $nocase = false) { $data = as_array($arr); for
 function array_resize($arr, $size) { $size = (int)$size; if ($arr instanceof \ArrayObject) { $data = as_array($arr); if ($size < \count($data)) { $data = \array_slice($data, 0, $size); } else { while (\count($data) < $size) { $data[] = null; } } $arr->exchangeArray($data); } else { $n = \count($arr); if ($size < $n) { \array_splice($arr, $size); } else { while (\count($arr) < $size) { $arr[] = null; } } } return true; }
 function array_set($arr, $from, $to, $val) { $from = (int)$from; $to = (int)$to; for ($i = $from; $i <= $to; $i++) { $arr[$i] = $val; } return true; }
 function array_swap($arr, $i, $j) { $i=(int)$i; $j=(int)$j; $t=$arr[$i]; $arr[$i]=$arr[$j]; $arr[$j]=$t; return true; }
-function cb_arity($cb) { try { if ($cb instanceof \Closure || (\is_object($cb) && \method_exists($cb, '__invoke'))) return (new \ReflectionFunction($cb))->getNumberOfParameters(); if (\is_string($cb) && \function_exists($cb)) return (new \ReflectionFunction($cb))->getNumberOfParameters(); if (\is_array($cb)) return (new \ReflectionMethod($cb[0], $cb[1]))->getNumberOfParameters(); } catch (\Throwable $e) {} return 1; }
+/**
+ * Declared callback arity. CF UDFs/closures are emitted as `function(...$__cf_args)`,
+ * so a variadic param means "accept the full CF signature" (value, index, array[, …]).
+ */
+function cb_arity($cb)
+{
+    try {
+        if ($cb instanceof \Closure || (\is_object($cb) && \method_exists($cb, '__invoke'))) {
+            $r = new \ReflectionFunction($cb);
+            if ($r->isVariadic()) {
+                return 4;
+            }
+            return $r->getNumberOfParameters();
+        }
+        if (\is_string($cb) && \function_exists($cb)) {
+            $r = new \ReflectionFunction($cb);
+            if ($r->isVariadic()) {
+                return 4;
+            }
+            return $r->getNumberOfParameters();
+        }
+        if (\is_array($cb)) {
+            $r = new \ReflectionMethod($cb[0], $cb[1]);
+            if ($r->isVariadic()) {
+                return 4;
+            }
+            return $r->getNumberOfParameters();
+        }
+    } catch (\Throwable $e) {
+    }
+    return 1;
+}
 function array_each($arr, $cb) { $i = 1; $n = cb_arity($cb); foreach ($arr as $v) { if ($n >= 3) { $cb($v, $i, $arr); } elseif ($n === 2) { $cb($v, $i); } else { $cb($v); } $i++; } return true; }
 function array_map($arr, $cb) { $data = as_array($arr); $n = cb_arity($cb); $out = []; $i = 1; foreach ($data as $v) { if ($n >= 3) $out[] = $cb($v, $i, $arr); elseif ($n === 2) $out[] = $cb($v, $i); else $out[] = $cb($v); $i++; } return new \ArrayObject($out); }
 function array_filter($arr, $cb) { $data = as_array($arr); $n = cb_arity($cb); $out = []; $i = 1; foreach ($data as $v) { $ok = ($n >= 3) ? $cb($v, $i, $arr) : (($n === 2) ? $cb($v, $i) : $cb($v)); if (to_bool($ok)) $out[] = $v; $i++; } return new \ArrayObject($out); }

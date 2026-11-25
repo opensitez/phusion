@@ -235,9 +235,15 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
     }
 
     #[\ReturnTypeWillChange]
-    public function offsetGet($offset)
+    public function &offsetGet($offset)
     {
-        return self::$scopes[self::$current][$offset] ?? null;
+        if (!isset(self::$scopes[self::$current])) {
+            self::$scopes[self::$current] = [];
+        }
+        if (!\array_key_exists($offset, self::$scopes[self::$current])) {
+            self::$scopes[self::$current][$offset] = null;
+        }
+        return self::$scopes[self::$current][$offset];
     }
 
     public function offsetSet($offset, $value): void
@@ -302,9 +308,12 @@ final class Request implements \ArrayAccess, \IteratorAggregate, \Countable
     }
 
     #[\ReturnTypeWillChange]
-    public function offsetGet($offset)
+    public function &offsetGet($offset)
     {
-        return self::$data[$offset] ?? null;
+        if (!\array_key_exists($offset, self::$data)) {
+            self::$data[$offset] = null;
+        }
+        return self::$data[$offset];
     }
 
     public function offsetSet($offset, $value): void

@@ -333,9 +333,12 @@ fn lower_cf_param(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector,
     let name = get_attr(&attrs, "name").unwrap_or_default();
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");
+    let min = get_attr_expr(&attrs, "min");
+    let max = get_attr_expr(&attrs, "max");
+    // Typed cfparam without default treats missing as an error (Adobe/Lucee).
     let required = get_attr(&attrs, "required")
         .map(|v| v.to_lowercase() == "true")
-        .unwrap_or(false);
+        .unwrap_or_else(|| type_hint.is_some() && default.is_none());
     let name_expr = match &name_expr {
         Some(Expression::StringLiteral { .. }) | None => None,
         other => other.clone(),
@@ -346,6 +349,8 @@ fn lower_cf_param(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector,
         type_hint,
         default,
         required,
+        min,
+        max,
         loc: l,
     }
 }
@@ -636,6 +641,8 @@ fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
         type_hint,
         default,
         required,
+        min: None,
+        max: None,
         loc: l,
     }
 }
@@ -702,6 +709,8 @@ fn lower_cf_property(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
         type_hint,
         default,
         required: false,
+        min: None,
+        max: None,
         loc: l,
     }
 }

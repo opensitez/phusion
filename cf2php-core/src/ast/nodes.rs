@@ -143,6 +143,12 @@ pub enum Expression {
         args: Vec<Argument>,
         loc: SourceLocation,
     },
+    /// Call a computed callable: `a[1]()`, `make()()`, `(f)(x)`.
+    Invoke {
+        callee: Box<Expression>,
+        args: Vec<Argument>,
+        loc: SourceLocation,
+    },
     FieldAccess {
         object: Box<Expression>,
         field: String,
@@ -205,6 +211,7 @@ impl Expression {
             Expression::UnaryOp { loc, .. } => loc,
             Expression::FunctionCall { loc, .. } => loc,
             Expression::MethodCall { loc, .. } => loc,
+            Expression::Invoke { loc, .. } => loc,
             Expression::FieldAccess { loc, .. } => loc,
             Expression::Subscript { loc, .. } => loc,
             Expression::ArrayLiteral { loc, .. } => loc,
@@ -412,6 +419,8 @@ pub enum Statement {
         type_hint: Option<String>,
         default: Option<Expression>,
         required: bool,
+        min: Option<Expression>,
+        max: Option<Expression>,
         loc: SourceLocation,
     },
     Output {
