@@ -128,6 +128,31 @@ fn lower_template_node(
             let stmt = tag_parser::lower_tag(inner, file, diag);
             TemplateNode::CfTag { stmt: Box::new(stmt), loc }
         }
+        Rule::cf_custom_tag => {
+            let name = inner
+                .as_str()
+                .trim_start_matches('<')
+                .trim_start_matches('/')
+                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+                .unwrap_or("custom")
+                .to_lowercase();
+            diag.error(
+                codes::E002,
+                file,
+                loc.start_line,
+                loc.start_col,
+                &format!("Unsupported tag: <{}>", name),
+            );
+            TemplateNode::CfTag {
+                stmt: Box::new(Statement::UnsupportedTag {
+                    name,
+                    raw: inner.as_str().to_string(),
+                    loc: loc.clone(),
+                }),
+                loc,
+            }
+        }
         _ => TemplateNode::HtmlLiteral {
             text: inner.as_str().to_string(),
             loc,

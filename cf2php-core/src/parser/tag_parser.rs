@@ -101,7 +101,41 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         | Rule::cf_documentsection
         | Rule::cf_spreadsheet
         | Rule::cf_report
-        | Rule::cf_ntauthenticate => unsupported_tag_stmt(inner, file, diag, l),
+        | Rule::cf_ntauthenticate
+        | Rule::cf_form
+        | Rule::cf_input
+        | Rule::cf_select
+        | Rule::cf_textarea
+        | Rule::cf_button
+        | Rule::cf_slider
+        | Rule::cf_grid
+        | Rule::cf_gridcolumn
+        | Rule::cf_gridrow
+        | Rule::cf_gridupdate
+        | Rule::cf_tree
+        | Rule::cf_treeitem
+        | Rule::cf_calendar
+        | Rule::cf_chart
+        | Rule::cf_htmltopdf
+        | Rule::cf_htmltopdfitem
+        | Rule::cf_fileupload
+        | Rule::cf_objectcache
+        | Rule::cf_ajaxproxy
+        | Rule::cf_ajaximport
+        | Rule::cf_div
+        | Rule::cf_window
+        | Rule::cf_layout
+        | Rule::cf_layoutarea
+        | Rule::cf_pod
+        | Rule::cf_tooltip
+        | Rule::cf_progressbar
+        | Rule::cf_messagebox
+        | Rule::cf_map
+        | Rule::cf_mapitem
+        | Rule::cf_menu
+        | Rule::cf_menuitem
+        | Rule::cf_mediaplayer
+        | Rule::cf_custom_tag => unsupported_tag_stmt(inner, file, diag, l),
         _ => Statement::ErrorNode {
             message: format!("Unexpected rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -140,7 +174,12 @@ fn unsupported_tag_stmt(
 /// Lower a `cf_body` or `template_node*` sequence to a Vec<Statement>.
 pub fn lower_body(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Vec<Statement> {
     pair.into_inner()
-        .filter(|p| matches!(p.as_rule(), Rule::template_node | Rule::cf_tag | Rule::html_literal))
+        .filter(|p| {
+            matches!(
+                p.as_rule(),
+                Rule::template_node | Rule::cf_tag | Rule::cf_custom_tag | Rule::html_literal
+            )
+        })
         .flat_map(|node| lower_template_node(node, file, diag))
         .collect()
 }
@@ -157,6 +196,10 @@ fn lower_template_node(
             lower_template_node(inner, file, diag)
         }
         Rule::cf_tag => vec![lower_tag(pair, file, diag)],
+        Rule::cf_custom_tag => {
+            let l = loc_of(&pair, file);
+            vec![unsupported_tag_stmt(pair, file, diag, l)]
+        }
         Rule::html_literal => {
             let l = loc_of(&pair, file);
             vec![Statement::Expr {
@@ -200,6 +243,10 @@ pub fn lower_body_as_template(
                 },
                 Rule::cf_tag => TemplateNode::CfTag {
                     stmt: Box::new(lower_tag(inner, file, diag)),
+                    loc: l,
+                },
+                Rule::cf_custom_tag => TemplateNode::CfTag {
+                    stmt: Box::new(unsupported_tag_stmt(inner, file, diag, l.clone())),
                     loc: l,
                 },
                 _ => TemplateNode::HtmlLiteral {

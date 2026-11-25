@@ -111,7 +111,8 @@ fn lower_binary_chain(pair: Pair<Rule>, file: &str, ops: &[&str]) -> Expression 
             Rule::xor_op => (BinaryOperator::Xor, 1),
             Rule::eqv_op => (BinaryOperator::Eqv, 1),
             Rule::imp_op => (BinaryOperator::Imp, 1),
-            _ if op_pair.as_str().trim() == "?:" => (BinaryOperator::Elvis, 1),
+            Rule::null_coalesce_op => (BinaryOperator::Elvis, 1),
+            _ if matches!(op_pair.as_str().trim(), "?:" | "??") => (BinaryOperator::Elvis, 1),
             _ => (infer_operator_from_ops(ops), 0),
         };
         let rhs = lower_expr(children[i + skip].clone(), file);
@@ -149,7 +150,7 @@ fn infer_operator_from_ops(ops: &[&str]) -> BinaryOperator {
         "XOR" => BinaryOperator::Xor,
         "EQV" => BinaryOperator::Eqv,
         "IMP" => BinaryOperator::Imp,
-        "?:" => BinaryOperator::Elvis,
+        "?:" | "??" => BinaryOperator::Elvis,
         "&" => BinaryOperator::Concat,
         "+" => BinaryOperator::Add,
         "-" => BinaryOperator::Sub,
@@ -323,8 +324,12 @@ fn lower_primary(pair: Pair<Rule>, file: &str) -> Expression {
     let child = inner.next().unwrap();
     match child.as_rule() {
         Rule::literal => lower_literal(child, file),
+        Rule::ordered_struct_empty => Expression::StructLiteral {
+            entries: vec![],
+            loc: loc(&child, file),
+        },
+        Rule::ordered_struct_literal | Rule::struct_literal => lower_struct_literal(child, file),
         Rule::array_literal => lower_array_literal(child, file),
-        Rule::struct_literal => lower_struct_literal(child, file),
         Rule::function_call => lower_function_call(child, file),
         Rule::new_expression => lower_new(child, file),
         Rule::variable => lower_variable(child, file),

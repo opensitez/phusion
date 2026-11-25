@@ -48,10 +48,11 @@ not_op      = @{ (^"NOT" ~ !(ASCII_ALPHANUMERIC | "_")) | "!" }
 sign_op     = { "-" | "+" }
 inc_dec_op  = @{ "++" | "--" }
 
-// Precedence (low → high): ternary, elvis, IMP, EQV, XOR, OR, AND, NOT, compare, concat, add, mul, unary, power, postfix
+// Precedence (low → high): ternary, elvis/??, IMP, EQV, XOR, OR, AND, NOT, compare, concat, add, mul, unary, power, postfix
 expression   =  { expr_ternary }
 expr_ternary =  { expr_elvis ~ ("?" ~ expression ~ ":" ~ expression)? }
-expr_elvis   =  { expr_imp ~ ("?:" ~ expr_imp)* }
+null_coalesce_op = @{ "?:" | "??" }
+expr_elvis   =  { expr_imp ~ (null_coalesce_op ~ expr_imp)* }
 expr_imp     =  { expr_eqv ~ (imp_op ~ expr_eqv)* }
 expr_eqv     =  { expr_xor ~ (eqv_op ~ expr_xor)* }
 expr_xor     =  { expr_or ~ (xor_op ~ expr_or)* }
@@ -93,25 +94,31 @@ new_expression = { kw_new ~ scoped_name ~ "(" ~ arg_list ~ ")" }
 variable       = { scoped_name }
 
 // Closures / anonymous functions / arrow functions (expression form)
-anon_function  = { kw_function ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ identifier)? ~ script_block }
+// anon_function is defined with fn_script_attr near stmt_function_decl (forward ref OK)
 arrow_params   = { "(" ~ fn_param_list ~ ")" | identifier }
 arrow_function = { arrow_params ~ "=>" ~ (script_block | expression) }
 
-array_literal  = { "[" ~ (expression ~ ("," ~ expression)*)? ~ "]" }
+array_literal  = { "[" ~ (expression ~ ("," ~ expression)* ~ ","?)? ~ "]" }
 struct_entry   = { (string_literal_dq | string_literal_sq | identifier) ~ (":" | "=") ~ expression }
-struct_literal = { "{" ~ (struct_entry ~ ("," ~ struct_entry)*)? ~ "}" }
+struct_literal = { "{" ~ (struct_entry ~ ("," ~ struct_entry)* ~ ","?)? ~ "}" }
+// Lucee ordered structs: [:] and [key: value, ...]
+ordered_struct_empty   = { "[" ~ ":" ~ "]" }
+ordered_struct_literal = { "[" ~ struct_entry ~ ("," ~ struct_entry)* ~ ","? ~ "]" }
 
-expr_primary = { literal | array_literal | struct_literal | anon_function | arrow_function
+expr_primary = { literal | ordered_struct_empty | ordered_struct_literal | array_literal
+               | struct_literal | anon_function | arrow_function
                | new_expression | function_call | variable
                | "(" ~ expression ~ ")" }
 
 // ─── Section 3: HTML & Interpolation ─────────────────────────────────────────
 
-cf_tag_start      = _{ "<" ~ "/"? ~ ^"cf" ~ (ASCII_ALPHA | "_") }
+// Stop HTML literals at CF tags and colon custom tags (<prefix:name>)
+markup_tag_start  = _{ "<" ~ "/"? ~ ((^"cf" ~ (ASCII_ALPHA | "_"))
+                    | ((ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ ":")) }
 interpolation     = { "#" ~ expression ~ "#" }
-html_literal      = @{ (!cf_tag_start ~ !"<!---" ~ ANY)+ }
-interp_html_text  = @{ (!cf_tag_start ~ !"<!---" ~ !"#" ~ ANY | "##")+ }
-interpolated_part = { cf_tag | interpolation | interp_html_text }
+html_literal      = @{ (!markup_tag_start ~ !"<!---" ~ ANY)+ }
+interp_html_text  = @{ (!markup_tag_start ~ !"<!---" ~ !"#" ~ ANY | "##")+ }
+interpolated_part = { cf_tag | cf_custom_tag | interpolation | interp_html_text }
 interpolated_text = { interpolated_part* }
 
 // ─── Section 4: Attributes ────────────────────────────────────────────────────
@@ -163,9 +170,28 @@ cf_known_or_subtag = _{
     | ^"cfdocumentitem" | ^"cfdocumentsection" | ^"cfdocument"
     | ^"cfspreadsheet" | ^"cfreportparam" | ^"cfreport"
     | ^"cfntauthenticate"
+    | ^"cfform" | ^"cfinput" | ^"cfselect" | ^"cftextarea" | ^"cfbutton"
+    | ^"cfslider" | ^"cfgridcolumn" | ^"cfgridrow" | ^"cfgridupdate" | ^"cfgrid"
+    | ^"cftreeitem" | ^"cftree" | ^"cfcalendar"
+    | ^"cfchartseries" | ^"cfchartdata" | ^"cfchart"
+    | ^"cfhtmltopdfitem" | ^"cfhtmltopdf" | ^"cffileupload" | ^"cfobjectcache"
+    | ^"cfajaxproxy" | ^"cfajaximport"
+    | ^"cflayoutarea" | ^"cflayout" | ^"cfwindow" | ^"cfdiv" | ^"cfpod"
+    | ^"cftooltip" | ^"cfprogressbar" | ^"cfmessagebox"
+    | ^"cfmapitem" | ^"cfmap" | ^"cfmenuitem" | ^"cfmenu" | ^"cfmediaplayer"
     | ^"cfscript") ~ !(ASCII_ALPHANUMERIC | "_")
 }
 cf_unknown_tag_name = @{ !cf_known_or_subtag ~ ^"cf" ~ identifier }
+
+// Colon custom tags from cfimport prefix: <prefix:name>...</prefix:name>
+custom_tag_qname = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* ~ ":"
+                     ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+// Body stops before </ so closing tags are not pulled into nested template_nodes
+cf_custom_tag = { "<" ~ custom_tag_qname ~ attribute_list ~ (
+                    "/>"
+                  | ">" ~ (!"</" ~ template_node)* ~ "</" ~ custom_tag_qname ~ ">"
+                  | ">"
+                ) }
 
 // Output & Variable Tags
 cf_output = { ^"<cfoutput" ~ attribute_list ~ ">" ~ interpolated_text ~ ^"</cfoutput>" }
@@ -305,6 +331,43 @@ cf_report     = { ^"<cfreport" ~ attribute_list ~ (">" ~ cf_reportparam* ~ ^"</c
 cf_reportparam = { ^"<cfreportparam" ~ attribute_list ~ ("/>" | ">") }
 cf_ntauthenticate = { ^"<cfntauthenticate" ~ attribute_list ~ ("/>" | ">" | ^"</cfntauthenticate>") }
 
+// Form / UI / chart / AJAX (legacy but still common)
+cf_form      = { ^"<cfform" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfform>" | "/>") }
+cf_input     = { ^"<cfinput" ~ attribute_list ~ ("/>" | ">" | ^"</cfinput>") }
+cf_select    = { ^"<cfselect" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfselect>" | "/>") }
+cf_textarea  = { ^"<cftextarea" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cftextarea>" | "/>") }
+cf_button    = { ^"<cfbutton" ~ attribute_list ~ ("/>" | ">" | ^"</cfbutton>") }
+cf_slider    = { ^"<cfslider" ~ attribute_list ~ ("/>" | ">" | ^"</cfslider>") }
+cf_grid      = { ^"<cfgrid" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfgrid>" | "/>") }
+cf_gridcolumn = { ^"<cfgridcolumn" ~ attribute_list ~ ("/>" | ">") }
+cf_gridrow   = { ^"<cfgridrow" ~ attribute_list ~ ("/>" | ">") }
+cf_gridupdate = { ^"<cfgridupdate" ~ attribute_list ~ ("/>" | ">" | ^"</cfgridupdate>") }
+cf_tree      = { ^"<cftree" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cftree>" | "/>") }
+cf_treeitem  = { ^"<cftreeitem" ~ attribute_list ~ ("/>" | ">") }
+cf_calendar  = { ^"<cfcalendar" ~ attribute_list ~ ("/>" | ">" | ^"</cfcalendar>") }
+cf_chart     = { ^"<cfchart" ~ attribute_list ~ (">" ~ (cf_chartseries | template_node)* ~ ^"</cfchart>" | "/>") }
+cf_chartseries = { ^"<cfchartseries" ~ attribute_list ~ (">" ~ (cf_chartdata | template_node)* ~ ^"</cfchartseries>" | "/>") }
+cf_chartdata = { ^"<cfchartdata" ~ attribute_list ~ ("/>" | ">") }
+cf_htmltopdf = { ^"<cfhtmltopdf" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfhtmltopdf>" | "/>") }
+cf_htmltopdfitem = { ^"<cfhtmltopdfitem" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfhtmltopdfitem>" | "/>") }
+cf_fileupload = { ^"<cffileupload" ~ attribute_list ~ ("/>" | ">" | ^"</cffileupload>") }
+cf_objectcache = { ^"<cfobjectcache" ~ attribute_list ~ ("/>" | ">" | ^"</cfobjectcache>") }
+cf_ajaxproxy = { ^"<cfajaxproxy" ~ attribute_list ~ ("/>" | ">" | ^"</cfajaxproxy>") }
+cf_ajaximport = { ^"<cfajaximport" ~ attribute_list ~ ("/>" | ">" | ^"</cfajaximport>") }
+cf_div       = { ^"<cfdiv" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfdiv>" | "/>") }
+cf_window    = { ^"<cfwindow" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfwindow>" | "/>") }
+cf_layout    = { ^"<cflayout" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cflayout>" | "/>") }
+cf_layoutarea = { ^"<cflayoutarea" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cflayoutarea>" | "/>") }
+cf_pod       = { ^"<cfpod" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfpod>" | "/>") }
+cf_tooltip   = { ^"<cftooltip" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cftooltip>" | "/>") }
+cf_progressbar = { ^"<cfprogressbar" ~ attribute_list ~ ("/>" | ">" | ^"</cfprogressbar>") }
+cf_messagebox = { ^"<cfmessagebox" ~ attribute_list ~ ("/>" | ">" | ^"</cfmessagebox>") }
+cf_map       = { ^"<cfmap" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfmap>" | "/>") }
+cf_mapitem   = { ^"<cfmapitem" ~ attribute_list ~ ("/>" | ">") }
+cf_menu      = { ^"<cfmenu" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfmenu>" | "/>") }
+cf_menuitem  = { ^"<cfmenuitem" ~ attribute_list ~ ("/>" | ">" | ^"</cfmenuitem>") }
+cf_mediaplayer = { ^"<cfmediaplayer" ~ attribute_list ~ ("/>" | ">" | ^"</cfmediaplayer>") }
+
 // CFScript Block
 cf_script = { ^"<cfscript" ~ ">" ~ script_statement_list ~ ^"</cfscript>" }
 
@@ -332,12 +395,22 @@ cf_tag = { cf_output | cf_set | cf_param
          | cf_image | cf_zip | cf_pdf | cf_feed
          | cf_document | cf_documentitem | cf_documentsection
          | cf_spreadsheet | cf_report | cf_ntauthenticate
+         | cf_form | cf_input | cf_select | cf_textarea | cf_button | cf_slider
+         | cf_grid | cf_gridcolumn | cf_gridrow | cf_gridupdate
+         | cf_tree | cf_treeitem | cf_calendar
+         | cf_chart | cf_htmltopdf | cf_htmltopdfitem | cf_fileupload | cf_objectcache
+         | cf_ajaxproxy | cf_ajaximport
+         | cf_div | cf_window | cf_layout | cf_layoutarea | cf_pod | cf_tooltip
+         | cf_progressbar | cf_messagebox | cf_map | cf_mapitem | cf_menu | cf_menuitem
+         | cf_mediaplayer
          | cf_script
          | cf_unknown_tag }
 
 // ─── Section 6: CFScript Statements ──────────────────────────────────────────
 
 script_block   = { "{" ~ script_statement_list ~ "}" }
+// Brace-optional body: `if (x) y = 1;` as well as `if (x) { y = 1; }`
+script_body    = { script_block | script_statement }
 script_statement_list = { script_statement* }
 script_statement = { stmt_component_decl | stmt_interface_decl | stmt_function_decl | stmt_if
                    | stmt_for_in | stmt_for_index | stmt_while | stmt_do_while
@@ -354,15 +427,15 @@ stmt_inc_dec      = { (identifier ~ inc_dec_op | inc_dec_op ~ identifier) ~ ";" 
 stmt_set          = { expression ~ "=" ~ expression ~ ";" }
 stmt_expr         = { expression ~ ";" }
 
-stmt_if     = { ^"if" ~ "(" ~ expression ~ ")" ~ script_block
-                ~ (^"else" ~ ^"if" ~ "(" ~ expression ~ ")" ~ script_block)*
-                ~ (^"else" ~ script_block)? }
+stmt_if     = { ^"if" ~ "(" ~ expression ~ ")" ~ script_body
+                ~ (^"else" ~ ^"if" ~ "(" ~ expression ~ ")" ~ script_body)*
+                ~ (^"else" ~ script_body)? }
 
 for_step       = { (identifier ~ (inc_dec_op | compound_assign_op ~ expression | "=" ~ expression)) | expression }
 stmt_for_index = { ^"for" ~ "(" ~ kw_var? ~ identifier ~ "=" ~ expression ~ ";"
-                   ~ expression ~ ";" ~ for_step ~ ")" ~ script_block }
-stmt_for_in    = { ^"for" ~ "(" ~ kw_var? ~ identifier ~ kw_in ~ expression ~ ")" ~ script_block }
-stmt_while     = { ^"while" ~ "(" ~ expression ~ ")" ~ script_block }
+                   ~ expression ~ ";" ~ for_step ~ ")" ~ script_body }
+stmt_for_in    = { ^"for" ~ "(" ~ kw_var? ~ identifier ~ kw_in ~ expression ~ ")" ~ script_body }
+stmt_while     = { ^"while" ~ "(" ~ expression ~ ")" ~ script_body }
 stmt_do_while  = { ^"do" ~ script_block ~ ^"while" ~ "(" ~ expression ~ ")" ~ ";" }
 
 stmt_switch  = { ^"switch" ~ "(" ~ expression ~ ")" ~ "{"
@@ -387,11 +460,17 @@ fn_access_mod = @{ (^"public" | ^"private" | ^"protected" | ^"remote" | ^"packag
 fn_return_type = { !kw_function ~ identifier }
 fn_param      = { kw_required? ~ ((identifier ~ identifier) | identifier) ~ ("=" ~ expression)? }
 fn_param_list = { (fn_param ~ ("," ~ fn_param)*)? }
+// Attributes between ) and { : output=false returntype="string" hint="…"
+fn_script_attr_value = { string_literal_dq | string_literal_sq | boolean_literal | float_literal
+                       | integer_literal | identifier | ("#" ~ expression ~ "#") }
+fn_script_attr = { identifier ~ "=" ~ fn_script_attr_value }
 // Classic CFScript: `public string function foo()` and TypeScript-ish `: returnType`
 stmt_function_decl = { fn_access_mod* ~ fn_return_type? ~ kw_function ~ identifier
                        ~ "(" ~ fn_param_list ~ ")"
                        ~ (":" ~ identifier)?
+                       ~ fn_script_attr*
                        ~ script_block }
+anon_function  = { kw_function ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ identifier)? ~ fn_script_attr* ~ script_block }
 
 component_attr = { identifier ~ "=" ~ ("\"" ~ attr_interp_dq ~ "\"" | "'" ~ attr_interp_sq ~ "'" | expression) }
 stmt_component_decl = { fn_access_mod* ~ ^"component" ~ component_attr* ~ script_block }
@@ -423,7 +502,7 @@ stmt_script_tag  = { script_tag_kw ~ script_tag_attr* ~ (script_block | script_r
 
 // ─── Section 2: Document Structure ───────────────────────────────────────────
 
-template_node = { cf_tag | html_literal }
+template_node = { cf_tag | cf_custom_tag | html_literal }
 template_document  = { template_node* }
 component_document = { cf_component | cf_interface | stmt_component_decl | stmt_interface_decl }
 document           = { SOI ~ ((component_document ~ EOI) | (template_document ~ EOI)) }

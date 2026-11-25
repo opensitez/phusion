@@ -67,10 +67,24 @@ fn loc_of(pair: &Pair<Rule>, file: &str) -> SourceLocation {
 }
 
 fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Vec<Statement> {
-    pair.into_inner()
-        .find(|p| p.as_rule() == Rule::script_statement_list)
-        .map(|p| lower_script_statement_list(p, file, diag))
-        .unwrap_or_default()
+    match pair.as_rule() {
+        Rule::script_body => {
+            let inner = pair.into_inner().next().unwrap();
+            lower_script_block(inner, file, diag)
+        }
+        Rule::script_block => pair
+            .into_inner()
+            .find(|p| p.as_rule() == Rule::script_statement_list)
+            .map(|p| lower_script_statement_list(p, file, diag))
+            .unwrap_or_default(),
+        Rule::script_statement => vec![lower_script_statement(pair, file, diag)],
+        Rule::script_statement_list => lower_script_statement_list(pair, file, diag),
+        _ => pair
+            .into_inner()
+            .find(|p| p.as_rule() == Rule::script_statement_list)
+            .map(|p| lower_script_statement_list(p, file, diag))
+            .unwrap_or_default(),
+    }
 }
 
 // ─── var / set / expr ────────────────────────────────────────────────────────
@@ -203,7 +217,8 @@ fn lower_stmt_if(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l
 
 fn is_expr_rule(r: Rule) -> bool {
     matches!(r,
-        Rule::expression | Rule::expr_ternary | Rule::expr_or | Rule::expr_and
+        Rule::expression | Rule::expr_ternary | Rule::expr_elvis | Rule::expr_imp
+        | Rule::expr_eqv | Rule::expr_xor | Rule::expr_or | Rule::expr_and
         | Rule::expr_not | Rule::expr_compare | Rule::expr_concat | Rule::expr_add
         | Rule::expr_mul | Rule::expr_unary | Rule::expr_power | Rule::expr_postfix
         | Rule::expr_primary | Rule::literal | Rule::function_call
