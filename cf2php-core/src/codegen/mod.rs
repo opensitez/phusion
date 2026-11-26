@@ -6,6 +6,7 @@ pub mod php_writer;
 pub mod scope_map;
 pub mod tag_gen;
 pub mod script_gen;
+pub mod udf_emit;
 
 use crate::ast::nodes::*;
 use crate::cli::Options;

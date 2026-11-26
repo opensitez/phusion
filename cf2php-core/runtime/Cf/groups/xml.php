@@ -1,47 +1,41 @@
 <?php
-/** Cf runtime group: xml — DOMDocument-backed XmlParse / XmlSearch / XmlFormat. */
+/**
+ * Cf runtime group: xml — native PHP DOM.
+ * Emit rewrites CF members to DOM idioms (documentElement, nodeName, …).
+ * Remaining helpers are real operations PHP doesn't express as a single property.
+ */
 namespace Cf;
 
-if (!\class_exists(__NAMESPACE__.'\\Xml', false)) {
-    /**
-     * CF-like XML node/document wrapper.
-     * Property access: xmlRoot, xmlName, xmlText, xmlValue, xmlAttributes, xmlChildren, child names.
-     */
-    class Xml
-    {
-        /** @var \DOMDocument */
-        public $doc;
-        /** @var \DOMNode */
-        public $node;
-
-        public function __construct(\DOMDocument $doc, \DOMNode $node)
-        {
-            $this->doc = $doc;
-            $this->node = $node;
-        }
-
-        public function __get($name)
-        {
-            return xml_prop($this, (string) $name);
-        }
-
-        public function __isset($name)
-        {
-            try {
-                return xml_prop($this, (string) $name) !== null;
-            } catch (\Throwable $e) {
-                return false;
-            }
-        }
-    }
-}
-
-function xml_wrap(\DOMDocument $doc, \DOMNode $node): Xml
+function is_xml($v): bool
 {
-    return new Xml($doc, $node);
+    return $v instanceof \DOMNode;
 }
 
-function xml_parse($xml): Xml
+/**
+ * @param mixed $v
+ */
+function as_dom($v): \DOMNode
+{
+    if ($v instanceof \DOMNode) {
+        return $v;
+    }
+    if (\is_string($v) || \is_numeric($v)) {
+        return dom_load_xml((string) $v);
+    }
+    throw new ExpressionException('Value is not of type xml');
+}
+
+/** @deprecated use as_dom */
+function as_xml($v): \DOMNode
+{
+    return as_dom($v);
+}
+
+/**
+ * Load XML text into a DOMDocument.
+ * PHP has no `DOMDocument::parse()` — `loadXML` mutates an instance and returns bool.
+ */
+function dom_load_xml($xml): \DOMDocument
 {
     $xml = (string) $xml;
     $doc = new \DOMDocument('1.0', 'UTF-8');
@@ -53,7 +47,13 @@ function xml_parse($xml): Xml
     if (!$ok || !$doc->documentElement) {
         throw new ExpressionException('Unable to parse XML document');
     }
-    return xml_wrap($doc, $doc);
+    return $doc;
+}
+
+/** @deprecated use dom_load_xml */
+function xml_parse($xml): \DOMDocument
+{
+    return dom_load_xml($xml);
 }
 
 function xml_format($s): string
@@ -63,12 +63,13 @@ function xml_format($s): string
 
 function xml_search($xml, $xpath)
 {
-    if (!($xml instanceof Xml)) {
+    $node = as_dom($xml);
+    $doc = $node instanceof \DOMDocument ? $node : $node->ownerDocument;
+    if (!($doc instanceof \DOMDocument)) {
         throw new ExpressionException('xmlSearch requires an XML document or element');
     }
-    $xp = new \DOMXPath($xml->doc);
-    // Register in-scope namespaces from the document element so prefixed queries work.
-    $root = $xml->doc->documentElement;
+    $xp = new \DOMXPath($doc);
+    $root = $doc->documentElement;
     if ($root) {
         foreach ($xp->query('namespace::*', $root) ?: [] as $ns) {
             if ($ns instanceof \DOMNameSpaceNode && $ns->localName !== 'xml') {
@@ -77,95 +78,49 @@ function xml_search($xml, $xpath)
             }
         }
     }
-    $ctx = $xml->node instanceof \DOMDocument ? $xml->doc->documentElement : $xml->node;
-    $list = @$xp->query((string) $xpath, $ctx ?: $xml->doc);
+    $ctx = $node instanceof \DOMDocument ? $doc->documentElement : $node;
+    $list = @$xp->query((string) $xpath, $ctx ?: $doc);
     $out = [];
     if ($list !== false) {
         foreach ($list as $n) {
-            $out[] = xml_wrap($xml->doc, $n);
+            $out[] = $n;
         }
     }
     return new \ArrayObject($out);
 }
 
-function xml_prop(Xml $xml, string $name)
+/** documentElement, or the node itself when already an element. @param mixed $node */
+function xml_root($node): ?\DOMElement
 {
-    $lk = \strtolower($name);
-    $node = $xml->node;
+    $node = as_dom($node);
+    if ($node instanceof \DOMDocument) {
+        return $node->documentElement;
+    }
+    if ($node instanceof \DOMElement) {
+        return $node;
+    }
+    $doc = $node->ownerDocument;
+    return $doc ? $doc->documentElement : null;
+}
 
-    if ($lk === 'xmlroot') {
-        $el = $xml->doc->documentElement;
-        return $el ? xml_wrap($xml->doc, $el) : null;
-    }
-    if ($lk === 'xmlname') {
-        if ($node instanceof \DOMDocument) {
-            $el = $node->documentElement;
-            return $el ? $el->nodeName : '';
-        }
-        return $node->nodeName;
-    }
-    if ($lk === 'xmltext') {
-        return xml_text_content($node);
-    }
-    if ($lk === 'xmlvalue') {
-        if ($node instanceof \DOMAttr || $node instanceof \DOMCharacterData) {
-            return (string) $node->nodeValue;
-        }
-        return xml_text_content($node);
-    }
-    if ($lk === 'xmlattributes') {
-        $attrs = new Struct([]);
-        $attrs->caseSensitive = true;
-        if ($node instanceof \DOMElement && $node->hasAttributes()) {
-            foreach ($node->attributes as $attr) {
-                $attrs[$attr->name] = $attr->value;
-            }
-        }
-        return $attrs;
-    }
-    if ($lk === 'xmlchildren') {
-        $kids = [];
-        foreach ($node->childNodes ?: [] as $child) {
-            if ($child->nodeType === XML_ELEMENT_NODE) {
-                $kids[] = xml_wrap($xml->doc, $child);
-            }
-        }
-        return new \ArrayObject($kids);
-    }
-
-    // Document: allow root element access by name (`doc.user`).
+/** @param mixed $node */
+function xml_name($node): string
+{
+    $node = as_dom($node);
     if ($node instanceof \DOMDocument) {
         $el = $node->documentElement;
-        if ($el && \strcasecmp($el->nodeName, $name) === 0) {
-            return xml_wrap($xml->doc, $el);
-        }
-        // Also try local-name match
-        if ($el && \strcasecmp($el->localName, $name) === 0) {
-            return xml_wrap($xml->doc, $el);
-        }
-        return null;
+        return $el ? $el->nodeName : '';
     }
-
-    // Element: first child element with matching name (case-insensitive).
-    if ($node instanceof \DOMElement) {
-        foreach ($node->childNodes as $child) {
-            if ($child->nodeType !== XML_ELEMENT_NODE) {
-                continue;
-            }
-            if (\strcasecmp($child->nodeName, $name) === 0 || \strcasecmp($child->localName, $name) === 0) {
-                return xml_wrap($xml->doc, $child);
-            }
-        }
-    }
-    return null;
+    return $node->nodeName;
 }
 
 /**
- * CF XmlText: concatenated *direct* text/CDATA children only (not nested element text).
- * e.g. `<p>before<b>bold</b>after</p>` → `"beforeafter"`.
+ * Direct text/CDATA children only (CF XmlText — not DOM textContent).
+ * @param mixed $node
  */
-function xml_text_content(\DOMNode $node): string
+function xml_text($node): string
 {
+    $node = as_dom($node);
     if ($node instanceof \DOMDocument) {
         $node = $node->documentElement;
         if (!$node) {
@@ -182,4 +137,115 @@ function xml_text_content(\DOMNode $node): string
         }
     }
     return $out;
+}
+
+/** @param mixed $node */
+function xml_value($node): string
+{
+    $node = as_dom($node);
+    if ($node instanceof \DOMAttr || $node instanceof \DOMCharacterData) {
+        return (string) $node->nodeValue;
+    }
+    return xml_text($node);
+}
+
+/** Single attribute — PHP DOMElement::getAttribute. @param mixed $node */
+function xml_attr($node, string $name): string
+{
+    $node = as_dom($node);
+    if ($node instanceof \DOMElement) {
+        return $node->getAttribute($name);
+    }
+    return '';
+}
+
+/** Attribute map. Prefer xml_attr() / getAttribute() when the name is known. @param mixed $node */
+function xml_attributes($node): Struct
+{
+    $node = as_dom($node);
+    $attrs = new Struct([]);
+    $attrs->caseSensitive = true;
+    if ($node instanceof \DOMElement && $node->hasAttributes()) {
+        foreach ($node->attributes as $attr) {
+            $attrs[$attr->name] = $attr->value;
+        }
+    }
+    return $attrs;
+}
+
+/** Element children only. @param mixed $node */
+function xml_children($node): \ArrayObject
+{
+    $node = as_dom($node);
+    $kids = [];
+    $from = $node instanceof \DOMDocument ? $node->documentElement : $node;
+    foreach ($from && $from->childNodes ? $from->childNodes : [] as $child) {
+        if ($child->nodeType === XML_ELEMENT_NODE) {
+            $kids[] = $child;
+        }
+    }
+    return new \ArrayObject($kids);
+}
+
+/**
+ * First child element with this name (CF `doc.library` / `el.book`).
+ * Native DOM has no property-by-tag-name — this is the PHP equivalent.
+ */
+function xml_child(\DOMNode $node, string $name): ?\DOMElement
+{
+    if ($node instanceof \DOMDocument) {
+        $el = $node->documentElement;
+        if ($el && (\strcasecmp($el->nodeName, $name) === 0 || \strcasecmp($el->localName, $name) === 0)) {
+            return $el;
+        }
+        return null;
+    }
+    if ($node instanceof \DOMElement) {
+        foreach ($node->childNodes as $child) {
+            if ($child->nodeType !== XML_ELEMENT_NODE) {
+                continue;
+            }
+            if (\strcasecmp($child->nodeName, $name) === 0 || \strcasecmp($child->localName, $name) === 0) {
+                return $child;
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Runtime fallback for dynamic / untyped access on a DOM node.
+ *
+ * @return mixed
+ */
+function xml_get(\DOMNode $node, string $name)
+{
+    switch (\strtolower($name)) {
+        case 'xmlroot':
+            return xml_root($node);
+        case 'xmlname':
+            return xml_name($node);
+        case 'xmltext':
+            return xml_text($node);
+        case 'xmlvalue':
+            return xml_value($node);
+        case 'xmlattributes':
+            return xml_attributes($node);
+        case 'xmlchildren':
+            return xml_children($node);
+        default:
+            return xml_child($node, $name);
+    }
+}
+
+/** @deprecated */
+function xml_prop($xml, string $name)
+{
+    return xml_get(as_dom($xml), $name);
+}
+
+/** @deprecated use xml_text */
+function xml_text_content(\DOMNode $node): string
+{
+    return xml_text($node);
 }

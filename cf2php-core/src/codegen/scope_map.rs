@@ -47,17 +47,30 @@ pub fn map_scope(
     diag: &mut DiagnosticCollector,
 ) -> String {
     match scope.to_lowercase().as_str() {
-        // Page/variables scope is a real array so structKeyExists(variables, ...) works.
-        // Identifiers are lowercased to mirror CF case-insensitive lookup.
-        // Keep bare `$name` inside functions/closures so PHP `use` captures and
-        // `$local['x'] = &$x` bindings keep working. Do NOT route through var_get
-        // here — that broke CFC methods and closure capture.
-        "" => format!("${}", name.to_lowercase()),
-        // Inside a CFC, `variables` is per-instance private state — not the page scope.
-        "variables" if emit_ctx::in_class() => {
-            format!("$this->variables['{}']", name.to_lowercase())
+        // Bare `this` / `super` in a CFC are the instance / parent.
+        "" if emit_ctx::in_class() && name.eq_ignore_ascii_case("this") => "$this".to_string(),
+        "" if emit_ctx::in_class() && name.eq_ignore_ascii_case("super") => "$this".to_string(),
+        // CFC methods: local → arguments → $this->property.
+        "" if emit_ctx::in_class() && emit_ctx::in_function() => {
+            format!(
+                "\\Cf\\component_var($this, $local, $arguments, '{}')",
+                name.to_lowercase()
+            )
         }
-        "variables" => format!("$GLOBALS['variables']['{}']", name.to_lowercase()),
+        // CFC constructor / init body: instance properties.
+        "" if emit_ctx::in_class() => {
+            format!(
+                "\\Cf\\component_var($this, null, null, '{}')",
+                name.to_lowercase()
+            )
+        }
+        // Page: plain PHP variables — never $GLOBALS.
+        "" => format!("${}", name.to_lowercase()),
+        // CFC `variables.x` / page `variables.x` → real property / plain var.
+        "variables" if emit_ctx::in_class() => {
+            format!("$this->{}", name.to_lowercase())
+        }
+        "variables" => format!("${}", name.to_lowercase()),
         "local" => format!("$local['{}']", name.to_lowercase()),
         "arguments" => format!("$arguments['{}']", name.to_lowercase()),
 
@@ -71,7 +84,11 @@ pub fn map_scope(
         ),
         "request" => format!("\\Cf\\Request::bag()['{}']", name.to_lowercase()),
         "cookie" => format!("$_COOKIE['{}']", name),
-        "this" => format!("$this->{}", name),
+        // `this.foo` → real PHP property (lowercased; AllowDynamicProperties for undeclared).
+        "this" => format!("$this->{}", name.to_lowercase()),
+
+        // Lucee/Adobe `static.foo` → native PHP static property.
+        "static" => format!("self::${}", name.to_lowercase()),
 
         // Custom tag / cfmodule scopes
         "attributes" => format!("$attributes['{}']", name.to_lowercase()),
@@ -149,7 +166,7 @@ mod tests {
 
     #[test]
     fn variables_scope() {
-        assert_eq!(map("variables", "x"), "$GLOBALS['variables']['x']");
+        assert_eq!(map("variables", "x"), "$x");
     }
 
     #[test]

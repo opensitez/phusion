@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 // ─── Source Location ─────────────────────────────────────────────────────────
 
@@ -189,6 +190,18 @@ pub enum Expression {
         properties: Vec<PropertyDecl>,
         init_body: Vec<Statement>,
         functions: Vec<Statement>,
+        #[serde(default)]
+        accessors: bool,
+        #[serde(default)]
+        hint: Option<String>,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        output: Option<bool>,
+        #[serde(default)]
+        extra: BTreeMap<String, String>,
+        #[serde(default)]
+        static_body: Vec<Statement>,
         loc: SourceLocation,
     },
     /// Script anonymous function / closure: `function(a, b) { ... }`
@@ -351,6 +364,9 @@ pub struct ArgumentDecl {
     pub required: bool,
     pub default: Option<Expression>,
     pub hint: Option<String>,
+    /// Extra attrs (`restargsource`, WireBox hints, …) for getComponentMetadata.
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -366,6 +382,9 @@ pub struct PropertyDecl {
     /// `required="true"` on the property (metadata only).
     #[serde(default)]
     pub required: bool,
+    /// Extra attrs (`inject`, `singleton`, …) preserved for WireBox / frameworks.
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
     pub loc: SourceLocation,
 }
 
@@ -444,6 +463,9 @@ pub enum Statement {
         /// `<cfargument hint="…">` (component metadata only).
         #[serde(default)]
         hint: Option<String>,
+        /// Extra attrs on `<cfargument>` / `<cfparam>` (e.g. `restArgSource`).
+        #[serde(default)]
+        extra: BTreeMap<String, String>,
         loc: SourceLocation,
     },
     Output {
@@ -502,6 +524,23 @@ pub enum Statement {
         /// `displayname="…"` (component metadata only).
         #[serde(default)]
         display_name: Option<String>,
+        /// `roles="a,b"` — required roles for the method (metadata + future auth).
+        #[serde(default)]
+        roles: Option<String>,
+        /// `static` modifier (script) → PHP static method.
+        #[serde(default)]
+        is_static: bool,
+        /// `final` / `abstract` → PHP keywords.
+        #[serde(default)]
+        is_final: bool,
+        #[serde(default)]
+        is_abstract: bool,
+        /// `async` modifier (preserved for meta; no async runtime yet).
+        #[serde(default)]
+        is_async: bool,
+        /// Extra attrs: `httpmethod`, `restpath`, `returnformat`, `produces`, WireBox, …
+        #[serde(default)]
+        extra: BTreeMap<String, String>,
         loc: SourceLocation,
     },
     ComponentDecl {
@@ -514,8 +553,17 @@ pub enum Statement {
         /// Pseudo-constructor body: top-level statements inside cfcomponent (not functions).
         init_body: Vec<Statement>,
         functions: Vec<Statement>,
+        /// `static { … }` once-per-type initializer body.
+        #[serde(default)]
+        static_body: Vec<Statement>,
         /// `accessors="true"` on the component → auto getX/setX for every property.
         accessors: bool,
+        /// Component-level `output=` default for methods that omit it.
+        #[serde(default)]
+        output: Option<bool>,
+        /// Extra attrs: `rest`, `restpath`, `singleton`, `persistent`, …
+        #[serde(default)]
+        extra: BTreeMap<String, String>,
         loc: SourceLocation,
     },
     /// `<cfinterface>` / script `interface { }` — function stubs only.
@@ -523,6 +571,17 @@ pub enum Statement {
         name: String,
         extends: Vec<String>,
         functions: Vec<Statement>,
+        #[serde(default)]
+        hint: Option<String>,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        extra: BTreeMap<String, String>,
+        loc: SourceLocation,
+    },
+    /// Script `static { … }` (folded into ComponentDecl.static_body when inside a CFC).
+    StaticBlock {
+        body: Vec<Statement>,
         loc: SourceLocation,
     },
     /// `<cfproperty>` / script `property` (component body only; folded into ComponentDecl).
@@ -535,6 +594,14 @@ pub enum Statement {
         hint: Option<String>,
         #[serde(default)]
         required: bool,
+        #[serde(default)]
+        extra: BTreeMap<String, String>,
+        loc: SourceLocation,
+    },
+    /// Script `import foo.bar;` / `import "pkg.*";` — registers component short-name aliases.
+    Import {
+        path: String,
+        wildcard: bool,
         loc: SourceLocation,
     },
     Return_ {
@@ -812,6 +879,7 @@ impl Statement {
             Statement::FunctionDecl { loc, .. } => loc,
             Statement::ComponentDecl { loc, .. } => loc,
             Statement::InterfaceDecl { loc, .. } => loc,
+            Statement::StaticBlock { loc, .. } => loc,
             Statement::Property { loc, .. } => loc,
             Statement::Try { loc, .. } => loc,
             Statement::Throw { loc, .. } => loc,
@@ -825,6 +893,7 @@ impl Statement {
             Statement::Module { loc, .. } => loc,
             Statement::Associate { loc, .. } => loc,
             Statement::ImportTaglib { loc, .. } => loc,
+            Statement::Import { loc, .. } => loc,
             Statement::Abort { loc, .. } => loc,
             Statement::Location { loc, .. } => loc,
             Statement::Lock { loc, .. } => loc,

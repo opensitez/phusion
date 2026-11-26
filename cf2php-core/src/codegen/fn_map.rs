@@ -1238,6 +1238,8 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             format!("\\Cf\\is_instance_of({}, {})", get(args, 0), get(args, 1))
         }
         "GETMETADATA" | "GETCOMPONENTMETADATA" => format!("\\Cf\\get_metadata({})", get(args, 0)),
+        "GETFUNCTIONLIST" => "\\Cf\\get_function_list()".to_string(),
+        "ISUSERINROLE" => format!("\\Cf\\is_user_in_role({})", get(args, 0)),
         "GETAPPLICATIONSETTINGS" => "\\Cf\\get_application_settings()".to_string(),
 
         // ─── Object / Component ────────────────────────────────────────────────
@@ -1268,10 +1270,12 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 
         // ─── Utility Functions ────────────────────────────────────────────────
         "WRITELOG" => format!("error_log({})", get(args, 0)),
-        "WRITEOUTPUT" => format!("\\Cf\\write_output({})", get(args, 0)),
+        // CF writeOutput → echo (Value::string so true→"true", not PHP's "1").
+        "WRITEOUTPUT" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
         "SERIALIZEJSON" => format!("\\Cf\\serialize_json({})", get(args, 0)),
         "DESERIALIZEJSON" => format!("\\Cf\\deserialize_json({})", get(args, 0)),
-        "XMLPARSE" => format!("\\Cf\\xml_parse({})", get(args, 0)),
+        // DOMDocument::loadXML is instance+bool; thin wrap returns the document.
+        "XMLPARSE" => format!("\\Cf\\dom_load_xml({})", get(args, 0)),
         "XMLFORMAT" => format!("\\Cf\\xml_format({})", get(args, 0)),
         "XMLSEARCH" => format!(
             "\\Cf\\xml_search({}, {})",
@@ -1279,7 +1283,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             get(args, 1)
         ),
         "ISXML" | "ISXMLDOC" | "ISXMLELEM" | "ISXMLNODE" => {
-            format!("({} instanceof \\Cf\\Xml)", get(args, 0))
+            format!("({} instanceof \\DOMNode)", get(args, 0))
         }
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
         "TOBINARY" => format!("new \\Cf\\Binary(base64_decode({}))", get(args, 0)),
@@ -1391,11 +1395,145 @@ pub fn resolve_named_args(name: &str, named: &[(String, String)]) -> Option<Vec<
     )
 }
 
-/// Returns true when `name` is a known CF built-in function that has no PHP mapping.
+/// Returns true when `name` is a known CF built-in that has no PHP mapping yet.
+/// Used so transpile emits E003 instead of a bare PHP call that fails at runtime.
 pub fn is_known_unmapped_builtin(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    if map_function(&upper, &[]).is_some() {
+        return false;
+    }
+    is_known_cf_builtin(&upper)
+}
+
+/// Catalogue of CF / Lucee built-in function names (mapped + still missing).
+/// Unmapped names in this set surface as E003; unknown names still fall through
+/// so user UDFs keep working.
+pub fn is_known_cf_builtin(name: &str) -> bool {
     matches!(
         name.to_uppercase().as_str(),
-        "GETTOKEN" | "LISTVALUECOUNT"
+        // ── security / encoding ──
+        "ENCODEFORHTML" | "ENCODEFORHTMLATTRIBUTE" | "ENCODEFORJAVASCRIPT"
+            | "ENCODEFORURL" | "ENCODEFORXML" | "ENCODEFORXPATH" | "ENCODEFORCSS"
+            | "ENCODEFORLDAP" | "ENCODEFORDN" | "CANONICALIZE" | "HMAC"
+            | "GENERATESECRETKEY" | "ENCRYPT" | "DECRYPT" | "ENCRYPTBINARY"
+            | "DECRYPTBINARY" | "HASH" | "GETAUTHUSER" | "ISUSERINROLE"
+            | "ISUSERLOGGEDIN" | "GETUSERROLES"
+        // ── dynamic evaluation ──
+        | "EVALUATE" | "DE" | "IIF" | "SETVARIABLE" | "GETVARIABLE"
+            | "PRECISIONEVALUATE"
+        // ── dump / output / flow ──
+        | "WRITEDUMP" | "WRITEOUTPUT" | "ECHO" | "ABORT" | "LOCATION"
+            | "THROW" | "RETHROW"
+        // ── JSON / serialize ──
+        | "ISJSON" | "SERIALIZEJSON" | "DESERIALIZEJSON" | "SERIALIZE"
+            | "DESERIALIZE" | "TOSCRIPT"
+        // ── empty / type / meta ──
+        | "ISEMPTY" | "ISNULL" | "ISARRAY" | "ISSTRUCT" | "ISQUERY"
+            | "ISDATE" | "ISBINARY" | "ISBOOLEAN" | "ISNUMERIC" | "ISSIMPLEVALUE"
+            | "ISOBJECT" | "ISCUSTOMFUNCTION" | "ISCLOSURE" | "ISDEFINED"
+            | "ISVALID" | "ISXML" | "ISXMLDOC" | "ISXMLELEM" | "ISXMLNODE"
+            | "ISXMLROOT" | "ISTIMESPAN" | "ISLEAPYEAR" | "ISINSTANCEOF"
+            | "GETMETADATA" | "GETCOMPONENTMETADATA" | "GETFUNCTIONCALLEDBY"
+            | "GETFUNCTIONLIST" | "GETAPPLICATIONMETADATA" | "GETPAGECONTEXT"
+            | "DUPLICATE" | "ASTYPE"
+        // ── path / request / env ──
+        | "GETTEMPFILE" | "GETTEMPDIRECTORY" | "GETCURRENTTEMPLATEPATH"
+            | "GETBASETEMPLATEPATH" | "GETCONTEXTROOT" | "GETDIRECTORYFROMPATH"
+            | "GETFILEFROMPATH" | "EXPANDPATH" | "GETHTTPREQUESTDATA"
+            | "GETHTTPTIMESTRING" | "GETTICKCOUNT" | "CREATEGUID" | "CREATEUUID"
+            | "GETLOCALHOSTIP" | "GETVFSMETADATA" | "GETPROFILESTRING"
+            | "SETPROFILESTRING" | "GETPROFILESECTIONS" | "GETBUILTINFUNCTION"
+        // ── file streaming / upload ──
+        | "FILEOPEN" | "FILEREAD" | "FILEREADLINE" | "FILEWRITE" | "FILEAPPEND"
+            | "FILECLOSE" | "FILEISEOF" | "FILEEXISTS" | "FILECOPY" | "FILEMOVE"
+            | "FILEDELETE" | "FILEUPLOAD" | "FILEUPLOADALL" | "FILEINFO"
+            | "FILESETACCESSMODE" | "FILESETATTRIBUTE" | "FILESETLASTMODIFIED"
+            | "GETFILEINFO" | "DIRECTORYEXISTS" | "DIRECTORYLIST" | "DIRECTORYCREATE"
+            | "DIRECTORYDELETE" | "DIRECTORYCOPY" | "DIRECTORYRENAME"
+        // ── cache / session / async ──
+        | "CACHEGET" | "CACHEPUT" | "CACHEREMOVE" | "CACHECLEAR" | "CACHEGETALLIDS"
+            | "CACHEGETMETADATA" | "CACHEGETPROPERTIES" | "CACHESETPROPERTIES"
+            | "SESSIONINVALIDATE" | "SESSIONROTATE" | "SESSIONSTARTSESSION"
+            | "RUNASYNC" | "THREADJOIN" | "THREADTERMINATE" | "ISTHREADALIVE"
+            | "CFTHREAD"
+        // ── string / list extras ──
+        | "GETTOKEN" | "LISTVALUECOUNT" | "LISTVALUECOUNTNOCASE" | "LISTINSERTAT"
+            | "LISTRESTAT" | "LISTCONTAINS" | "LISTCONTAINSNOCASE" | "LISTCOMPACT"
+            | "LISTEVERY" | "LISTFILTER" | "LISTMAP" | "LISTREDUCE" | "LISTSOME"
+            | "LISTEACH" | "LISTINDEXEXISTS" | "LISTITEMTRIM" | "LISTREMOVEDUPLICATES"
+            | "LJUSTIFY" | "RJUSTIFY" | "CJUSTIFY" | "REMOVECHARS" | "INSERT"
+            | "WRAP" | "SPANEXCLUDING" | "SPANINCLUDING" | "REESCAPE" | "REFIND"
+            | "REFINDNOCASE" | "REMATCH" | "REMATCHNOCASE" | "REREPLACE"
+            | "REREPLACENOCASE" | "UCASE" | "LCASE" | "TRIM" | "LTRIM" | "RTRIM"
+            | "LEN" | "LENGTH" | "LEFT" | "RIGHT" | "MID" | "REVERSE" | "FIND"
+            | "FINDNOCASE" | "FINDONEOF" | "REPLACE" | "REPLACENOCASE" | "REPLACELIST"
+            | "COMPARE" | "COMPARENOCASE" | "ASC" | "CHR" | "VAL" | "HTMLCODEFORMAT"
+            | "HTMLEDITFORMAT" | "JSSTRINGFORMAT" | "URLENCODEDFORMAT" | "URLDECODE"
+            | "YESNOFORMAT" | "TRUEFALSEFORMAT" | "PARSENUMBER"
+            | "TOSTRING" | "TOBINARY" | "TOBASE64" | "TONUMERIC" | "TOJSON"
+        // ── list core ──
+        | "LISTAPPEND" | "LISTPREPEND" | "LISTFIND" | "LISTFINDNOCASE" | "LISTFIRST"
+            | "LISTLAST" | "LISTLEN" | "LISTLENGTH" | "LISTGETAT" | "LISTSETAT"
+            | "LISTDELETEAT" | "LISTCHANGEDELIMS" | "LISTQUALIFY" | "LISTSORT"
+            | "LISTTOARRAY" | "ARRAYTOLIST"
+        // ── array ──
+        | "ARRAYFINDALL" | "ARRAYFINDALLNOCASE" | "ARRAYMERGE" | "ARRAYMEDIAN"
+            | "ARRAYINDEXEXISTS" | "ARRAYISDEFINED" | "ARRAYNEWNEXT"
+            | "ARRAYNEW" | "ARRAYAPPEND" | "ARRAYPREPEND" | "ARRAYLEN" | "ARRAYLENGTH"
+            | "ARRAYISEMPTY" | "ARRAYDELETE" | "ARRAYDELETEAT" | "ARRAYDELETENOCASE"
+            | "ARRAYFIND" | "ARRAYFINDNOCASE" | "ARRAYCONTAINS" | "ARRAYCONTAINSNOCASE"
+            | "ARRAYINSERTAT" | "ARRAYSET" | "ARRAYRESIZE" | "ARRAYSWAP" | "ARRAYSORT"
+            | "ARRAYSLICE" | "ARRAYREVERSE" | "ARRAYSUM" | "ARRAYAVG" | "ARRAYMIN"
+            | "ARRAYMAX" | "ARRAYEACH" | "ARRAYMAP" | "ARRAYFILTER" | "ARRAYREDUCE"
+            | "ARRAYEVERY" | "ARRAYSOME" | "ARRAYCLEAR" | "ARRAYTOSTRUCT"
+        // ── struct ──
+        | "STRUCTSORT" | "STRUCTTOSORTED" | "STRUCTEQUALS" | "STRUCTISCASESENSITIVE"
+            | "STRUCTNEW" | "STRUCTAPPEND" | "STRUCTCLEAR" | "STRUCTCOPY" | "STRUCTCOUNT"
+            | "STRUCTDELETE" | "STRUCTFIND" | "STRUCTFINDKEY" | "STRUCTFINDVALUE"
+            | "STRUCTINSERT" | "STRUCTISEMPTY" | "STRUCTKEYARRAY" | "STRUCTKEYEXISTS"
+            | "STRUCTKEYLIST" | "STRUCTUPDATE" | "STRUCTEACH" | "STRUCTMAP"
+            | "STRUCTFILTER" | "STRUCTREDUCE" | "STRUCTEVERY" | "STRUCTSOME"
+            | "STRUCTGET" | "STRUCTHASKEY"
+        // ── query ──
+        | "QUERYGETROW" | "QUERYEVERY" | "QUERYSOME" | "QUERYCOLUMNARRAY"
+            | "QUERYNEW" | "QUERYADDROW" | "QUERYSETCELL" | "QUERYADDCOLUMN"
+            | "QUERYCOLUMNEXISTS" | "QUERYCOLUMNDATA" | "QUERYDELETECOLUMN"
+            | "QUERYDELETEROW" | "QUERYEXECUTE" | "QUERYFILTER" | "QUERYMAP"
+            | "QUERYREDUCE" | "QUERYREVERSE" | "QUERYROWDATA" | "QUERYSLICE"
+            | "QUERYSORT" | "QUERYEACH" | "QUERYCURRENTROW" | "QUERYRECORDCOUNT"
+            | "VALUELIST" | "QUOTEDVALUELIST"
+        // ── date ──
+        | "MONTHASSTRING" | "DAYOFWEEKASSTRING" | "FIRSTDAYOFMONTH" | "DAYSINYEAR"
+            | "DAYSINMONTH" | "NOW" | "NOWUTC" | "CREATEDATE" | "CREATEDATETIME"
+            | "CREATETIME" | "CREATETIMESPAN" | "CREATEODBCDATE" | "CREATEODBCTIME"
+            | "CREATEODBCDATETIME" | "DATEADD" | "DATEDIFF" | "DATECOMPARE" | "DATEPART"
+            | "DATEFORMAT" | "TIMEFORMAT" | "DATETIMEFORMAT" | "DATECONVERT"
+            | "PARSEDATETIME" | "LSPARSEDATETIME" | "YEAR" | "MONTH"
+            | "DAY" | "DAYOFWEEK" | "DAYOFYEAR" | "HOUR" | "MINUTE" | "SECOND"
+            | "WEEK" | "QUARTER" | "GETTIMEZONEINFO" | "SETTIMEZONE" | "LSDATEFORMAT"
+            | "LSTIMEFORMAT" | "LSDATETIMEFORMAT" | "LSISDATE" | "LSISCURRENCY"
+            | "LSISNUMERIC" | "LSNUMBERFORMAT" | "LSCURRENCYFORMAT"
+            | "LSEUROCURRENCYFORMAT"
+        // ── math ──
+        | "ABS" | "SGN" | "SQR" | "LOG" | "LOG10" | "EXP" | "FIX" | "INT" | "ROUND"
+            | "CEILING" | "FLOOR" | "MIN" | "MAX" | "PI" | "RAND" | "RANDOMIZE"
+            | "RANGRANGE" | "ATN" | "COS" | "SIN" | "TAN" | "INPUTBASEN" | "FORMATBASEN"
+            | "NUMBERFORMAT" | "DECIMALFORMAT" | "DOLLARFORMAT"
+        // ── xml ──
+        | "XMLTRANSFORM" | "XMLNEW" | "XMLCHILDNEW" | "XMLPARSE" | "XMLSEARCH"
+            | "XMLVALIDATE" | "XMLGETNODETYPE" | "XMLELEMNEW" | "XMLFORMAT"
+        // ── ORM / image / spreadsheet / misc ──
+        | "ORMEXECUTEQUERY" | "ORMGETSESSION" | "ORMCLEARSESSION" | "ORMFLUSH"
+            | "ORMRELOAD" | "ENTITYLOAD" | "ENTITYLOADBYPK" | "ENTITYLOADBYEXAMPLE"
+            | "ENTITYNEW" | "ENTITYSAVE" | "ENTITYDELETE" | "ENTITYTOQUERY"
+            | "ENTITYNAMEARRAY" | "ENTITYNAMEARRAYBYID"
+            | "IMAGENEW" | "IMAGEREAD" | "IMAGEWRITE" | "IMAGEGETWIDTH"
+            | "IMAGEGETHEIGHT" | "IMAGERESIZE" | "IMAGECROP" | "IMAGEROTATE"
+            | "IMAGEGRAYSCALE" | "IMAGEBLUR" | "IMAGESHARPEN" | "IMAGEINFO"
+            | "SPREADSHEETNEW" | "SPREADSHEETREAD" | "SPREADSHEETWRITE"
+            | "SPREADSHEETADDROW" | "SPREADSHEETADDCOLUMN" | "SPREADSHEETFORMATROW"
+            | "OBJECTLOAD" | "OBJECTSAVE" | "OBJECTEQUALS" | "CREATEOBJECT"
+            | "INVOKE" | "APPLICATIONSTOP" | "APPLICATIONSTART"
     )
 }
 
@@ -1509,6 +1647,18 @@ mod tests {
     #[test]
     fn unmapped_returns_none() {
         assert!(map_function("SomeObscureFunction", &[]).is_none());
+    }
+
+    #[test]
+    fn known_unmapped_builtins_detect_high_traffic_names() {
+        assert!(is_known_unmapped_builtin("encodeForHTML"));
+        assert!(is_known_unmapped_builtin("evaluate"));
+        assert!(is_known_unmapped_builtin("writeDump"));
+        assert!(is_known_unmapped_builtin("isJSON"));
+        assert!(is_known_unmapped_builtin("getToken"));
+        assert!(!is_known_unmapped_builtin("arrayLen"));
+        assert!(!is_known_unmapped_builtin("writeOutput"));
+        assert!(!is_known_unmapped_builtin("myCustomHelper"));
     }
 
     #[test]

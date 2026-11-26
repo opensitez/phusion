@@ -412,6 +412,7 @@ fn lower_cf_param(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector,
         min,
         max,
         hint: None,
+        extra: Default::default(),
         loc: l,
     }
 }
@@ -688,6 +689,13 @@ fn lower_cf_function(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     };
     let return_type = get_attr(&attrs, "returntype");
     let output = get_attr(&attrs, "output").map(|v| v.to_lowercase() != "false").unwrap_or(true);
+    let roles = get_attr(&attrs, "roles");
+    let extra = crate::parser::expr_parser::collect_extra_attrs(
+        &attrs,
+        &[
+            "name", "access", "returntype", "output", "hint", "displayname", "roles",
+        ],
+    );
 
     let body_stmts = cf_body_pair(pair)
         .map(|p| lower_body(p, file, diag))
@@ -698,8 +706,23 @@ fn lower_cf_function(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     let mut body = Vec::new();
     for stmt in body_stmts {
         match stmt {
-            Statement::Param { name, type_hint, default, required, hint, .. } => {
-                args.push(ArgumentDecl { name, type_hint, required, default, hint });
+            Statement::Param {
+                name,
+                type_hint,
+                default,
+                required,
+                hint,
+                extra,
+                ..
+            } => {
+                args.push(ArgumentDecl {
+                    name,
+                    type_hint,
+                    required,
+                    default,
+                    hint,
+                    extra,
+                });
             }
             other => body.push(other),
         }
@@ -707,7 +730,28 @@ fn lower_cf_function(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
 
     let hint = get_attr(&attrs, "hint");
     let display_name = get_attr(&attrs, "displayname");
-    Statement::FunctionDecl { name, access, return_type, output, args, body, hint, display_name, loc: l }
+    let flag = |k: &str| {
+        get_attr(&attrs, k)
+            .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+            .unwrap_or(false)
+    };
+    Statement::FunctionDecl {
+        name,
+        access,
+        return_type,
+        output,
+        args,
+        body,
+        hint,
+        display_name,
+        roles,
+        is_static: flag("static"),
+        is_final: flag("final"),
+        is_abstract: flag("abstract"),
+        is_async: flag("async"),
+        extra,
+        loc: l,
+    }
 }
 
 fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -718,6 +762,10 @@ fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
         .map(|v| v.to_lowercase() == "true")
         .unwrap_or(false);
     let default = get_attr_expr(&attrs, "default");
+    let extra = crate::parser::expr_parser::collect_extra_attrs(
+        &attrs,
+        &["name", "type", "required", "default", "hint"],
+    );
     // Reuse Param to carry argument info — tag_gen converts these back to ArgumentDecl
     Statement::Param {
         name,
@@ -728,6 +776,7 @@ fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
         min: None,
         max: None,
         hint: get_attr(&attrs, "hint"),
+        extra,
         loc: l,
     }
 }
@@ -760,6 +809,13 @@ fn lower_cf_component(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
     let hint = get_attr(&attrs, "hint");
     let display_name = get_attr(&attrs, "displayname");
     let accessors = attr_bool(&attrs, "accessors").unwrap_or(false);
+    let output = attr_bool(&attrs, "output");
+    let extra = crate::parser::expr_parser::collect_extra_attrs(
+        &attrs,
+        &[
+            "displayname", "name", "extends", "implements", "hint", "accessors", "output",
+        ],
+    );
 
     let body_stmts = cf_body_pair(pair)
         .map(|p| lower_body(p, file, diag))
@@ -770,22 +826,94 @@ fn lower_cf_component(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
     let mut init_body = Vec::new();
     for stmt in body_stmts {
         match stmt {
-            Statement::Property { name: n, type_hint, default, getter, setter, hint, required, loc: pl } => {
-                properties.push(PropertyDecl { name: n, type_hint, default, hint, getter, setter, required, loc: pl });
-            }
-            Statement::Param { name: n, type_hint, default, loc: pl, .. } => {
+            Statement::Property {
+                name: n,
+                type_hint,
+                default,
+                getter,
+                setter,
+                hint,
+                required,
+                extra,
+                loc: pl,
+            } => {
                 properties.push(PropertyDecl {
-                    name: n, type_hint, default, hint: None, getter: None, setter: None, required: false, loc: pl,
+                    name: n,
+                    type_hint,
+                    default,
+                    hint,
+                    getter,
+                    setter,
+                    required,
+                    extra,
+                    loc: pl,
                 });
             }
-            f @ Statement::FunctionDecl { .. } => functions.push(f),
+            Statement::Param {
+                name: n,
+                type_hint,
+                default,
+                extra,
+                loc: pl,
+                ..
+            } => {
+                properties.push(PropertyDecl {
+                    name: n,
+                    type_hint,
+                    default,
+                    hint: None,
+                    getter: None,
+                    setter: None,
+                    required: false,
+                    extra,
+                    loc: pl,
+                });
+            }
+            mut f @ Statement::FunctionDecl { .. } => {
+                // Inherit component output= when the function did not set it explicitly
+                // via attribute — tag functions always parse output (default true), so
+                // only apply when component wants output=false and fn still defaults true
+                // with no "output" in extras… Keep simple: leave function output as-is;
+                // tag_gen applies component default when emitting if needed.
+                let _ = &mut f;
+                functions.push(f);
+            }
             other => init_body.push(other),
         }
     }
 
+    let mut static_body = Vec::new();
+    let mut filtered_init = Vec::new();
+    for stmt in init_body {
+        match stmt {
+            Statement::StaticBlock { body, .. } => static_body.extend(body),
+            nested @ (Statement::ComponentDecl { .. } | Statement::InterfaceDecl { .. }) => {
+                diag.warning(
+                    codes::W001,
+                    file,
+                    nested.loc().start_line,
+                    nested.loc().start_col,
+                    "Nested component/interface declaration ignored inside outer type body",
+                );
+            }
+            other => filtered_init.push(other),
+        }
+    }
+
     Statement::ComponentDecl {
-        name, extends, implements, hint, display_name,
-        properties, init_body, functions, accessors, loc: l,
+        name,
+        extends,
+        implements,
+        hint,
+        display_name,
+        properties,
+        init_body: filtered_init,
+        functions,
+        static_body,
+        accessors,
+        output,
+        extra,
+        loc: l,
     }
 }
 
@@ -819,7 +947,21 @@ fn lower_cf_interface(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
         .into_iter()
         .filter(|s| matches!(s, Statement::FunctionDecl { .. }))
         .collect();
-    Statement::InterfaceDecl { name, extends, functions, loc: l }
+    let hint = get_attr(&attrs, "hint");
+    let display_name = get_attr(&attrs, "displayname");
+    let extra = crate::parser::expr_parser::collect_extra_attrs(
+        &attrs,
+        &["name", "displayname", "extends", "hint"],
+    );
+    Statement::InterfaceDecl {
+        name,
+        extends,
+        functions,
+        hint,
+        display_name,
+        extra,
+        loc: l,
+    }
 }
 
 /// `<cfobject type="component" component="pkg.Name" name="var">` → `var = createObject("component", "pkg.Name")`.
@@ -877,6 +1019,10 @@ fn lower_cf_property(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
     let name = get_attr(&attrs, "name").unwrap_or_default();
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");
+    let extra = crate::parser::expr_parser::collect_extra_attrs(
+        &attrs,
+        &["name", "type", "default", "getter", "setter", "hint", "required"],
+    );
     Statement::Property {
         name,
         type_hint,
@@ -885,6 +1031,7 @@ fn lower_cf_property(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
         setter: attr_bool(&attrs, "setter"),
         hint: get_attr(&attrs, "hint"),
         required: attr_bool(&attrs, "required").unwrap_or(false),
+        extra,
         loc: l,
     }
 }
@@ -1103,14 +1250,26 @@ fn lower_cf_import(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector,
             Statement::ImportTaglib { taglib, prefix, loc: l }
         }
         _ => {
-            // `<cfimport path=…>` (Java/CFC import) is not a custom-tag taglib.
+            // `<cfimport path="pkg.Foo">` / `path="pkg.*"` → PHP `use` / component alias.
+            if let Some(path_raw) = get_attr(&attrs, "path") {
+                let (path, wildcard) = if let Some(p) = path_raw.strip_suffix(".*") {
+                    (p.to_string(), true)
+                } else {
+                    (path_raw, false)
+                };
+                return Statement::Import {
+                    path,
+                    wildcard,
+                    loc: l,
+                };
+            }
             let raw = pair.as_str().to_string();
             diag.error(
                 codes::E002,
                 file,
                 l.start_line,
                 l.start_col,
-                "Unsupported tag: <cfimport> (requires taglib and prefix attributes)",
+                "Unsupported tag: <cfimport> (requires taglib+prefix or path)",
             );
             Statement::UnsupportedTag {
                 name: "cfimport".to_string(),

@@ -152,8 +152,69 @@ final class Access
         }
     }
 
+    /**
+     * Soft CF access checks for MetaAttr(roles= / access=package) before member invoke.
+     * Package: only enforced between different App\ namespaces (pages may still call).
+     */
+    public static function assertMethodAllowed($object, string $method): void
+    {
+        if (!\is_object($object) || !\class_exists(__NAMESPACE__ . '\\MetaAttr', false)) {
+            return;
+        }
+        try {
+            $rc = new \ReflectionClass($object);
+            $rm = null;
+            foreach ($rc->getMethods() as $m) {
+                if (\strcasecmp($m->getName(), $method) === 0) {
+                    $rm = $m;
+                    break;
+                }
+            }
+            if ($rm === null) {
+                return;
+            }
+            $attrs = $rm->getAttributes(MetaAttr::class);
+            if (!$attrs) {
+                return;
+            }
+            /** @var MetaAttr $a */
+            $a = $attrs[0]->newInstance();
+            if ($a->roles !== null && $a->roles !== '' && \function_exists(__NAMESPACE__ . '\\user_has_roles')) {
+                if (!user_has_roles($a->roles)) {
+                    throw new ExpressionException('User is not in required role(s) for method ' . $method);
+                }
+            }
+            if (($a->access ?? '') === 'package') {
+                $objNs = $rc->getNamespaceName();
+                $callerNs = null;
+                foreach (\debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS, 8) as $frame) {
+                    if (!empty($frame['class']) && \strcasecmp((string) $frame['class'], $rc->getName()) !== 0) {
+                        $callerNs = (new \ReflectionClass($frame['class']))->getNamespaceName();
+                        break;
+                    }
+                }
+                // Soft: only when another App\ class in a different namespace calls in.
+                if ($callerNs !== null
+                    && \stripos($objNs, 'App') === 0
+                    && \stripos($callerNs, 'App') === 0
+                    && \strcasecmp($objNs, $callerNs) !== 0) {
+                    throw new ExpressionException('Package method ' . $method . ' is not accessible from ' . $callerNs);
+                }
+            }
+        } catch (ExpressionException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            // Reflection / attribute failures are non-fatal for soft checks.
+        }
+    }
+
     public static function property($object, string $name)
     {
+        // Native DOM: child element by name (`doc.library`). Special CF members are
+        // rewritten at emit time to documentElement / nodeName / xml_text / ….
+        if ($object instanceof \DOMNode && \function_exists(__NAMESPACE__.'\\xml_get')) {
+            return xml_get($object, $name);
+        }
         if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($object)) {
             $lk = \strtolower($name);
             if ($lk === 'recordcount' || $lk === 'record_count') {
@@ -306,6 +367,264 @@ final class Access
     }
 }
 
+/**
+ * CF member-function dispatch: `"hi".len()`, `arr.map(cb)`, `st.keyExists(k)`,
+ * plus CFC methods and callable struct/array keys.
+ */
+final class Member
+{
+    public static function call($object, string $method, ...$args)
+    {
+        $m = \strtolower($method);
+
+        // CFC / plain object method or onMissingMethod proxy.
+        if (\is_object($object)
+            && !($object instanceof \ArrayObject)
+            && !($object instanceof \stdClass)
+            && !(function_exists(__NAMESPACE__.'\\is_query') && is_query($object))) {
+            Access::assertMethodAllowed($object, $method);
+            $prop = Access::property($object, $method);
+            if (\is_callable($prop)) {
+                // Coerce CF "yes"/"4" into native bool / int|float before PHP type checks.
+                return apply($prop, $args);
+            }
+        }
+
+        // Callable stored on a struct/array key (`callbacks.transform(x)`).
+        if (\is_array($object) || $object instanceof \ArrayObject) {
+            $prop = Access::property($object, $method);
+            if (\is_callable($prop)) {
+                return apply($prop, $args);
+            }
+        }
+
+        if ($m === 'len' || $m === 'length') {
+            return self::len($object);
+        }
+        if ($m === 'isempty') {
+            return self::len($object) === 0;
+        }
+
+        $fn = self::resolve($object, $m);
+        if ($fn !== null) {
+            return $fn($object, ...$args);
+        }
+
+        throw new ExpressionException('No matching Method ['.$method.'] found');
+    }
+
+    private static function len($object): int
+    {
+        if (\is_string($object) || \is_numeric($object) || \is_bool($object)) {
+            return \strlen(Value::string($object));
+        }
+        if (function_exists(__NAMESPACE__.'\\is_query') && is_query($object)) {
+            return (int) query_record_count($object);
+        }
+        if ($object instanceof Struct || (\is_array($object) && !Access::isList($object))) {
+            return \count(Value::toArray($object));
+        }
+        if (\is_array($object) || $object instanceof \ArrayObject) {
+            return (int) array_len($object);
+        }
+        if ($object instanceof \DateTimeInterface) {
+            return \strlen($object->format('Y-m-d H:i:s'));
+        }
+        if (\is_object($object)) {
+            return \count(\get_object_vars($object));
+        }
+        return \strlen(Value::string($object));
+    }
+
+    /** @return (callable)|null */
+    private static function resolve($object, string $m)
+    {
+        $isQuery = function_exists(__NAMESPACE__.'\\is_query') && is_query($object);
+        $isDate = $object instanceof \DateTimeInterface;
+        $isList = !$isQuery && (\is_array($object) || $object instanceof \ArrayObject) && Access::isList($object);
+        $isStruct = !$isQuery && !$isList && (
+            $object instanceof Struct
+            || $object instanceof \stdClass
+            || (\is_array($object) && !Access::isList($object))
+            || ($object instanceof \ArrayObject && !Access::isList($object))
+        );
+        $isString = !$isQuery && !$isDate && !$isList && !$isStruct
+            && (\is_string($object) || \is_numeric($object) || \is_bool($object) || $object === null);
+
+        if ($isQuery) {
+            return match ($m) {
+                'recordcount' => fn($q) => query_record_count($q),
+                'columnlist' => fn($q) => query_column_list($q),
+                'columndata' => fn($q, $col) => query_column_data($q, $col),
+                'map' => fn($q, $cb) => query_map($q, $cb),
+                'filter' => fn($q, $cb) => query_filter($q, $cb),
+                'each' => fn($q, $cb) => query_each($q, $cb),
+                'rowdata' => fn($q, $row) => query_row_data($q, $row),
+                default => null,
+            };
+        }
+
+        if ($isDate) {
+            return match ($m) {
+                'year' => fn($d) => (int) dt($d)->format('Y'),
+                'month' => fn($d) => (int) dt($d)->format('n'),
+                'day' => fn($d) => (int) dt($d)->format('j'),
+                'hour' => fn($d) => (int) dt($d)->format('G'),
+                'minute' => fn($d) => (int) dt($d)->format('i'),
+                'second' => fn($d) => (int) dt($d)->format('s'),
+                'dateformat' => fn($d, $mask = 'dd-mmm-yy') => date_format($d, $mask),
+                'timeformat' => fn($d, $mask = 'hh:mm tt') => time_format($d, $mask),
+                'dateadd' => fn($d, $part, $n) => date_add($part, $n, $d),
+                'datediff' => fn($d, $part, $other) => date_diff($part, $d, $other),
+                default => null,
+            };
+        }
+
+        if ($isList) {
+            return match ($m) {
+                'append' => fn($a, $v, $merge = false) => array_append($a, $v, $merge),
+                'prepend' => fn($a, $v) => array_prepend($a, $v),
+                'find' => function ($a, $v) {
+                    $i = \array_search($v, Value::toArray($a), true);
+                    return $i === false ? 0 : $i + 1;
+                },
+                'findnocase' => function ($a, $v) {
+                    $i = \array_search(\strtolower((string) $v), \array_map('strtolower', Value::toArray($a)));
+                    return $i === false ? 0 : $i + 1;
+                },
+                'contains' => fn($a, $v) => \in_array($v, Value::toArray($a), false),
+                'containsnocase' => fn($a, $v) => array_contains_nocase($a, $v),
+                'delete' => fn($a, $v) => array_delete($a, $v),
+                'deletenocase' => fn($a, $v) => array_delete($a, $v, true),
+                'deleteat' => fn($a, $pos) => array_delete_at($a, ((int) $pos) - 1),
+                'insertat' => fn($a, $pos, $v) => array_insert_at($a, ((int) $pos) - 1, $v),
+                'map' => fn($a, $cb) => array_map($a, $cb),
+                'filter' => fn($a, $cb) => array_filter($a, $cb),
+                'each' => fn($a, $cb) => array_each($a, $cb),
+                'reduce' => function ($a, $cb, ...$rest) {
+                    return $rest ? array_reduce($a, $cb, $rest[0]) : array_reduce($a, $cb);
+                },
+                'every' => fn($a, $cb) => array_every($a, $cb),
+                'some' => fn($a, $cb) => array_some($a, $cb),
+                'sort' => fn($a, $type = 'text', $order = 'asc') => array_sort($a, $type, $order),
+                'slice' => fn($a, $offset, $length = null) => array_slice($a, ((int) $offset) - 1, $length),
+                'tolist' => fn($a, $delim = ',') => \implode($delim, Value::toArray($a)),
+                'resize' => fn($a, $n) => array_resize($a, $n),
+                'swap' => fn($a, $i, $j) => array_swap($a, ((int) $i) - 1, ((int) $j) - 1),
+                'isdefined', 'indexexists' => function ($a, $idx) {
+                    $k = ((int) $idx) - 1;
+                    $arr = Value::toArray($a);
+                    return \array_key_exists($k, $arr);
+                },
+                default => null,
+            };
+        }
+
+        if ($isStruct) {
+            return match ($m) {
+                'count' => fn($s) => \count(Value::toArray($s)),
+                'keyexists', 'haskey' => fn($s, $k) => struct_key_exists($s, $k),
+                'keyarray' => fn($s) => new \ArrayObject(\array_keys(Value::toArray($s))),
+                'keylist' => fn($s, $delim = ',') => \implode($delim, \array_keys(Value::toArray($s))),
+                'find' => fn($s, $k) => struct_find($s, $k),
+                'insert' => fn($s, $k, $v, $overwrite = false) => struct_insert($s, $k, $v, $overwrite),
+                'update' => fn($s, $k, $v) => struct_update($s, $k, $v),
+                'delete' => fn($s, $k) => struct_delete($s, $k),
+                'clear' => fn($s) => struct_clear($s),
+                'append' => fn($s, $src, $overwrite = true) => struct_append($s, $src, $overwrite),
+                'copy' => fn($s) => struct_copy($s),
+                'each' => fn($s, $cb) => struct_each($s, $cb),
+                'map' => fn($s, $cb) => struct_map($s, $cb),
+                'filter' => fn($s, $cb) => struct_filter($s, $cb),
+                'reduce' => function ($s, $cb, ...$rest) {
+                    return $rest ? struct_reduce($s, $cb, $rest[0]) : struct_reduce($s, $cb);
+                },
+                default => null,
+            };
+        }
+
+        if ($isString || \is_scalar($object) || $object === null) {
+            // String / list-as-string members.
+            return match ($m) {
+                'ucase' => fn($s) => \strtoupper(Value::string($s)),
+                'lcase' => fn($s) => \strtolower(Value::string($s)),
+                'trim' => fn($s) => \trim(Value::string($s)),
+                'ltrim' => fn($s) => \ltrim(Value::string($s)),
+                'rtrim' => fn($s) => \rtrim(Value::string($s)),
+                'left' => fn($s, $n) => \substr(Value::string($s), 0, (int) $n),
+                'right' => fn($s, $n) => \substr(Value::string($s), -(int) $n),
+                'mid' => function ($s, $start, $count = null) {
+                    $str = Value::string($s);
+                    $start = ((int) $start) - 1;
+                    return $count === null ? \substr($str, $start) : \substr($str, $start, (int) $count);
+                },
+                'reverse' => fn($s) => \strrev(Value::string($s)),
+                'find' => function ($s, $sub, $start = 1) {
+                    $p = \strpos(Value::string($s), (string) $sub, \max(0, ((int) $start) - 1));
+                    return $p === false ? 0 : $p + 1;
+                },
+                'findnocase' => function ($s, $sub, $start = 1) {
+                    $p = \stripos(Value::string($s), (string) $sub, \max(0, ((int) $start) - 1));
+                    return $p === false ? 0 : $p + 1;
+                },
+                'replace' => function ($s, $sub1, $sub2, $scope = 'one') {
+                    $str = Value::string($s);
+                    if (\strtolower((string) $scope) === 'all') {
+                        return \str_replace((string) $sub1, (string) $sub2, $str);
+                    }
+                    $p = \strpos($str, (string) $sub1);
+                    if ($p === false) {
+                        return $str;
+                    }
+                    return \substr_replace($str, (string) $sub2, $p, \strlen((string) $sub1));
+                },
+                'replacenocase' => function ($s, $sub1, $sub2, $scope = 'one') {
+                    $str = Value::string($s);
+                    if (\strtolower((string) $scope) === 'all') {
+                        return \str_ireplace((string) $sub1, (string) $sub2, $str);
+                    }
+                    $p = \stripos($str, (string) $sub1);
+                    if ($p === false) {
+                        return $str;
+                    }
+                    return \substr_replace($str, (string) $sub2, $p, \strlen((string) $sub1));
+                },
+                'compare' => fn($s, $o) => \strcmp(Value::string($s), Value::string($o)),
+                'comparenocase' => fn($s, $o) => \strcasecmp(Value::string($s), Value::string($o)),
+                'listlen', 'listlength' => fn($s, $delim = ',') => \count(list_items($s, $delim)),
+                'listgetat' => function ($s, $pos, $delim = ',') {
+                    $items = list_items($s, $delim);
+                    $i = ((int) $pos) - 1;
+                    if ($i < 0 || $i >= \count($items)) {
+                        throw new ExpressionException('Invalid list index');
+                    }
+                    return $items[$i];
+                },
+                'listfirst' => function ($s, $delim = ',') {
+                    $items = list_items($s, $delim);
+                    return $items[0] ?? '';
+                },
+                'listlast' => function ($s, $delim = ',') {
+                    $items = list_items($s, $delim);
+                    return $items ? $items[\count($items) - 1] : '';
+                },
+                'listappend' => function ($s, $item, $delim = ',') {
+                    $str = Value::string($s);
+                    return $str === '' ? (string) $item : $str.$delim.$item;
+                },
+                'listprepend' => fn($s, $item, $delim = ',') => list_prepend($s, $item, $delim),
+                'listfind' => fn($s, $item, $delim = ',') => list_find($s, $item, $delim, false),
+                'listfindnocase' => fn($s, $item, $delim = ',') => list_find($s, $item, $delim, true),
+                'listtoarray' => fn($s, $delim = ',') => new \ArrayObject(list_items($s, $delim)),
+                'tostring' => fn($s) => Value::string($s),
+                default => null,
+            };
+        }
+
+        return null;
+    }
+}
+
 function struct_new($type = null) { $s = new Struct([]); $t = \strtolower(\trim((string)($type ?? ''))); if ($t === 'casesensitive' || $t === 'case-sensitive' || $t === 'case_sensitive') { $s->caseSensitive = true; } elseif ($t === 'ordered' || $t === 'orderedstruct') { $s->ordered = true; } return $s; }
 function struct_is_case_sensitive($s) { return ($s instanceof Struct) && !empty($s->caseSensitive); }
 function struct_clear(&$s) { if ($s instanceof \ArrayObject) { $s->exchangeArray([]); return true; } if (\is_array($s)) { foreach (\array_keys($s) as $k) unset($s[$k]); return true; } return false; }
@@ -374,6 +693,49 @@ function get_application_settings() {
         $out['datasources'] = $GLOBALS['datasources'];
     }
     return new Struct($out);
+}
+
+/**
+ * CFC unscoped read: local → arguments → instance property.
+ *
+ * @param object $thisObj
+ * @param array|null $local
+ * @param mixed $arguments
+ */
+function component_var($thisObj, $local, $arguments, string $name)
+{
+    $lk = \strtolower($name);
+    if (\is_array($local) && \array_key_exists($lk, $local)) {
+        return $local[$lk];
+    }
+    if ($arguments !== null && \function_exists(__NAMESPACE__ . '\\arg_has') && arg_has($arguments, $lk)) {
+        return $arguments[$lk];
+    }
+    return Access::property($thisObj, $name);
+}
+
+/**
+ * CFC unscoped write: local → arguments → instance property (no variables bag).
+ *
+ * @param object $thisObj
+ * @param array $local
+ * @param mixed $arguments
+ * @param mixed $value
+ */
+function component_var_set($thisObj, array &$local, $arguments, string $name, $value): void
+{
+    $lk = \strtolower($name);
+    if (\array_key_exists($lk, $local)) {
+        $local[$lk] = $value;
+        return;
+    }
+    if ($arguments !== null && \function_exists(__NAMESPACE__ . '\\arg_has') && arg_has($arguments, $lk)) {
+        $arguments[$lk] = $value;
+        return;
+    }
+    if (\is_object($thisObj)) {
+        Access::setProperty($thisObj, $name, $value);
+    }
 }
 
 // Thin aliases — prefer Access::* / Value::* in new code.

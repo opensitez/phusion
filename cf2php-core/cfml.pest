@@ -444,7 +444,7 @@ script_statement_list = { script_statement* }
 // Guard so optional-`;` statements don't swallow switch/if/try continuation keywords.
 script_statement = { !kw_case ~ !kw_default ~ !kw_else ~ !kw_catch ~ !kw_finally
                    ~ (line_comment
-                   | stmt_component_decl | stmt_interface_decl | stmt_function_decl | stmt_if
+                   | stmt_component_decl | stmt_interface_decl | stmt_static_block | stmt_function_decl | stmt_if
                    | stmt_for_in | stmt_for_index | stmt_while | stmt_do_while
                    | stmt_switch | stmt_try | stmt_return | stmt_break | stmt_continue
                    | stmt_throw | stmt_rethrow | stmt_param | stmt_property | stmt_include
@@ -520,10 +520,12 @@ stmt_rethrow = { kw_rethrow ~ stmt_semi }
 fn_access_mod = @{ (^"public" | ^"private" | ^"protected" | ^"remote" | ^"package"
                   | ^"static" | ^"final" | ^"abstract" | ^"async")
                   ~ !(ASCII_ALPHANUMERIC | "_") }
-fn_return_type = { !kw_function ~ identifier }
-// Component types may be dotted (`components.Greeter`); keep as one type token.
+// Component types may be dotted (`components.Greeter` / `pkg.Foo`).
 fn_type_name  = { identifier ~ ("." ~ identifier)* }
-fn_param      = { kw_required? ~ ((fn_type_name ~ identifier) | identifier) ~ ("=" ~ expression)? }
+fn_return_type = { !kw_function ~ fn_type_name }
+// Script params: optional attrs after name/default (`hint="…"`).
+// Require whitespace or `)` /, before attrs so `namehint` cannot glue.
+fn_param      = { kw_required? ~ ((fn_type_name ~ identifier) | identifier) ~ ("=" ~ expression)? ~ fn_script_attr* }
 fn_param_list = { (fn_param ~ ("," ~ fn_param)*)? }
 // Attributes between ) and { : output=false returntype="string" hint="…"
 fn_script_attr_value = { string_literal_dq | string_literal_sq | boolean_literal | float_literal
@@ -532,16 +534,25 @@ fn_script_attr = { identifier ~ "=" ~ fn_script_attr_value }
 // Classic CFScript: `public string function foo()` and TypeScript-ish `: returnType`
 stmt_function_decl = { fn_access_mod* ~ fn_return_type? ~ kw_function ~ identifier
                        ~ "(" ~ fn_param_list ~ ")"
-                       ~ (":" ~ identifier)?
+                       ~ (":" ~ fn_type_name)?
                        ~ fn_script_attr*
                        ~ (script_block | ";") }
-anon_function  = { kw_function ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ identifier)? ~ fn_script_attr* ~ script_block }
+anon_function  = { kw_function ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ fn_type_name)? ~ fn_script_attr* ~ script_block }
 
 component_attr = { identifier ~ "=" ~ ("\"" ~ attr_interp_dq ~ "\"" | "'" ~ attr_interp_sq ~ "'" | expression) }
 stmt_component_decl = { fn_access_mod* ~ kw_component ~ component_attr* ~ script_block }
-stmt_interface_decl = { ^"interface" ~ component_attr* ~ script_block }
+stmt_interface_decl = { fn_access_mod* ~ ^"interface" ~ component_attr* ~ script_block }
 
-stmt_property = { ^"property" ~ attribute_list ~ stmt_semi }
+// Attr form always starts with `name=` so it cannot steal shorthand
+// (`property string x;` / `property x = 1;`).
+prop_name_attr = { ^"name" ~ "=" ~ attr_value }
+prop_attr_list = { prop_name_attr ~ attribute* }
+// Ordered choice — not `fn_type_name?` — so `property count = 0` does not
+// consume `count` as a type and then fail the name.
+prop_shorthand = { ((fn_type_name ~ identifier) | identifier) ~ ("=" ~ expression)? }
+stmt_property = { ^"property" ~ (prop_attr_list | prop_shorthand) ~ stmt_semi }
+// Lucee/Adobe `static { … }` once-per-type initializer
+stmt_static_block = { ^"static" ~ script_block }
 stmt_param    = { ^"param" ~ attribute_list ~ stmt_semi }
 stmt_include  = { ^"include" ~ (string_literal_dq | string_literal_sq | expression) ~ stmt_semi }
 stmt_import   = { ^"import" ~ (string_literal_dq | string_literal_sq | (scoped_name ~ ("." ~ "*")?)) ~ stmt_semi }

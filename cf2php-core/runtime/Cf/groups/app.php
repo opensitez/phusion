@@ -24,6 +24,27 @@ final class Config
         return self::$data;
     }
 
+    /**
+     * Application root directory (the supported API; prefer this over reading globals).
+     * Resolution: Kernel::appRoot() → $GLOBALS['app_root'] → __CF_APP_ROOT__ → getcwd().
+     * The $GLOBALS['app_root'] / __CF_APP_ROOT__ fallbacks are kept for backward compatibility only.
+     */
+    public static function appRoot(): string
+    {
+        $root = Kernel::appRoot();
+        if ($root !== null && $root !== '') {
+            return (string) $root;
+        }
+        if (!empty($GLOBALS['app_root'])) {
+            return (string) $GLOBALS['app_root'];
+        }
+        if (\defined('__CF_APP_ROOT__') && __CF_APP_ROOT__ !== '') {
+            return (string) __CF_APP_ROOT__;
+        }
+        $cwd = \getcwd();
+        return $cwd !== false ? $cwd : '.';
+    }
+
     public static function get(string $key, $default = null)
     {
         foreach (self::$data as $k => $v) {
@@ -380,6 +401,7 @@ final class Kernel
             return self::$hooks;
         }
         Request::reset();
+        // Explicit arg wins; $GLOBALS['app_root'] / __CF_APP_ROOT__ are BC fallbacks (Config::appRoot() is the read API).
         $root = $appRoot ?: ($GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : __DIR__));
         self::$appRoot = $root;
         $GLOBALS['app_root'] = $root;
@@ -418,6 +440,7 @@ final class Kernel
         $startDir = \is_file($targetPath) ? \dirname($targetPath) : (\is_dir(\dirname($targetPath)) ? \dirname($targetPath) : $appRoot);
         $GLOBALS['web_root'] = $GLOBALS['web_root'] ?? $appRoot;
         $app = self::boot($appRoot, $startDir);
+        ensure_component_autoload();
         $appName = (string) (self::$appName ?: ($GLOBALS['app_name'] ?? 'default'));
         try {
             if ($app && \method_exists($app, 'onApplicationStart') && !app_has_started($appRoot, $appName)) {
@@ -442,6 +465,30 @@ final class Kernel
                     return;
                 }
             }
+
+            // REST: rest/... → Cf\Rest over config/routes.php
+            if (\preg_match('#^rest(/|$)#i', $target)) {
+                $restPath = '/' . \ltrim((string) \preg_replace('#^rest/?#i', '', $target), '/');
+                $method = \strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+                if (\class_exists(Rest::class, false)) {
+                    Rest::dispatch($appRoot, $restPath === '/' ? '/' : $restPath, $method);
+                }
+                if ($app && \method_exists($app, 'onRequestEnd')) {
+                    $app->onRequestEnd($target);
+                }
+                return;
+            }
+
+            // Remote CFC: path/to/Foo.php?method=bar  or  Foo.cfc?method=bar
+            $methodName = $_GET['method'] ?? $_REQUEST['method'] ?? null;
+            if ($methodName && \preg_match('/\.(php|cfc)$/i', $target)) {
+                self::invokeCfcRequest($app, $appRoot, $target, $targetPath, (string) $methodName);
+                if ($app && \method_exists($app, 'onRequestEnd')) {
+                    $app->onRequestEnd($target);
+                }
+                return;
+            }
+
             if ($app && \method_exists($app, 'onRequest')) {
                 $app->onRequest($target);
             } else {
@@ -457,6 +504,66 @@ final class Kernel
             }
             throw $e;
         }
+    }
+
+    /** onCFCRequest hook or default remote/public method invoke. */
+    private static function invokeCfcRequest($app, string $appRoot, string $target, string $targetPath, string $methodName): void
+    {
+        $args = [];
+        foreach (\array_merge($_GET, $_POST) as $k => $v) {
+            if (\strcasecmp((string) $k, 'method') === 0) {
+                continue;
+            }
+            $args[\strtolower((string) $k)] = $v;
+        }
+        if ($app && \method_exists($app, 'onCFCRequest')) {
+            $app->onCFCRequest($target, $methodName, $args);
+            return;
+        }
+        $phpPath = $targetPath;
+        if (!\is_file($phpPath) && \preg_match('/\.cfc$/i', $phpPath)) {
+            $phpPath = (string) \preg_replace('/\.cfc$/i', '.php', $phpPath);
+        }
+        if (\is_file($phpPath)) {
+            require_once $phpPath;
+        }
+        $stem = \pathinfo($phpPath, PATHINFO_FILENAME);
+        $cls = find_class($stem);
+        if (!\class_exists($cls, false)) {
+            $rel = \preg_replace('/\.php$/i', '', \str_replace('\\', '/', $target));
+            $rel = \str_replace('/', '.', (string) $rel);
+            load_component($rel);
+            $cls = find_class($rel);
+        }
+        if (!\class_exists($cls, false)) {
+            throw new Exception('Object', 'Cannot find component for ' . $target);
+        }
+        $obj = new $cls();
+        if (!\method_exists($obj, $methodName)) {
+            throw new Exception('Expression', 'Method ' . $methodName . ' not found');
+        }
+        $rm = new \ReflectionMethod($obj, $methodName);
+        $call = [];
+        foreach ($rm->getParameters() as $p) {
+            $n = \strtolower($p->getName());
+            if (\array_key_exists($n, $args)) {
+                $call[] = $args[$n];
+            } elseif ($p->isDefaultValueAvailable()) {
+                $call[] = $p->getDefaultValue();
+            } else {
+                $call[] = null;
+            }
+        }
+        $result = $rm->invokeArgs($obj, $call);
+        $fmt = \strtolower((string) ($_GET['returnformat'] ?? $_REQUEST['returnFormat'] ?? 'json'));
+        if ($fmt === 'json' || $fmt === 'jsonp') {
+            if (!\headers_sent()) {
+                \header('Content-Type: application/json; charset=utf-8');
+            }
+            echo \json_encode($result);
+            return;
+        }
+        echo Value::string($result);
     }
 
     /** @deprecated use Config::apply */
@@ -548,7 +655,8 @@ function load_component($name)
 {
     static $loaded = [];
     ensure_component_autoload();
-    $key = \strtolower((string) $name);
+    $name = resolve_import_alias((string) $name);
+    $key = \strtolower($name);
     if (isset($loaded[$key])) {
         return true;
     }
@@ -560,6 +668,71 @@ function load_component($name)
     $loaded[$key] = true;
     require_once $path;
     return true;
+}
+
+/** Script `import` aliases: short leaf → dotted CF path. */
+final class ComponentImport
+{
+    /** @var array<string,string> */
+    private static $aliases = [];
+
+    public static function set(string $alias, string $dotted): void
+    {
+        self::$aliases[\strtolower($alias)] = $dotted;
+    }
+
+    public static function get(string $alias): ?string
+    {
+        return self::$aliases[\strtolower($alias)] ?? null;
+    }
+
+    public static function all(): array
+    {
+        return self::$aliases;
+    }
+}
+
+/**
+ * Register component import aliases (script `import foo.bar` / `import "pkg.*"`).
+ * Wildcard registers the package prefix for leaf lookups under that package.
+ */
+function component_import(string $path, bool $wildcard = false): void
+{
+    $path = \trim($path, " \t\"'");
+    $path = \str_replace(['/', '\\'], '.', $path);
+    $path = \preg_replace('/\.+$/', '', $path) ?? $path;
+    if ($wildcard || \str_ends_with($path, '.*')) {
+        $pkg = \preg_replace('/\.\*$/', '', $path) ?? $path;
+        ComponentImport::set('*' . \strtolower($pkg), $pkg);
+        return;
+    }
+    $parts = \array_values(\array_filter(\explode('.', $path), static fn($p) => $p !== ''));
+    if (!$parts) {
+        return;
+    }
+    $leaf = $parts[\count($parts) - 1];
+    ComponentImport::set($leaf, \implode('.', $parts));
+}
+
+function resolve_import_alias(string $name): string
+{
+    $name = \str_replace(['/', '\\'], '.', $name);
+    $hit = ComponentImport::get($name);
+    if ($hit !== null) {
+        return $hit;
+    }
+    // Bare leaf: try wildcard packages
+    if (\strpos($name, '.') === false) {
+        foreach (ComponentImport::all() as $k => $pkg) {
+            if ($k !== '' && $k[0] === '*') {
+                $cand = $pkg . '.' . $name;
+                if (resolve_component_path($cand) !== null) {
+                    return $cand;
+                }
+            }
+        }
+    }
+    return $name;
 }
 
 /**
@@ -575,7 +748,7 @@ function cf2php_bin(): string
         return $env;
     }
     // When inlined into a page, walk up from app_root looking for a built binary.
-    $start = $GLOBALS['app_root'] ?? \getcwd();
+    $start = Config::appRoot();
     $dir = \realpath((string) $start) ?: (string) $start;
     for ($i = 0; $i < 8; $i++) {
         foreach (['target/debug/cf2php', 'target/release/cf2php'] as $rel) {
@@ -742,22 +915,90 @@ final class CallerProxy implements \ArrayAccess
     }
 }
 
+/** Custom tag / cfmodule call stack (replaces the former $GLOBALS['__cf_module_stack']). */
+final class Module
+{
+    /** @var array<int,array<string,mixed>> */
+    private static $stack = [];
+
+    /** Push an entry; returns the new depth. */
+    public static function push(array $entry): int
+    {
+        self::$stack[] = $entry;
+        return \count(self::$stack);
+    }
+
+    /** @return array<string,mixed>|null */
+    public static function pop(): ?array
+    {
+        return \array_pop(self::$stack);
+    }
+
+    /** Drop entries from $offset to the end (like array_splice). */
+    public static function splice(int $offset): void
+    {
+        \array_splice(self::$stack, $offset);
+    }
+
+    public static function count(): int
+    {
+        return \count(self::$stack);
+    }
+
+    /** @return array<int,array<string,mixed>> outermost first */
+    public static function all(): array
+    {
+        return self::$stack;
+    }
+
+    /** @return array<string,mixed>|null */
+    public static function top(): ?array
+    {
+        return self::$stack ? self::$stack[\count(self::$stack) - 1] : null;
+    }
+
+    /** Directory of the innermost running custom tag template, or '' when none. */
+    public static function currentDir(): string
+    {
+        $top = self::top();
+        return ($top !== null && !empty($top['dir'])) ? (string) $top['dir'] : '';
+    }
+}
+
+/** cfimport taglib prefix → directory (replaces the former $GLOBALS['__cf_taglib']). */
+final class Taglib
+{
+    /** @var array<string,string> */
+    private static $map = [];
+
+    public static function set(string $prefix, string $dir): void
+    {
+        self::$map[\strtolower($prefix)] = $dir;
+    }
+
+    public static function get(string $prefix): ?string
+    {
+        return self::$map[\strtolower($prefix)] ?? null;
+    }
+
+    public static function has(string $prefix): bool
+    {
+        return isset(self::$map[\strtolower($prefix)]);
+    }
+}
+
 /** Directory of the template currently executing (innermost custom tag, else the page). */
 function module_current_dir(): string
 {
-    $st = $GLOBALS['__cf_module_stack'] ?? [];
-    if ($st) {
-        $top = $st[\count($st) - 1];
-        if (!empty($top['dir'])) {
-            return (string) $top['dir'];
-        }
+    $dir = Module::currentDir();
+    if ($dir !== '') {
+        return $dir;
     }
     $sf = $_SERVER['SCRIPT_FILENAME'] ?? '';
     if (\is_string($sf) && $sf !== '' && \is_file($sf)) {
         return \dirname($sf);
     }
-    $root = $GLOBALS['app_root'] ?? \getcwd();
-    return (string) $root;
+    return Config::appRoot();
 }
 
 /** Case-insensitive file lookup: exact path first, then scan the leaf directory. */
@@ -858,10 +1099,7 @@ function import_taglib($taglib, $prefix): void
     if ($dir === null) {
         $dir = expand_path(\ltrim($taglib, '/\\'));
     }
-    if (!isset($GLOBALS['__cf_taglib']) || !\is_array($GLOBALS['__cf_taglib'])) {
-        $GLOBALS['__cf_taglib'] = [];
-    }
-    $GLOBALS['__cf_taglib'][\strtolower((string) $prefix)] = $dir;
+    Taglib::set((string) $prefix, (string) $dir);
 }
 
 /**
@@ -879,7 +1117,7 @@ function resolve_custom_tag($name): string
 
     // prefix.tag via cfimport
     if (\count($parts) === 2) {
-        $tl = $GLOBALS['__cf_taglib'][\strtolower($parts[0])] ?? null;
+        $tl = Taglib::get($parts[0]);
         if ($tl !== null) {
             $hit = module_find_file($tl, $parts[1] . '.cfm');
             if ($hit === null) {
@@ -902,7 +1140,7 @@ function resolve_custom_tag($name): string
     $rel = \implode(DIRECTORY_SEPARATOR, $parts) . '.cfm';
 
     $dirs = [module_current_dir()];
-    $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : \getcwd());
+    $root = Config::appRoot();
     $dirs[] = (string) $root;
     $deep = [];
     $paths = Config::get('customTagPaths');
@@ -945,7 +1183,7 @@ function module_tag_name($name): string
     }
     if ($n !== '' && \strpos($n, '.') !== false) {
         [$pfx, $rest] = \explode('.', $n, 2);
-        if (isset($GLOBALS['__cf_taglib'][\strtolower($pfx)])) {
+        if (Taglib::has($pfx)) {
             return \strtoupper($pfx . ':' . $rest);
         }
     }
@@ -999,11 +1237,8 @@ function module_begin($template, $attrs = [], $name = null, $hasEndTag = false):
         'assocattribs' => [],
     ]);
 
-    if (!isset($GLOBALS['__cf_module_stack']) || !\is_array($GLOBALS['__cf_module_stack'])) {
-        $GLOBALS['__cf_module_stack'] = [];
-    }
     $label = ($name !== null && $name !== '') ? (string) $name : \pathinfo($path, PATHINFO_FILENAME);
-    $GLOBALS['__cf_module_stack'][] = [
+    $depth = Module::push([
         'name' => $label,
         'tagname' => module_tag_name($name),
         'template' => $path,
@@ -1011,8 +1246,7 @@ function module_begin($template, $attrs = [], $name = null, $hasEndTag = false):
         'thistag' => $thisTag,
         'attributes' => $attributes,
         'caller' => $caller,
-    ];
-    $depth = \count($GLOBALS['__cf_module_stack']);
+    ]);
     $GLOBALS['__cf_exit_module'] = null;
 
     $ctx = [
@@ -1032,7 +1266,7 @@ function module_begin($template, $attrs = [], $name = null, $hasEndTag = false):
     try {
         module_run($ctx);
     } catch (\Throwable $e) {
-        \array_splice($GLOBALS['__cf_module_stack'], $depth - 1);
+        Module::splice($depth - 1);
         throw $e;
     }
 
@@ -1104,8 +1338,8 @@ function module_end(array &$ctx, $generatedContent = ''): bool
     $loop = false;
 
     // Body may have left deeper entries behind (error recovery); drop to this tag.
-    if (\count($GLOBALS['__cf_module_stack'] ?? []) > $depth) {
-        \array_splice($GLOBALS['__cf_module_stack'], $depth);
+    if (Module::count() > $depth) {
+        Module::splice($depth);
     }
 
     try {
@@ -1132,7 +1366,7 @@ function module_end(array &$ctx, $generatedContent = ''): bool
         }
     } finally {
         if (!$loop) {
-            \array_splice($GLOBALS['__cf_module_stack'], $depth - 1);
+            Module::splice($depth - 1);
         }
     }
     return $loop;
@@ -1142,9 +1376,7 @@ function module_end(array &$ctx, $generatedContent = ''): bool
 function module_abort($ctx): void
 {
     $depth = (int) ($ctx['depth'] ?? 1);
-    if (isset($GLOBALS['__cf_module_stack']) && \is_array($GLOBALS['__cf_module_stack'])) {
-        \array_splice($GLOBALS['__cf_module_stack'], $depth - 1);
-    }
+    Module::splice($depth - 1);
 }
 
 /**
@@ -1175,7 +1407,7 @@ function module_attr_collection($collection): array
 function get_base_tag_list(): string
 {
     $names = [];
-    foreach (\array_reverse($GLOBALS['__cf_module_stack'] ?? []) as $e) {
+    foreach (\array_reverse(Module::all()) as $e) {
         $names[] = (string) ($e['tagname'] ?? 'CFMODULE');
     }
     return \implode(',', $names);
@@ -1189,7 +1421,7 @@ function get_base_tag_data($tagName, $instance = 1): Struct
 {
     $want = \strtoupper(\trim((string) $tagName));
     $n = \max(1, (int) $instance);
-    foreach (\array_reverse($GLOBALS['__cf_module_stack'] ?? []) as $e) {
+    foreach (\array_reverse(Module::all()) as $e) {
         $have = \strtoupper((string) ($e['tagname'] ?? ''));
         if ($have === $want || ($have !== '' && 'CF_' . $want === $have)) {
             if (--$n === 0) {
@@ -1209,7 +1441,7 @@ function get_base_tag_data($tagName, $instance = 1): Struct
  */
 function associate($baseTag, $dataCollection = null): void
 {
-    $stack = $GLOBALS['__cf_module_stack'] ?? [];
+    $stack = Module::all();
     $n = \count($stack);
     if ($n < 2) {
         throw new ExpressionException('cfassociate must be called from a custom tag nested in a base tag');
@@ -1319,140 +1551,6 @@ function is_instance_of($obj, $type): bool
         return $obj instanceof $cls;
     }
     return false;
-}
-
-function component_cf_name($fqcn): string
-{
-    $n = \ltrim((string) $fqcn, '\\');
-    if (\stripos($n, 'App\\') === 0) {
-        $n = \substr($n, 4);
-    }
-    return \str_replace('\\', '.', $n);
-}
-
-/** JSON-decoded `__CF_META` for the class itself (not inherited), or null. */
-function component_meta_const(\ReflectionClass $rc): ?array
-{
-    if (!$rc->hasConstant('__CF_META')) {
-        return null;
-    }
-    $c = $rc->getReflectionConstant('__CF_META');
-    if (!$c || $c->getDeclaringClass()->getName() !== $rc->getName()) {
-        return null;
-    }
-    $d = \json_decode((string) $c->getValue(), true);
-    return \is_array($d) ? $d : null;
-}
-
-/** Decoded JSON → CF Struct (assoc) / array (list). */
-function component_meta_value($v)
-{
-    if (!\is_array($v)) {
-        return $v;
-    }
-    if (\array_is_list($v)) {
-        return new \ArrayObject(\array_map(__NAMESPACE__ . '\\component_meta_value', $v));
-    }
-    $out = new Struct();
-    foreach ($v as $k => $x) {
-        $out[$k] = component_meta_value($x);
-    }
-    return $out;
-}
-
-function component_metadata(\ReflectionClass $rc): Struct
-{
-    $name = component_cf_name($rc->getName());
-    $meta = component_meta_const($rc);
-    $functions = [];
-    if ($meta !== null && isset($meta['functions'])) {
-        foreach ($meta['functions'] as $f) {
-            $functions[] = component_meta_value($f);
-        }
-    } else {
-        foreach ($rc->getMethods() as $m) {
-            if ($m->getDeclaringClass()->getName() !== $rc->getName() || \strpos($m->getName(), '__') === 0) {
-                continue;
-            }
-            $access = $m->isPrivate() ? 'private' : ($m->isProtected() ? 'protected' : 'public');
-            $functions[] = new Struct(['name' => $m->getName(), 'access' => $access]);
-        }
-    }
-    $properties = [];
-    if ($meta !== null && isset($meta['properties'])) {
-        foreach ($meta['properties'] as $p) {
-            $properties[] = component_meta_value($p);
-        }
-    } else {
-        foreach ($rc->getProperties() as $p) {
-            if ($p->isStatic() || $p->getDeclaringClass()->getName() !== $rc->getName() || $p->getName() === 'variables') {
-                continue;
-            }
-            $properties[] = new Struct(['name' => $p->getName()]);
-        }
-    }
-    $implements = [];
-    foreach ($rc->getInterfaceNames() as $i) {
-        $implements[] = component_cf_name($i);
-    }
-    $md = new Struct([
-        'name' => $name,
-        'fullname' => $name,
-        'type' => $rc->isInterface() ? 'interface' : 'component',
-        'functions' => new \ArrayObject($functions),
-        'properties' => new \ArrayObject($properties),
-        'implements' => new \ArrayObject($implements),
-    ]);
-    if ($meta !== null) {
-        foreach (['displayname', 'hint'] as $k) {
-            if (isset($meta[$k])) {
-                $md[$k] = $meta[$k];
-            }
-        }
-    }
-    $parent = $rc->getParentClass();
-    if ($parent) {
-        $md['extends'] = component_metadata($parent);
-    }
-    return $md;
-}
-
-/** getMetaData(obj) / getComponentMetaData("pkg.Name") via reflection. */
-function get_metadata($objOrName)
-{
-    if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($objOrName)) {
-        $out = [];
-        $types = $objOrName['types'] ?? [];
-        foreach (($objOrName['columns'] ?? []) as $c) {
-            $type = $types[\strtolower($c)] ?? 'varchar';
-            $out[] = new Struct([
-                'name' => $c,
-                'typeName' => \strtoupper((string)$type),
-                'isCaseSensitive' => !query_type_is_numeric($type),
-            ]);
-        }
-        // Plain list so serializeJSON / json_encode emits a JSON array (not a keyed object).
-        return $out;
-    }
-    if (\is_object($objOrName)) {
-        if ($objOrName instanceof \ArrayObject || $objOrName instanceof \Closure) {
-            // Non-component values: minimal struct so callers can still read .name
-            return new Struct(['name' => \get_class($objOrName), 'type' => 'object']);
-        }
-        return component_metadata(new \ReflectionObject($objOrName));
-    }
-    $name = (string) $objOrName;
-    $cls = find_class($name);
-    if (!\class_exists($cls, false) && !\interface_exists($cls, false)) {
-        if (!load_component($name)) {
-            throw new Exception('Object', 'Cannot find component ' . $name);
-        }
-        $cls = find_class($name);
-    }
-    if (!\class_exists($cls, false) && !\interface_exists($cls, false)) {
-        throw new Exception('Object', 'Component class not defined: ' . $name);
-    }
-    return component_metadata(new \ReflectionClass($cls));
 }
 
 function resolve_application_class($path): ?string
@@ -1641,3 +1739,6 @@ function normalize_app_dsn($cfg)
     $cfg = as_array($cfg);
     return \is_array($cfg) ? $cfg : [];
 }
+
+// Register App\ autoload as soon as the app group loads (supports idiomatic `new \App\…`).
+ensure_component_autoload();

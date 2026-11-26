@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 thread_local! {
     static IN_CLASS: Cell<bool> = const { Cell::new(false) };
+    /// Class currently being emitted has a `static { }` body → `__cfEnsureStatic`.
+    static HAS_STATIC_INIT: Cell<bool> = const { Cell::new(false) };
     static IN_FUNCTION: Cell<u32> = const { Cell::new(0) };
     static LOOP_TMP: Cell<u32> = const { Cell::new(0) };
     /// Nesting depth of `<cfsetting enablecfoutputonly="true">` (lexical, compile-time).
@@ -19,6 +21,13 @@ thread_local! {
     static CURRENT_OUTPUT: RefCell<Option<PathBuf>> = RefCell::new(None);
     /// CF UDF name (lowercase) → PHP function name (may be renamed to avoid PHP builtins).
     static UDFS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    /// Active function's CF returntype for coerce_return (empty = none).
+    static RETURN_COERCE: RefCell<Vec<Option<String>>> = RefCell::new(Vec::new());
+    /// DI entries for config/di.php: FQCN → map of keys (singleton, …).
+    static DI_ENTRIES: RefCell<BTreeMap<String, BTreeMap<String, String>>> =
+        RefCell::new(BTreeMap::new());
+    /// REST routes for config/routes.php: (method, path, handler_php, roles_csv).
+    static ROUTES: RefCell<Vec<(String, String, String, String)>> = RefCell::new(Vec::new());
 }
 
 /// PHP function names that cannot be redeclared — UDFs with these names are renamed.
@@ -51,12 +60,35 @@ pub fn in_class() -> bool {
     IN_CLASS.with(|c| c.get())
 }
 
+/// Run `f` while marking whether the current class has a static initializer.
+pub fn with_static_init<R>(has: bool, f: impl FnOnce() -> R) -> R {
+    HAS_STATIC_INIT.with(|c| {
+        let prev = c.replace(has);
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
+pub fn has_static_init() -> bool {
+    HAS_STATIC_INIT.with(|c| c.get())
+}
+
 /// Nesting depth of FunctionDecl emit (page UDFs and nested script functions).
 pub fn with_in_function<R>(f: impl FnOnce() -> R) -> R {
+    with_in_function_ret(None, f)
+}
+
+/// Like `with_in_function`, plus optional CF returntype for clean `coerce_return` emit.
+pub fn with_in_function_ret<R>(return_coerce: Option<String>, f: impl FnOnce() -> R) -> R {
     IN_FUNCTION.with(|c| {
         let prev = c.get();
         c.set(prev + 1);
+        RETURN_COERCE.with(|s| s.borrow_mut().push(return_coerce));
         let out = f();
+        RETURN_COERCE.with(|s| {
+            s.borrow_mut().pop();
+        });
         c.set(prev);
         out
     })
@@ -64,6 +96,11 @@ pub fn with_in_function<R>(f: impl FnOnce() -> R) -> R {
 
 pub fn in_function() -> bool {
     IN_FUNCTION.with(|c| c.get() > 0)
+}
+
+/// CF returntype string for the function body being emitted, if coercion is needed.
+pub fn current_return_coerce() -> Option<String> {
+    RETURN_COERCE.with(|s| s.borrow().last().cloned().flatten())
 }
 
 /// Unique temp name for nested cfloop/for bindings (avoids shared shared loop binders).
@@ -280,4 +317,39 @@ pub fn cf_fn(group: &'static str, name: &str) -> String {
 pub fn cf_class(group: &'static str, name: &str) -> String {
     cf_use(group);
     format!("\\Cf\\{}", name)
+}
+
+/// Record a DI overlay entry (e.g. singleton) for later `config/di.php` emit.
+pub fn record_di(fqcn: &str, key: &str, value: &str) {
+    DI_ENTRIES.with(|m| {
+        m.borrow_mut()
+            .entry(fqcn.to_string())
+            .or_default()
+            .insert(key.to_string(), value.to_string());
+    });
+}
+
+/// Record a REST route row for later `config/routes.php` emit.
+pub fn record_route(method: &str, path: &str, handler_php: &str, roles: &str) {
+    ROUTES.with(|r| {
+        r.borrow_mut().push((
+            method.to_string(),
+            path.to_string(),
+            handler_php.to_string(),
+            roles.to_string(),
+        ));
+    });
+}
+
+pub fn take_di_entries() -> BTreeMap<String, BTreeMap<String, String>> {
+    DI_ENTRIES.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+pub fn take_routes() -> Vec<(String, String, String, String)> {
+    ROUTES.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
+pub fn clear_wiring() {
+    DI_ENTRIES.with(|m| m.borrow_mut().clear());
+    ROUTES.with(|r| r.borrow_mut().clear());
 }

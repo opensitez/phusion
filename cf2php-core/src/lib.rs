@@ -94,6 +94,8 @@ pub fn transpile_dir(
         runtime::materialize(root)?;
     }
 
+    codegen::emit_ctx::clear_wiring();
+
     let walker = build_walker(input_dir, opts.recursive);
     let mut found = false;
 
@@ -110,6 +112,91 @@ pub fn transpile_dir(
         });
     }
 
+    if !opts.dry_run {
+        write_app_config(output_dir)?;
+        write_composer_json(output_dir)?;
+    }
+
+    Ok(())
+}
+
+/// Emit `config/di.php` + `config/routes.php` from wiring collected during CFC emit.
+fn write_app_config(output_dir: &Path) -> Result<(), TranspileError> {
+    let di = codegen::emit_ctx::take_di_entries();
+    let routes = codegen::emit_ctx::take_routes();
+    let config_dir = output_dir.join("config");
+    std::fs::create_dir_all(&config_dir)?;
+
+    let mut di_body = String::from("<?php\n/** Generated DI overlay — edit freely. */\nreturn [\n");
+    for (fqcn, keys) in &di {
+        let class_ref = if fqcn.starts_with('\\') {
+            fqcn.clone()
+        } else {
+            format!("\\{}", fqcn)
+        };
+        di_body.push_str(&format!("    {}::class => [\n", class_ref));
+        for (k, v) in keys {
+            let php_v = if v.eq_ignore_ascii_case("true") {
+                "true".into()
+            } else if v.eq_ignore_ascii_case("false") {
+                "false".into()
+            } else {
+                format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"))
+            };
+            di_body.push_str(&format!("        '{}' => {},\n", k, php_v));
+        }
+        di_body.push_str("    ],\n");
+    }
+    di_body.push_str("];\n");
+    std::fs::write(config_dir.join("di.php"), di_body)?;
+
+    let mut routes_body =
+        String::from("<?php\n/** Generated REST routes — edit freely. */\nreturn [\n");
+    for (method, path, handler, roles) in &routes {
+        if roles.is_empty() {
+            routes_body.push_str(&format!(
+                "    ['{}', '{}', {}],\n",
+                method,
+                path.replace('\'', "\\'"),
+                handler
+            ));
+        } else {
+            let roles_php: Vec<String> = roles
+                .split(',')
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .map(|r| format!("'{}'", r.replace('\'', "\\'")))
+                .collect();
+            routes_body.push_str(&format!(
+                "    ['{}', '{}', {}, ['roles' => [{}]]],\n",
+                method,
+                path.replace('\'', "\\'"),
+                handler,
+                roles_php.join(", ")
+            ));
+        }
+    }
+    routes_body.push_str("];\n");
+    std::fs::write(config_dir.join("routes.php"), routes_body)?;
+    Ok(())
+}
+
+fn write_composer_json(output_dir: &Path) -> Result<(), TranspileError> {
+    let path = output_dir.join("composer.json");
+    if path.is_file() {
+        return Ok(());
+    }
+    let body = r#"{
+  "name": "app/converted",
+  "description": "cf2php converted application",
+  "autoload": {
+    "psr-4": {
+      "App\\": ""
+    }
+  }
+}
+"#;
+    std::fs::write(path, body)?;
     Ok(())
 }
 

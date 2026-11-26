@@ -60,17 +60,8 @@ pub fn lower_expr(pair: Pair<Rule>, file: &str) -> Expression {
         Rule::new_expression => lower_new(pair, file),
         Rule::variable => lower_variable(pair, file),
         Rule::anon_function => lower_anon_function(pair, file),
-        Rule::arrow_function | Rule::odbc_date_literal => {
-            // Arrow / ODBC: refine later; keep parse from failing hard.
-            let mut inner = pair.into_inner();
-            if let Some(child) = inner.next() {
-                lower_expr(child, file)
-            } else {
-                Expression::NullLiteral {
-                    loc: SourceLocation::synthetic(file),
-                }
-            }
-        }
+        Rule::arrow_function => lower_arrow_function(pair, file),
+        Rule::odbc_date_literal => lower_odbc_date_literal(pair, file),
         _ => {
             // Delegate to inner for wrapper rules
             let mut inner = pair.into_inner();
@@ -437,6 +428,8 @@ fn lower_primary(pair: Pair<Rule>, file: &str) -> Expression {
         Rule::ordered_struct_literal | Rule::struct_literal => lower_struct_literal(child, file),
         Rule::array_literal => lower_array_literal(child, file),
         Rule::function_call => lower_function_call(child, file),
+        Rule::anon_function => lower_anon_function(child, file),
+        Rule::arrow_function => lower_arrow_function(child, file),
         Rule::inline_component_expression => {
             let mut diag = DiagnosticCollector::new();
             lower_inline_component(child, file, &mut diag)
@@ -533,6 +526,7 @@ fn lower_literal(pair: Pair<Rule>, file: &str) -> Expression {
                 Expression::StringLiteral { value, loc: l }
             }
         }
+        Rule::odbc_date_literal => lower_odbc_date_literal(inner, file),
         _ => Expression::NullLiteral { loc: l },
     }
 }
@@ -555,6 +549,7 @@ fn is_cf_scope(s: &str) -> bool {
             | "cgi"
             | "client"
             | "this"
+            | "static"
             | "attributes"
             | "caller"
             | "thistag"
@@ -653,6 +648,12 @@ fn lower_inline_component(
         properties: parts.properties,
         init_body: parts.init_body,
         functions: parts.functions,
+        accessors: parts.accessors,
+        hint: parts.hint,
+        display_name: parts.display_name,
+        output: parts.output,
+        extra: parts.extra,
+        static_body: parts.static_body,
         loc: l,
     }
 }
@@ -701,6 +702,27 @@ pub fn get_attr(attrs: &[(String, Option<Expression>)], name: &str) -> Option<St
     })
 }
 
+/// Collect attribute string values whose names are not in `known` (lowercased).
+/// Used for WireBox / REST extras → ctor DI, config/di.php, config/routes.php.
+pub fn collect_extra_attrs(
+    attrs: &[(String, Option<Expression>)],
+    known: &[&str],
+) -> std::collections::BTreeMap<String, String> {
+    let known: std::collections::HashSet<String> =
+        known.iter().map(|k| k.to_lowercase()).collect();
+    let mut out = std::collections::BTreeMap::new();
+    for (k, _) in attrs {
+        let lk = k.to_lowercase();
+        if known.contains(&lk) {
+            continue;
+        }
+        if let Some(v) = get_attr(attrs, k) {
+            out.insert(lk, v);
+        }
+    }
+    out
+}
+
 /// Extract the expression value of an attribute (preserves non-literal expressions).
 pub fn get_attr_expr(attrs: &[(String, Option<Expression>)], name: &str) -> Option<Expression> {
     let lower = name.to_lowercase();
@@ -709,10 +731,22 @@ pub fn get_attr_expr(attrs: &[(String, Option<Expression>)], name: &str) -> Opti
 
 /// Parse an `attribute_list` Pest pair into a vec of `(name, Option<Expression>)`.
 pub fn lower_attribute_list(pair: Pair<Rule>, file: &str) -> Vec<(String, Option<Expression>)> {
-    pair.into_inner()
-        .filter(|p| p.as_rule() == Rule::attribute)
-        .map(|attr| lower_attribute(attr, file))
-        .collect()
+    let mut out = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::attribute => out.push(lower_attribute(child, file)),
+            // `prop_name_attr` = name=… (required first attr of script property form).
+            Rule::prop_name_attr => {
+                let val = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::attr_value)
+                    .map(|v| lower_attr_value(v, file));
+                out.push(("name".to_string(), val));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn lower_attribute(pair: Pair<Rule>, file: &str) -> (String, Option<Expression>) {
@@ -920,4 +954,112 @@ fn lower_anon_function(pair: Pair<Rule>, file: &str) -> Expression {
         }
     }
     Expression::Closure { args, body, loc: l }
+}
+
+/// Arrow form: `x => x+1`, `(a,b) => { return a+b; }`, `(a) => a`.
+fn lower_arrow_function(pair: Pair<Rule>, file: &str) -> Expression {
+    let l = loc(&pair, file);
+    let children: Vec<_> = pair.into_inner().collect();
+    let mut args = Vec::new();
+    let mut body = Vec::new();
+    let mut diag = DiagnosticCollector::new();
+
+    for child in children {
+        match child.as_rule() {
+            Rule::arrow_params => {
+                args = lower_arrow_params(child, file);
+            }
+            Rule::script_block => {
+                body = crate::parser::script_parser::lower_script_block(child, file, &mut diag);
+            }
+            // Expression body — wrap as `return <expr>;`
+            Rule::expression
+            | Rule::expr_ternary
+            | Rule::expr_elvis
+            | Rule::expr_imp
+            | Rule::expr_eqv
+            | Rule::expr_xor
+            | Rule::expr_or
+            | Rule::expr_and
+            | Rule::expr_not
+            | Rule::expr_compare
+            | Rule::expr_concat
+            | Rule::expr_add
+            | Rule::expr_mul
+            | Rule::expr_unary
+            | Rule::expr_power
+            | Rule::expr_postfix
+            | Rule::expr_primary => {
+                let expr = lower_expr(child, file);
+                body = vec![Statement::Return {
+                    value: Some(expr),
+                    loc: l.clone(),
+                }];
+            }
+            _ => {}
+        }
+    }
+
+    Expression::Closure { args, body, loc: l }
+}
+
+fn lower_arrow_params(pair: Pair<Rule>, file: &str) -> Vec<ArgumentDecl> {
+    let children: Vec<_> = pair.into_inner().collect();
+    if children.is_empty() {
+        return Vec::new();
+    }
+    // `(` fn_param_list `)`  or bare identifier
+    for child in &children {
+        match child.as_rule() {
+            Rule::fn_param_list => {
+                return crate::parser::script_parser::lower_fn_param_list(child.clone(), file);
+            }
+            Rule::identifier => {
+                return vec![ArgumentDecl {
+                    name: child.as_str().to_string(),
+                    type_hint: None,
+                    required: false,
+                    default: None,
+                    hint: None,
+                    extra: Default::default(),
+                }];
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+/// `{d 'yyyy-mm-dd'}`, `{t 'hh:mm:ss'}`, `{ts 'yyyy-mm-dd hh:mm:ss'}`.
+fn lower_odbc_date_literal(pair: Pair<Rule>, file: &str) -> Expression {
+    let l = loc(&pair, file);
+    let raw = pair.as_str().trim();
+    let inner = raw
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
+    let (kind, rest) = if inner.len() >= 2 && inner[..2].eq_ignore_ascii_case("ts") {
+        ("ts", inner[2..].trim())
+    } else if !inner.is_empty() {
+        (&inner[..1], inner[1..].trim())
+    } else {
+        ("d", "")
+    };
+    let value = rest
+        .trim()
+        .trim_matches('\'')
+        .replace("''", "'");
+    let fname = match kind.to_ascii_lowercase().as_str() {
+        "t" => "CreateODBCTime",
+        "ts" => "CreateODBCDateTime",
+        _ => "CreateODBCDate",
+    };
+    Expression::FunctionCall {
+        name: fname.to_string(),
+        args: vec![Argument::Positional(Expression::StringLiteral {
+            value,
+            loc: l.clone(),
+        })],
+        loc: l,
+    }
 }

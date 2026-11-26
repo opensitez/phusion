@@ -462,11 +462,37 @@ function is_valid($type, $value)
             return filter_var($value, FILTER_VALIDATE_URL) !== false;
         case 'uuid':
             return (bool) \preg_match('/^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/', $value);
+        case 'guid':
+            // CF GUID: hyphenated UUID or 32 hex digits.
+            return is_valid('uuid', $value)
+                || (bool) \preg_match('/^[0-9A-Fa-f]{32}$/', $value);
+        case 'variablename':
+            return (bool) \preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $value);
+        case 'regex':
+        case 'regular_expression':
+            return @\preg_match('/' . $value . '/', '') !== false;
         default:
             return false;
     }
 }
 
+/** True when $v looks like a CF UUID / GUID string. */
+function is_uuid($v): bool
+{
+    return \is_string($v) || \is_numeric($v) ? is_valid('uuid', (string) $v) : false;
+}
+
+function is_guid($v): bool
+{
+    return \is_string($v) || \is_numeric($v) ? is_valid('guid', (string) $v) : false;
+}
+
+function is_variable_name($v): bool
+{
+    return \is_string($v) ? is_valid('variablename', $v) : false;
+}
+
+/** @deprecated emit uses `echo Value::string(...)` directly */
 function write_output($v)
 {
     echo Value::string($v);
@@ -783,9 +809,8 @@ function arg_collection($bag): array
 }
 
 /**
+ * @deprecated Prefer nullable PHP formals (`?T $x = null`). Kept for older generated code.
  * Sentinel for "parameter omitted" on PHP formals (optional CF args).
- * Distinguishes `foo()` from `foo(null)` when enableNullSupport is on.
- * Emitted as `new \Cf\ArgOmit()` in parameter defaults (PHP 8.1+ new-in-initializer).
  */
 final class ArgOmit
 {
@@ -956,13 +981,42 @@ function param_assert_type($value, string $type): void
             $ok = \function_exists(__NAMESPACE__.'\\is_query') && is_query($value);
             break;
         case 'date':
+        case 'time':
             $ok = \function_exists(__NAMESPACE__.'\\is_date') && is_date($value);
             break;
         case 'binary':
-            $ok = $value instanceof Binary;
+            try {
+                Value::asBinary($value);
+                $ok = true;
+            } catch (\Throwable $e) {
+                $ok = false;
+            }
             break;
         case 'function':
             $ok = \is_callable($value);
+            break;
+        case 'xml':
+            $ok = \function_exists(__NAMESPACE__.'\\is_xml') && is_xml($value);
+            if (!$ok && (\is_string($value) || \is_numeric($value))) {
+                // XML text is acceptable; coerce happens in coerce_param_value.
+                try {
+                    if (\function_exists(__NAMESPACE__.'\\dom_load_xml')) {
+                        dom_load_xml((string) $value);
+                        $ok = true;
+                    }
+                } catch (\Throwable $e) {
+                    $ok = false;
+                }
+            }
+            break;
+        case 'uuid':
+            $ok = is_uuid($value);
+            break;
+        case 'guid':
+            $ok = is_guid($value);
+            break;
+        case 'variablename':
+            $ok = is_variable_name($value);
             break;
         default:
             // Component / interface type name (possibly dotted: components.Greeter).
@@ -975,6 +1029,68 @@ function param_assert_type($value, string $type): void
     }
     if (!$ok) {
         throw new ExpressionException("Value is not of type {$type}");
+    }
+}
+
+/**
+ * Coerce a CF-typed argument to the value the callee expects.
+ * Used at call boundaries (\\Cf\\apply) and safe to re-run in prologues.
+ *
+ * @param mixed $value
+ * @return mixed
+ */
+function coerce_param_value($value, string $type)
+{
+    $t = \strtolower(\trim($type));
+    if ($t === '' || $t === 'any' || $value === null) {
+        return $value;
+    }
+    switch ($t) {
+        case 'boolean':
+        case 'bool':
+            return Value::requireBool($value);
+        case 'numeric':
+        case 'number':
+        case 'float':
+        case 'double':
+            return (float) Value::number($value);
+        case 'integer':
+        case 'int':
+            return (int) Value::number($value);
+        case 'string':
+            return \is_string($value) ? $value : Value::string($value);
+        case 'binary':
+            return Value::asBinary($value);
+        case 'xml':
+            // Native PHP DOM; string XML is parsed first.
+            if (\function_exists(__NAMESPACE__.'\\as_dom')) {
+                return as_dom($value);
+            }
+            param_assert_type($value, $t);
+            return $value;
+        case 'date':
+        case 'time':
+            // Native DateTime — CF date strings / ODBC literals coerced here.
+            if (\function_exists(__NAMESPACE__.'\\dt')) {
+                return dt($value);
+            }
+            param_assert_type($value, $t);
+            return $value;
+        case 'uuid':
+        case 'guid':
+        case 'variablename':
+            $s = \is_string($value) ? $value : Value::string($value);
+            param_assert_type($s, $t);
+            return $s;
+        case 'array':
+        case 'struct':
+        case 'query':
+        case 'function':
+            param_assert_type($value, $t);
+            return $value;
+        default:
+            param_assert_type($value, $type);
+            return $value;
     }
 }
 
@@ -995,21 +1111,14 @@ function arg_name_at($arguments, $n): string
     throw new ExpressionException('Array index out of range');
 }
 
-/** CF function returnType coercion / validation (numeric, boolean, array, struct, query). */
+/** CF function returnType coercion / validation. */
 function coerce_return($result, string $type)
 {
-    switch ($type) {
-        case 'boolean':
-        case 'bool':
-            return Value::requireBool($result);
-        case 'array':
-        case 'struct':
-        case 'query':
-            param_assert_type($result, $type);
-            return $result;
-        default:
-            return Value::number($result);
+    $t = \strtolower(\trim($type));
+    if ($t === '' || $t === 'any' || $t === 'void') {
+        return $result;
     }
+    return coerce_param_value($result, $t);
 }
 
 /** Positional args → the `missingMethodArguments` struct (keys 1..n, or names). */
@@ -1020,6 +1129,150 @@ function missing_method_args(array $args): Struct
         $bag[\is_int($k) ? $k + 1 : \strtolower((string) $k)] = $v;
     }
     return $bag;
+}
+
+/**
+ * Coerce CF-ish values to match a callable's PHP parameter types (bool, int|float, …)
+ * so signatures can stay native while callers still pass "yes" / "4".
+ *
+ * @param callable $callable
+ * @param array<int|string,mixed> $args
+ * @return array<int|string,mixed>
+ */
+function coerce_callable_args(callable $callable, array $args): array
+{
+    try {
+        if (\is_array($callable) && \count($callable) >= 2) {
+            $rm = new \ReflectionMethod($callable[0], (string) $callable[1]);
+        } elseif ($callable instanceof \Closure) {
+            $rm = new \ReflectionFunction($callable);
+        } elseif (\is_string($callable) && \function_exists($callable)) {
+            $rm = new \ReflectionFunction($callable);
+        } else {
+            return $args;
+        }
+    } catch (\ReflectionException $e) {
+        return $args;
+    }
+
+    $params = $rm->getParameters();
+    if ($params === []) {
+        return $args;
+    }
+
+    $isList = $args === [] || \array_keys($args) === \range(0, \count($args) - 1);
+    $out = $args;
+
+    foreach ($params as $i => $p) {
+        if ($p->isVariadic()) {
+            break;
+        }
+        $name = \strtolower($p->getName());
+        $key = null;
+        if ($isList) {
+            if (!\array_key_exists($i, $out)) {
+                continue;
+            }
+            $key = $i;
+        } else {
+            foreach ($out as $k => $_) {
+                if (\is_string($k) && \strcasecmp($k, $name) === 0) {
+                    $key = $k;
+                    break;
+                }
+            }
+            if ($key === null) {
+                continue;
+            }
+        }
+        $out[$key] = coerce_arg_to_param($out[$key], $p);
+    }
+    return $out;
+}
+
+/** @param mixed $value @return mixed */
+function coerce_arg_to_param($value, \ReflectionParameter $p)
+{
+    if ($value === null) {
+        return null;
+    }
+
+    // Prefer CF type from MetaAttr when present (uuid/xml/date/…); else PHP hint.
+    $cfType = null;
+    if (\class_exists(__NAMESPACE__ . '\\MetaAttr', false)) {
+        foreach ($p->getAttributes(MetaAttr::class) as $attr) {
+            /** @var MetaAttr $m */
+            $m = $attr->newInstance();
+            if ($m->returnType) {
+                $cfType = \strtolower((string) $m->returnType);
+                break;
+            }
+        }
+    }
+
+    $phpNames = [];
+    $t = $p->getType();
+    if ($t instanceof \ReflectionUnionType) {
+        foreach ($t->getTypes() as $inner) {
+            if ($inner instanceof \ReflectionNamedType) {
+                $phpNames[] = \strtolower($inner->getName());
+            }
+        }
+    } elseif ($t instanceof \ReflectionNamedType) {
+        $phpNames[] = \strtolower($t->getName());
+    }
+
+    if ($cfType) {
+        return coerce_param_value($value, $cfType);
+    }
+
+    if (\in_array('bool', $phpNames, true)) {
+        return Value::requireBool($value);
+    }
+    if (\in_array('int', $phpNames, true) && !\in_array('float', $phpNames, true)) {
+        return (int) Value::number($value);
+    }
+    if (\in_array('float', $phpNames, true)) {
+        return (float) Value::number($value);
+    }
+    if (\in_array('string', $phpNames, true) && !\is_string($value) && !\is_object($value)) {
+        return Value::string($value);
+    }
+    // Class-typed formals: \\DOMNode, \\Cf\\Binary, …
+    foreach ($phpNames as $n) {
+        if ($n === 'callable') {
+            param_assert_type($value, 'function');
+            return $value;
+        }
+        if ($n === 'domnode' || \str_ends_with($n, '\\domnode') || $n === 'domdocument') {
+            return coerce_param_value($value, 'xml');
+        }
+        if ($n === 'datetimeinterface' || $n === 'datetime' || $n === 'datetimeimmutable'
+            || \str_ends_with($n, '\\datetimeinterface') || \str_ends_with($n, '\\datetime')) {
+            return coerce_param_value($value, 'date');
+        }
+        if (\str_ends_with($n, '\\binary') || $n === 'binary') {
+            return coerce_param_value($value, 'binary');
+        }
+        if (\str_ends_with($n, '\\query') || $n === 'query') {
+            param_assert_type($value, 'query');
+            return $value;
+        }
+    }
+    return $value;
+}
+
+/**
+ * Call a PHP callable after CF→PHP argument coercion.
+ *
+ * @param callable $callable
+ * @param array<int|string,mixed> $args
+ * @return mixed
+ */
+function apply(callable $callable, array $args = [])
+{
+    $args = coerce_callable_args($callable, $args);
+    return $callable(...$args);
 }
 
 /** cfinvoke / invoke(obj, "method", args): dynamic component method call. */
@@ -1035,7 +1288,8 @@ function invoke_method($comp, $name, $args = [])
     if (!\is_callable($fn)) {
         throw new ExpressionException('Method ' . $name . ' not found in component');
     }
-    return $fn(...(\is_array($args) ? $args : arg_collection($args)));
+    $bag = \is_array($args) ? $args : arg_collection($args);
+    return apply($fn, $bag);
 }
 
 /** CF invoke(callable|name, argumentCollection?) / invoke(component, "method" [, args]). */

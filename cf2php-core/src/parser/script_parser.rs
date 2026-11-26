@@ -5,7 +5,7 @@
 use pest::iterators::Pair;
 
 use crate::ast::nodes::*;
-use crate::diagnostics::DiagnosticCollector;
+use crate::diagnostics::{codes, DiagnosticCollector};
 use crate::parser::Rule;
 use crate::parser::expr_parser::{
     get_attr, get_attr_expr, lower_arg_list, lower_attribute_list, lower_expr,
@@ -52,6 +52,9 @@ fn lower_script_statement(
         Rule::stmt_throw => lower_stmt_throw(inner, file, l),
         Rule::stmt_function_decl => lower_stmt_function_decl(inner, file, diag, l),
         Rule::stmt_component_decl => lower_stmt_component_decl(inner, file, diag, l),
+        Rule::stmt_interface_decl => lower_stmt_interface_decl_pair(inner, file, diag),
+        Rule::stmt_static_block => lower_stmt_static_block(inner, file, diag, l),
+        Rule::stmt_import => lower_stmt_import(inner, file, l),
         Rule::stmt_param => lower_stmt_param(inner, file, l),
         Rule::stmt_property => lower_stmt_property(inner, file, l),
         Rule::stmt_include => lower_stmt_include(inner, file, l),
@@ -1042,14 +1045,21 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
     let mut idx = 0;
 
     let mut access = AccessModifier::Public;
+    let mut is_static = false;
+    let mut is_final = false;
+    let mut is_abstract = false;
+    let mut is_async = false;
     while idx < children.len() && children[idx].as_rule() == Rule::fn_access_mod {
-        // Only visibility keywords set access; static/final/abstract/async are ignored.
         match children[idx].as_str().to_lowercase().as_str() {
             "private" => access = AccessModifier::Private,
             "protected" => access = AccessModifier::Protected,
             "remote" => access = AccessModifier::Remote,
             "package" => access = AccessModifier::Package,
             "public" => access = AccessModifier::Public,
+            "static" => is_static = true,
+            "final" => is_final = true,
+            "abstract" => is_abstract = true,
+            "async" => is_async = true,
             _ => {}
         }
         idx += 1;
@@ -1057,7 +1067,14 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
 
     let mut return_type = None;
     if idx < children.len() && children[idx].as_rule() == Rule::fn_return_type {
-        return_type = Some(children[idx].as_str().to_string());
+        // `fn_return_type` wraps `fn_type_name` (may be dotted: pkg.Foo).
+        let raw = children[idx]
+            .clone()
+            .into_inner()
+            .find(|p| p.as_rule() == Rule::fn_type_name)
+            .map(|p| p.as_str().trim().to_string())
+            .unwrap_or_else(|| children[idx].as_str().trim().to_string());
+        return_type = Some(raw);
         idx += 1;
     }
 
@@ -1075,8 +1092,18 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
         vec![]
     };
 
-    // Optional `: returnType` — appears as a bare identifier before attrs/block
+    // Optional `: returnType` — `fn_type_name` (may be dotted) before attrs/block
     if idx < children.len()
+        && children[idx].as_rule() == Rule::fn_type_name
+        && idx + 1 < children.len()
+        && matches!(
+            children[idx + 1].as_rule(),
+            Rule::fn_script_attr | Rule::script_block
+        )
+    {
+        return_type = Some(children[idx].as_str().trim().to_string());
+        idx += 1;
+    } else if idx < children.len()
         && children[idx].as_rule() == Rule::identifier
         && idx + 1 < children.len()
         && matches!(
@@ -1084,13 +1111,16 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
             Rule::fn_script_attr | Rule::script_block
         )
     {
-        return_type = Some(children[idx].as_str().to_string());
+        return_type = Some(children[idx].as_str().trim().to_string());
         idx += 1;
     }
 
     let mut output = true;
+    let mut output_set = false;
     let mut fn_hint: Option<String> = None;
     let mut fn_display_name: Option<String> = None;
+    let mut roles: Option<String> = None;
+    let mut extra = std::collections::BTreeMap::new();
     while idx < children.len() && children[idx].as_rule() == Rule::fn_script_attr {
         let mut parts = children[idx].clone().into_inner();
         let key = parts
@@ -1098,32 +1128,32 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
             .map(|p| p.as_str().to_lowercase())
             .unwrap_or_default();
         let val_raw = parts.next().map(|p| p.as_str().to_string()).unwrap_or_default();
-        let val = val_raw.to_lowercase();
+        let val_trim = val_raw.trim_matches('"').trim_matches('\'').to_string();
+        let val = val_trim.to_lowercase();
         match key.as_str() {
             "output" => {
-                output = matches!(
-                    val.trim_matches('"').trim_matches('\''),
-                    "true" | "yes" | "1"
-                );
+                output_set = true;
+                output = matches!(val.as_str(), "true" | "yes" | "1");
             }
             "returntype" => {
-                return_type = Some(
-                    val_raw
-                        .trim_matches('"')
-                        .trim_matches('\'')
-                        .to_string(),
-                );
+                return_type = Some(val_trim);
             }
             "hint" => {
-                fn_hint = Some(val_raw.trim_matches('"').trim_matches('\'').to_string());
+                fn_hint = Some(val_trim);
             }
             "displayname" => {
-                fn_display_name = Some(val_raw.trim_matches('"').trim_matches('\'').to_string());
+                fn_display_name = Some(val_trim);
             }
-            _ => {}
+            "roles" => {
+                roles = Some(val_trim);
+            }
+            _ => {
+                extra.insert(key, val_trim);
+            }
         }
         idx += 1;
     }
+    let _ = output_set;
 
     // Interface-style stubs end with `;` instead of a block.
     let body = if idx < children.len() && children[idx].as_rule() == Rule::script_block {
@@ -1141,6 +1171,12 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
         body,
         hint: fn_hint,
         display_name: fn_display_name,
+        roles,
+        is_static,
+        is_final,
+        is_abstract,
+        is_async,
+        extra,
         loc: l,
     }
 }
@@ -1153,7 +1189,7 @@ pub(crate) fn lower_fn_param_list(pair: Pair<Rule>, file: &str) -> Vec<ArgumentD
 }
 
 fn lower_fn_param(pair: Pair<Rule>, file: &str) -> ArgumentDecl {
-    // fn_param = ("required")? (fn_type_name identifier | identifier) ("=" expression)?
+    // fn_param = required? (fn_type_name identifier | identifier) ("=" expression)? fn_script_attr*
     let raw = pair.as_str().trim().to_string();
     let children: Vec<_> = pair.into_inner().collect();
 
@@ -1162,11 +1198,36 @@ fn lower_fn_param(pair: Pair<Rule>, file: &str) -> ArgumentDecl {
     let mut type_hint: Option<String> = None;
     let mut name = String::new();
     let mut default: Option<Expression> = None;
+    let mut hint: Option<String> = None;
+    let mut extra = std::collections::BTreeMap::new();
 
     for child in &children {
         match child.as_rule() {
-            Rule::fn_type_name => type_hint = Some(child.as_str().to_string()),
+            Rule::fn_type_name => type_hint = Some(child.as_str().trim().to_string()),
             Rule::identifier => name = child.as_str().to_string(),
+            Rule::fn_script_attr => {
+                let mut parts = child.clone().into_inner();
+                let key = parts
+                    .next()
+                    .map(|p| p.as_str().to_lowercase())
+                    .unwrap_or_default();
+                let val_raw = parts.next().map(|p| p.as_str().to_string()).unwrap_or_default();
+                let val = val_raw.trim_matches('"').trim_matches('\'').to_string();
+                match key.as_str() {
+                    "hint" => hint = Some(val),
+                    "type" | "typehint" => {
+                        if type_hint.is_none() {
+                            type_hint = Some(val);
+                        }
+                    }
+                    "required" => {
+                        // already handled via kw; ignore attr form
+                    }
+                    _ => {
+                        extra.insert(key, val);
+                    }
+                }
+            }
             Rule::expression | Rule::expr_ternary | Rule::expr_or | Rule::expr_and
             | Rule::expr_not | Rule::expr_compare | Rule::expr_concat | Rule::expr_add
             | Rule::expr_mul | Rule::expr_unary | Rule::expr_power | Rule::expr_postfix
@@ -1178,12 +1239,14 @@ fn lower_fn_param(pair: Pair<Rule>, file: &str) -> ArgumentDecl {
         }
     }
 
-    // Legacy: two bare identifiers (type name) when fn_type_name was not used.
-    if type_hint.is_none() && name.is_empty() {
-        // unreachable with current grammar, keep safe default
+    ArgumentDecl {
+        name,
+        type_hint,
+        required,
+        default,
+        hint,
+        extra,
     }
-
-    ArgumentDecl { name, type_hint, required, default, hint: None }
 }
 
 pub fn lower_stmt_component_decl_pair(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Statement {
@@ -1192,8 +1255,25 @@ pub fn lower_stmt_component_decl_pair(pair: Pair<Rule>, file: &str, diag: &mut D
 }
 
 fn lower_stmt_component_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // stmt_component_decl = "component" component_attr* script_block
-    let parts = lower_component_parts(pair, file, diag);
+    // stmt_component_decl = fn_access_mod* ~ component ~ component_attr* ~ script_block
+    let mut is_final = false;
+    let mut is_abstract = false;
+    for child in pair.clone().into_inner() {
+        if child.as_rule() == Rule::fn_access_mod {
+            match child.as_str().to_lowercase().as_str() {
+                "final" => is_final = true,
+                "abstract" => is_abstract = true,
+                _ => {}
+            }
+        }
+    }
+    let mut parts = lower_component_parts(pair, file, diag);
+    if is_final {
+        parts.extra.insert("final".into(), "true".into());
+    }
+    if is_abstract {
+        parts.extra.insert("abstract".into(), "true".into());
+    }
     Statement::ComponentDecl {
         name: parts
             .display_name
@@ -1206,7 +1286,10 @@ fn lower_stmt_component_decl(pair: Pair<Rule>, file: &str, diag: &mut Diagnostic
         properties: parts.properties,
         init_body: parts.init_body,
         functions: parts.functions,
+        static_body: parts.static_body,
         accessors: parts.accessors,
+        output: parts.output,
+        extra: parts.extra,
         loc: l,
     }
 }
@@ -1228,11 +1311,29 @@ pub fn lower_stmt_interface_decl_pair(pair: Pair<Rule>, file: &str, diag: &mut D
     Statement::InterfaceDecl {
         name: parts
             .display_name
+            .clone()
             .unwrap_or_else(|| "Interface".to_string()),
         extends,
         functions: parts.functions,
+        hint: parts.hint,
+        display_name: parts.display_name,
+        extra: parts.extra,
         loc: l,
     }
+}
+
+fn lower_stmt_static_block(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let body = pair
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::script_block)
+        .map(|p| lower_script_block(p, file, diag))
+        .unwrap_or_default();
+    Statement::StaticBlock { body, loc: l }
 }
 
 /// Shared fields from `component … { … }` / `new component { … }` bodies.
@@ -1244,7 +1345,10 @@ pub(crate) struct ComponentParts {
     pub properties: Vec<PropertyDecl>,
     pub init_body: Vec<Statement>,
     pub functions: Vec<Statement>,
+    pub static_body: Vec<Statement>,
     pub accessors: bool,
+    pub output: Option<bool>,
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
 /// Lower `component_attr*` + `script_block` children (stmt or inline expression).
@@ -1258,6 +1362,8 @@ pub(crate) fn lower_component_parts(
     let mut hint = None;
     let mut display_name = None;
     let mut accessors = false;
+    let mut output = None;
+    let mut extra = std::collections::BTreeMap::new();
     let mut body_block = None;
 
     for child in pair.into_inner() {
@@ -1286,7 +1392,16 @@ pub(crate) fn lower_component_parts(
                             Some("true" | "yes" | "1")
                         );
                     }
-                    _ => {}
+                    "output" => {
+                        output = val.as_deref().map(|v| {
+                            matches!(v.trim().to_lowercase().as_str(), "true" | "yes" | "1")
+                        });
+                    }
+                    _ => {
+                        if let Some(v) = val {
+                            extra.insert(key, v);
+                        }
+                    }
                 }
             }
             Rule::script_block => body_block = Some(child),
@@ -1301,6 +1416,7 @@ pub(crate) fn lower_component_parts(
     let mut properties = Vec::new();
     let mut functions = Vec::new();
     let mut init_body = Vec::new();
+    let mut static_body = Vec::new();
 
     for stmt in body_stmts {
         match stmt {
@@ -1312,6 +1428,7 @@ pub(crate) fn lower_component_parts(
                 setter,
                 hint,
                 required,
+                extra: prop_extra,
                 loc: pl,
             } => {
                 properties.push(PropertyDecl {
@@ -1322,6 +1439,7 @@ pub(crate) fn lower_component_parts(
                     getter,
                     setter,
                     required,
+                    extra: prop_extra,
                     loc: pl,
                 });
             }
@@ -1329,6 +1447,7 @@ pub(crate) fn lower_component_parts(
                 name: n,
                 type_hint,
                 default,
+                extra: param_extra,
                 loc: pl,
                 ..
             } => {
@@ -1340,10 +1459,63 @@ pub(crate) fn lower_component_parts(
                     getter: None,
                     setter: None,
                     required: false,
+                    extra: param_extra,
                     loc: pl,
                 });
             }
-            f @ Statement::FunctionDecl { .. } => functions.push(f),
+            Statement::StaticBlock { body, .. } => {
+                static_body.extend(body);
+            }
+            Statement::FunctionDecl {
+                name,
+                access,
+                return_type,
+                output: mut fn_output,
+                args,
+                body,
+                hint,
+                display_name,
+                roles,
+                is_static,
+                is_final,
+                is_abstract,
+                is_async,
+                extra: fn_extra,
+                loc: floc,
+            } => {
+                if let Some(false) = output {
+                    if !fn_extra.contains_key("output") {
+                        fn_output = false;
+                    }
+                }
+                functions.push(Statement::FunctionDecl {
+                    name,
+                    access,
+                    return_type,
+                    output: fn_output,
+                    args,
+                    body,
+                    hint,
+                    display_name,
+                    roles,
+                    is_static,
+                    is_final,
+                    is_abstract,
+                    is_async,
+                    extra: fn_extra,
+                    loc: floc,
+                });
+            }
+            // Nested component/interface decls are not folded into the parent body.
+            nested @ (Statement::ComponentDecl { .. } | Statement::InterfaceDecl { .. }) => {
+                diag.warning(
+                    codes::W001,
+                    file,
+                    nested.loc().start_line,
+                    nested.loc().start_col,
+                    "Nested component/interface declaration ignored inside outer type body",
+                );
+            }
             other => init_body.push(other),
         }
     }
@@ -1356,7 +1528,10 @@ pub(crate) fn lower_component_parts(
         properties,
         init_body,
         functions,
+        static_body,
         accessors,
+        output,
+        extra,
     }
 }
 
@@ -1375,6 +1550,10 @@ fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
         .unwrap_or(false);
     let min = get_attr_expr(&attrs, "min");
     let max = get_attr_expr(&attrs, "max");
+    let extra = crate::parser::expr_parser::collect_extra_attrs(
+        &attrs,
+        &["name", "type", "default", "required", "min", "max", "hint"],
+    );
     Statement::Param {
         name,
         name_expr: None,
@@ -1384,26 +1563,82 @@ fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
         min,
         max,
         hint: None,
+        extra,
         loc: l,
     }
 }
 
 fn lower_stmt_property(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    let attrs = lower_attribute_list(
-        pair.into_inner().find(|p| p.as_rule() == Rule::attribute_list).unwrap(),
-        file,
-    );
-    let name = get_attr(&attrs, "name").unwrap_or_default();
-    let type_hint = get_attr(&attrs, "type");
-    let default = get_attr_expr(&attrs, "default");
+    let children: Vec<_> = pair.into_inner().collect();
+    if let Some(attrs_pair) = children
+        .iter()
+        .find(|p| matches!(p.as_rule(), Rule::prop_attr_list | Rule::attribute_list))
+    {
+        let attrs = lower_attribute_list(attrs_pair.clone(), file);
+        let name = get_attr(&attrs, "name").unwrap_or_default();
+        let type_hint = get_attr(&attrs, "type");
+        let default = get_attr_expr(&attrs, "default");
+        let extra = crate::parser::expr_parser::collect_extra_attrs(
+            &attrs,
+            &["name", "type", "default", "getter", "setter", "hint", "required"],
+        );
+        return Statement::Property {
+            name,
+            type_hint,
+            default,
+            getter: crate::parser::tag_parser::attr_bool(&attrs, "getter"),
+            setter: crate::parser::tag_parser::attr_bool(&attrs, "setter"),
+            hint: get_attr(&attrs, "hint"),
+            required: crate::parser::tag_parser::attr_bool(&attrs, "required").unwrap_or(false),
+            extra,
+            loc: l,
+        };
+    }
+
+    // Shorthand: `property string foo;` / `property foo = 1;` / `property pkg.Bar x;`
+    let sh = children
+        .into_iter()
+        .find(|p| p.as_rule() == Rule::prop_shorthand);
+    let mut type_hint = None;
+    let mut name = String::new();
+    let mut default = None;
+    if let Some(sh) = sh {
+        for child in sh.into_inner() {
+            match child.as_rule() {
+                Rule::fn_type_name => type_hint = Some(child.as_str().trim().to_string()),
+                Rule::identifier => name = child.as_str().to_string(),
+                Rule::expression
+                | Rule::expr_ternary
+                | Rule::expr_or
+                | Rule::expr_and
+                | Rule::expr_not
+                | Rule::expr_compare
+                | Rule::expr_concat
+                | Rule::expr_add
+                | Rule::expr_mul
+                | Rule::expr_unary
+                | Rule::expr_power
+                | Rule::expr_postfix
+                | Rule::expr_primary
+                | Rule::literal
+                | Rule::function_call
+                | Rule::new_expression
+                | Rule::variable => {
+                    default = Some(lower_expr(child, file));
+                }
+                _ => {}
+            }
+        }
+    }
     Statement::Property {
         name,
         type_hint,
         default,
-        getter: crate::parser::tag_parser::attr_bool(&attrs, "getter"),
-        setter: crate::parser::tag_parser::attr_bool(&attrs, "setter"),
-        hint: get_attr(&attrs, "hint"),
-        required: crate::parser::tag_parser::attr_bool(&attrs, "required").unwrap_or(false),
+        getter: None,
+        setter: None,
+        hint: None,
+        required: false,
+        extra: Default::default(),
         loc: l,
     }
 }
@@ -1414,4 +1649,34 @@ fn lower_stmt_include(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statem
     let path_pair = pair.into_inner().next().unwrap();
     let template = lower_expr(path_pair, file);
     Statement::Include { template, loc: l }
+}
+
+/// `import foo.bar;` / `import "pkg.*";` / `import foo.bar.*;`
+fn lower_stmt_import(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let raw = pair.as_str().trim().trim_end_matches(';').trim();
+    let body = raw
+        .strip_prefix("import")
+        .or_else(|| raw.strip_prefix("IMPORT"))
+        .unwrap_or(raw)
+        .trim();
+    let (path, wildcard) = if (body.starts_with('"') && body.ends_with('"'))
+        || (body.starts_with('\'') && body.ends_with('\''))
+    {
+        let inner = &body[1..body.len() - 1];
+        if let Some(p) = inner.strip_suffix(".*") {
+            (p.to_string(), true)
+        } else {
+            (inner.to_string(), false)
+        }
+    } else if let Some(p) = body.strip_suffix(".*") {
+        (p.trim().to_string(), true)
+    } else {
+        (body.to_string(), false)
+    };
+    let _ = file;
+    Statement::Import {
+        path,
+        wildcard,
+        loc: l,
+    }
 }

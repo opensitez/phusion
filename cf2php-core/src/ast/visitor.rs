@@ -178,6 +178,7 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             properties,
             init_body,
             functions,
+            static_body,
             ..
         } => {
             for p in properties {
@@ -188,6 +189,9 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             for s in init_body {
                 v.visit_statement(s);
             }
+            for s in static_body {
+                v.visit_statement(s);
+            }
             for f in functions {
                 v.visit_statement(f);
             }
@@ -195,6 +199,11 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
         Statement::InterfaceDecl { functions, .. } => {
             for f in functions {
                 v.visit_statement(f);
+            }
+        }
+        Statement::StaticBlock { body, .. } => {
+            for s in body {
+                v.visit_statement(s);
             }
         }
         Statement::Property { default, .. } => {
@@ -506,6 +515,7 @@ pub fn walk_expression<V: Visitor + ?Sized>(v: &mut V, expr: &Expression) {
             properties,
             init_body,
             functions,
+            static_body,
             ..
         } => {
             for p in properties {
@@ -514,6 +524,9 @@ pub fn walk_expression<V: Visitor + ?Sized>(v: &mut V, expr: &Expression) {
                 }
             }
             for s in init_body {
+                v.visit_statement(s);
+            }
+            for s in static_body {
                 v.visit_statement(s);
             }
             for f in functions {
