@@ -1786,3 +1786,340 @@ function deserialize_json($s)
     $v = \json_decode((string) $s, false, 512, JSON_BIGINT_AS_STRING);
     return json_hydrate($v);
 }
+
+/** Collect `<cfhtmlhead>` fragments for the layout to flush into `<head>`. */
+function html_head_append($html): void
+{
+    if (!isset($GLOBALS['__cf_htmlhead']) || !\is_array($GLOBALS['__cf_htmlhead'])) {
+        $GLOBALS['__cf_htmlhead'] = [];
+    }
+    $GLOBALS['__cf_htmlhead'][] = (string) $html;
+}
+
+/** Collect `<cfhtmlbody>` fragments (`position` = start|end). */
+function html_body_append($html, string $position = 'end'): void
+{
+    $key = \strtolower($position) === 'start' ? '__cf_htmlbody_start' : '__cf_htmlbody_end';
+    if (!isset($GLOBALS[$key]) || !\is_array($GLOBALS[$key])) {
+        $GLOBALS[$key] = [];
+    }
+    $GLOBALS[$key][] = (string) $html;
+}
+
+/** Emit collected htmlhead/htmlbody fragments (call from layout if needed). */
+function html_fragments_flush(string $which = 'head'): string
+{
+    $map = [
+        'head' => '__cf_htmlhead',
+        'bodystart' => '__cf_htmlbody_start',
+        'bodyend' => '__cf_htmlbody_end',
+    ];
+    $key = $map[\strtolower($which)] ?? '__cf_htmlhead';
+    $parts = $GLOBALS[$key] ?? [];
+    $GLOBALS[$key] = [];
+    return \is_array($parts) ? \implode('', $parts) : '';
+}
+
+/**
+ * `<cfexecute>` — run a process and return stdout.
+ * `$timeout` is seconds (0 = no limit). Prefer escaped args from the caller.
+ */
+function shell_execute($name, $arguments = '', int $timeout = 0): string
+{
+    $cmd = \trim((string) $name);
+    $args = \trim((string) $arguments);
+    if ($args !== '') {
+        $cmd .= ' ' . $args;
+    }
+    if ($cmd === '') {
+        return '';
+    }
+    if ($timeout > 0 && \function_exists('proc_open')) {
+        $des = [1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = @\proc_open($cmd, $des, $pipes, null, null, ['bypass_shell' => false]);
+        if (!\is_resource($proc)) {
+            return '';
+        }
+        \stream_set_blocking($pipes[1], false);
+        \stream_set_blocking($pipes[2], false);
+        $out = '';
+        $deadline = \microtime(true) + $timeout;
+        while (true) {
+            $status = \proc_get_status($proc);
+            $out .= \stream_get_contents($pipes[1]) ?: '';
+            \stream_get_contents($pipes[2]);
+            if (!$status['running']) {
+                break;
+            }
+            if (\microtime(true) >= $deadline) {
+                \proc_terminate($proc);
+                break;
+            }
+            \usleep(10000);
+        }
+        $out .= \stream_get_contents($pipes[1]) ?: '';
+        foreach ($pipes as $p) {
+            \fclose($p);
+        }
+        \proc_close($proc);
+        return $out;
+    }
+    $out = @\shell_exec($cmd);
+    return $out === null ? '' : (string) $out;
+}
+
+/** Minimal WDDX-ish serialize (JSON payload inside a WDDX packet). */
+function wddx_serialize($v): string
+{
+    $json = serialize_json($v);
+    $esc = \htmlspecialchars($json, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+    return '<?xml version="1.0"?><wddxPacket version="1.0"><header/><data><string>'
+        . $esc
+        . '</string></data></wddxPacket>';
+}
+
+/** Deserialize our WDDX packets (or raw JSON fallback). */
+function wddx_deserialize($s)
+{
+    $s = (string) $s;
+    if (\preg_match('/<string>(.*?)<\\/string>/s', $s, $m)) {
+        $inner = \html_entity_decode($m[1], ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        return deserialize_json($inner);
+    }
+    return deserialize_json($s);
+}
+
+/** Polymorphic Len() — string / array / struct / query / ArrayObject. */
+function len($v): int
+{
+    if ($v === null) {
+        return 0;
+    }
+    if (\is_string($v)) {
+        return \function_exists('mb_strlen') ? (int) \mb_strlen($v) : \strlen($v);
+    }
+    if (\is_array($v)) {
+        return \count($v);
+    }
+    if ($v instanceof \ArrayObject) {
+        return $v->count();
+    }
+    if (\is_object($v) && \method_exists($v, 'recordCount')) {
+        return (int) $v->recordCount();
+    }
+    if (\is_object($v) && isset($v->recordcount)) {
+        return (int) $v->recordcount;
+    }
+    if (\is_object($v) && $v instanceof \Countable) {
+        return \count($v);
+    }
+    return \strlen(Value::string($v));
+}
+
+function is_empty($v): bool
+{
+    if ($v === null || $v === false) {
+        return true;
+    }
+    if (\is_string($v)) {
+        return \trim($v) === '';
+    }
+    if (\is_array($v) || $v instanceof \Countable) {
+        return \count($v) === 0;
+    }
+    if ($v instanceof \ArrayObject) {
+        return $v->count() === 0;
+    }
+    return false;
+}
+
+function is_json($v): bool
+{
+    if (!\is_string($v)) {
+        return false;
+    }
+    $s = \trim($v);
+    if ($s === '') {
+        return false;
+    }
+    \json_decode($s);
+    return \json_last_error() === \JSON_ERROR_NONE;
+}
+
+function encode_for_html($v): string
+{
+    return \htmlspecialchars(Value::string($v), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function encode_for_html_attribute($v): string
+{
+    return \htmlspecialchars(Value::string($v), ENT_QUOTES | ENT_HTML5 | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function encode_for_javascript($v): string
+{
+    return \str_replace(
+        ['\\', "'", '"', "\n", "\r", '</'],
+        ['\\\\', "\\'", '\\"', '\\n', '\\r', '<\\/'],
+        Value::string($v)
+    );
+}
+
+function encode_for_xml($v): string
+{
+    return \htmlspecialchars(Value::string($v), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+}
+
+function encode_for_css($v): string
+{
+    $s = Value::string($v);
+    $out = '';
+    $len = \strlen($s);
+    for ($i = 0; $i < $len; $i++) {
+        $c = $s[$i];
+        $o = \ord($c);
+        if (($o >= 48 && $o <= 57) || ($o >= 65 && $o <= 90) || ($o >= 97 && $o <= 122) || $c === '-' || $c === '_') {
+            $out .= $c;
+        } else {
+            $out .= '\\' . \dechex($o) . ' ';
+        }
+    }
+    return $out;
+}
+
+function canonicalize($input, $restrict = true): string
+{
+    $s = Value::string($input);
+    $prev = null;
+    while ($prev !== $s) {
+        $prev = $s;
+        $s = \html_entity_decode($s, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $s = \rawurldecode($s);
+    }
+    if ($restrict) {
+        $s = \preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $s) ?? $s;
+    }
+    return $s;
+}
+
+function write_dump($var, $label = null): void
+{
+    $lab = $label === null || $label === '' ? '' : '<strong>' . encode_for_html($label) . '</strong>';
+    echo '<pre class="cf-dump">' . $lab;
+    \ob_start();
+    \var_dump($var);
+    echo encode_for_html(\ob_get_clean());
+    echo '</pre>';
+}
+
+function get_tick_count(): int
+{
+    if (\function_exists('hrtime')) {
+        return (int) (\hrtime(true) / 1_000_000);
+    }
+    return (int) (\microtime(true) * 1000);
+}
+
+function get_temp_file($dir = null, $prefix = 'cf'): string
+{
+    $d = $dir === null || $dir === '' ? \sys_get_temp_dir() : (string) $dir;
+    $p = $prefix === null || $prefix === '' ? 'cf' : (string) $prefix;
+    $path = \tempnam($d, $p);
+    return $path === false ? '' : $path;
+}
+
+function get_http_request_data(): array
+{
+    $headers = [];
+    foreach ($_SERVER as $k => $v) {
+        if (\str_starts_with($k, 'HTTP_')) {
+            $name = \str_replace(' ', '-', \ucwords(\strtolower(\str_replace('_', ' ', \substr($k, 5)))));
+            $headers[$name] = $v;
+        }
+    }
+    $content = \file_get_contents('php://input');
+    return [
+        'method' => $_SERVER['REQUEST_METHOD'] ?? 'GET',
+        'protocol' => $_SERVER['SERVER_PROTOCOL'] ?? '',
+        'content' => $content === false ? '' : $content,
+        'headers' => $headers,
+    ];
+}
+
+function location($url, bool $addToken = false): void
+{
+    $u = Value::string($url);
+    if ($addToken && \session_status() === \PHP_SESSION_ACTIVE) {
+        $sep = \str_contains($u, '?') ? '&' : '?';
+        $u .= $sep . \session_name() . '=' . \session_id();
+    }
+    if (!\headers_sent()) {
+        \header('Location: ' . $u);
+    }
+    exit;
+}
+
+/** Streaming file handle for fileOpen / fileReadLine / fileClose. */
+final class FileStream
+{
+    /** @var resource */
+    public $handle;
+    public string $mode;
+    public bool $eof = false;
+
+    /** @param resource $handle */
+    public function __construct($handle, string $mode = 'read')
+    {
+        $this->handle = $handle;
+        $this->mode = $mode;
+    }
+}
+
+function file_open($path, $mode = 'read'): FileStream
+{
+    $m = \strtolower((string) $mode);
+    $php = match ($m) {
+        'write' => 'wb',
+        'append' => 'ab',
+        'readwrite', 'writeRead' => 'r+b',
+        default => 'rb',
+    };
+    $h = @\fopen((string) $path, $php);
+    if ($h === false) {
+        throw new ExpressionException('fileOpen: cannot open ' . $path);
+    }
+    return new FileStream($h, $m);
+}
+
+function file_read_line(FileStream $f): string
+{
+    if (!\is_resource($f->handle)) {
+        $f->eof = true;
+        return '';
+    }
+    $line = \fgets($f->handle);
+    if ($line === false) {
+        $f->eof = true;
+        return '';
+    }
+    return \preg_replace("/\r\n?$|\n$/", '', $line) ?? $line;
+}
+
+function file_close(FileStream $f): void
+{
+    if (\is_resource($f->handle)) {
+        \fclose($f->handle);
+    }
+    $f->eof = true;
+}
+
+function file_is_eof(FileStream $f): bool
+{
+    if ($f->eof) {
+        return true;
+    }
+    if (!\is_resource($f->handle)) {
+        return true;
+    }
+    return \feof($f->handle);
+}

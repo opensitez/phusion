@@ -335,6 +335,16 @@ pub struct ProcResultNode {
     pub loc: SourceLocation,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZipParamNode {
+    pub source: Option<Expression>,
+    pub entry_path: Option<Expression>,
+    pub content: Option<Expression>,
+    pub recurse: bool,
+    pub filter: Option<Expression>,
+    pub loc: SourceLocation,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FileAction {
     Read,
@@ -757,8 +767,11 @@ pub enum Statement {
         source: Option<Expression>,
         destination: Option<Expression>,
         variable: Option<String>,
+        /// `result="…"` on upload — CF result struct name
+        result: Option<String>,
         filefield: Option<String>,
         nameconflict: Option<String>,
+        accept: Option<Expression>,
         loc: SourceLocation,
     },
     Directory {
@@ -777,6 +790,10 @@ pub enum Statement {
         mail_type: String,
         server: Option<Expression>,
         port: Option<Expression>,
+        cc: Option<Expression>,
+        bcc: Option<Expression>,
+        replyto: Option<Expression>,
+        charset: Option<Expression>,
         body: Vec<TemplateNode>,
         params: Vec<MailParamNode>,
         loc: SourceLocation,
@@ -851,6 +868,168 @@ pub enum Statement {
         request_timeout: Option<Expression>,
         loc: SourceLocation,
     },
+    /// `<cfsleep time="…">` — milliseconds
+    Sleep {
+        time: Expression,
+        loc: SourceLocation,
+    },
+    /// `<cfxml variable="…">…</cfxml>` → DOMDocument
+    Xml {
+        variable: Expression,
+        case_sensitive: bool,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfhtmlhead text="…">` / body — collect for `<head>`
+    HtmlHead {
+        text: Option<Expression>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfhtmlbody …>` — collect for page body
+    HtmlBody {
+        text: Option<Expression>,
+        position: Option<String>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfexecute name="…" …>`
+    Execute {
+        name: Expression,
+        arguments: Option<Expression>,
+        variable: Option<Expression>,
+        output_file: Option<Expression>,
+        timeout: Option<Expression>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cftimer label="…">…</cftimer>`
+    Timer {
+        label: Option<Expression>,
+        timer_type: Option<String>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cftrace …>`
+    Trace {
+        text: Option<Expression>,
+        var: Option<Expression>,
+        category: Option<Expression>,
+        trace_type: Option<String>,
+        inline: bool,
+        abort: bool,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfprocessingdirective …>` — mostly advisory
+    ProcessingDirective {
+        page_encoding: Option<String>,
+        suppress_whitespace: Option<bool>,
+        loc: SourceLocation,
+    },
+    /// `<cfwddx action="…" input="…" output="…">`
+    Wddx {
+        action: String,
+        input: Expression,
+        output: Option<Expression>,
+        top_level_variable: Option<Expression>,
+        loc: SourceLocation,
+    },
+    /// `<cfthread …>` — body runs synchronously in PHP
+    Thread {
+        name: Option<Expression>,
+        action: Option<String>,
+        duration: Option<Expression>,
+        timeout: Option<Expression>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfzip action="…" file="…">` (+ optional `cfzipparam`)
+    Zip {
+        action: String,
+        file: Expression,
+        source: Option<Expression>,
+        destination: Option<Expression>,
+        entry_path: Option<Expression>,
+        filter: Option<Expression>,
+        variable: Option<Expression>,
+        recurse: bool,
+        params: Vec<ZipParamNode>,
+        loc: SourceLocation,
+    },
+    /// `<cfftp action="…" server="…">`
+    Ftp {
+        action: String,
+        server: Option<Expression>,
+        username: Option<Expression>,
+        password: Option<Expression>,
+        port: Option<Expression>,
+        timeout: Option<Expression>,
+        passive: Option<bool>,
+        secure: bool,
+        local_file: Option<Expression>,
+        remote_file: Option<Expression>,
+        directory: Option<Expression>,
+        existing: Option<Expression>,
+        new_name: Option<Expression>,
+        result: Option<String>,
+        name: Option<String>,
+        loc: SourceLocation,
+    },
+    /// `<cfldap action="query|add|…" server="…">`
+    Ldap {
+        action: String,
+        server: Expression,
+        port: Option<Expression>,
+        username: Option<Expression>,
+        password: Option<Expression>,
+        start: Option<Expression>,
+        filter: Option<Expression>,
+        attributes: Option<Expression>,
+        scope: Option<String>,
+        dn: Option<Expression>,
+        name: Option<String>,
+        loc: SourceLocation,
+    },
+    /// `<cffileupload …>` — multi-file upload UI (HTML equivalent, not Adobe Ajax)
+    FileUpload {
+        name: Option<String>,
+        url: Option<Expression>,
+        max_files: Option<Expression>,
+        max_file_size: Option<Expression>,
+        extension_filter: Option<Expression>,
+        label: Option<Expression>,
+        loc: SourceLocation,
+    },
+    /// `<cfimage action="…" …>` → `\Cf\Image`
+    Image {
+        action: String,
+        attrs: Vec<(String, Expression)>,
+        loc: SourceLocation,
+    },
+    /// `<cffeed action="…" …>` → `\Cf\Feed`
+    Feed {
+        action: String,
+        attrs: Vec<(String, Expression)>,
+        loc: SourceLocation,
+    },
+    /// Generic `\Cf\{class}::run…` service tags (cache, pop, imap, error, auth, …)
+    Service {
+        class: String,
+        action: String,
+        attrs: Vec<(String, Expression)>,
+        body: Vec<TemplateNode>,
+        /// Result variable name (`name=` / `result=`) when the call returns data
+        result: Option<String>,
+        loc: SourceLocation,
+    },
+    /// Adobe UI / Ajax tags → `\Cf\*` HTML/JS widget classes
+    UiWidget {
+        kind: String,
+        attrs: Vec<(String, Expression)>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
     UnsupportedTag {
         name: String,
         raw: String,
@@ -915,6 +1094,24 @@ impl Statement {
             Statement::Rethrow { loc } => loc,
             Statement::Exit { loc, .. } => loc,
             Statement::Setting { loc, .. } => loc,
+            Statement::Sleep { loc, .. } => loc,
+            Statement::Xml { loc, .. } => loc,
+            Statement::HtmlHead { loc, .. } => loc,
+            Statement::HtmlBody { loc, .. } => loc,
+            Statement::Execute { loc, .. } => loc,
+            Statement::Timer { loc, .. } => loc,
+            Statement::Trace { loc, .. } => loc,
+            Statement::ProcessingDirective { loc, .. } => loc,
+            Statement::Wddx { loc, .. } => loc,
+            Statement::Thread { loc, .. } => loc,
+            Statement::Zip { loc, .. } => loc,
+            Statement::Ftp { loc, .. } => loc,
+            Statement::Ldap { loc, .. } => loc,
+            Statement::FileUpload { loc, .. } => loc,
+            Statement::Image { loc, .. } => loc,
+            Statement::Feed { loc, .. } => loc,
+            Statement::Service { loc, .. } => loc,
+            Statement::UiWidget { loc, .. } => loc,
             Statement::UnsupportedTag { loc, .. } => loc,
             Statement::ErrorNode { loc, .. } => loc,
         }

@@ -71,38 +71,30 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_unknown_tag | Rule::cf_custom_tag => lower_custom_tag_stmt(inner, file, diag, l),
         Rule::cf_import => lower_cf_import(inner, file, diag, l),
         Rule::cf_associate => lower_cf_associate(inner, file, diag, l),
-        // Recognized but not yet codegen-mapped
-        Rule::cf_processingdirective
-        | Rule::cf_htmlhead
-        | Rule::cf_htmlbody
-        | Rule::cf_cache
-        | Rule::cf_error
-        | Rule::cf_timer
-        | Rule::cf_trace
-        | Rule::cf_sleep
-        | Rule::cf_thread
-        | Rule::cf_xml
-        | Rule::cf_wddx
-        | Rule::cf_execute
-        | Rule::cf_ftp
-        | Rule::cf_ldap
-        | Rule::cf_collection
-        | Rule::cf_index
-        | Rule::cf_search
-        | Rule::cf_pop
-        | Rule::cf_imap
-        | Rule::cf_schedule
-        | Rule::cf_image
-        | Rule::cf_zip
-        | Rule::cf_pdf
-        | Rule::cf_feed
-        | Rule::cf_document
-        | Rule::cf_documentitem
-        | Rule::cf_documentsection
-        | Rule::cf_spreadsheet
-        | Rule::cf_report
-        | Rule::cf_ntauthenticate
-        | Rule::cf_form
+        Rule::cf_sleep => lower_cf_sleep(inner, file, l),
+        Rule::cf_xml => lower_cf_xml(inner, file, diag, l),
+        Rule::cf_htmlhead => lower_cf_htmlhead(inner, file, diag, l),
+        Rule::cf_htmlbody => lower_cf_htmlbody(inner, file, diag, l),
+        Rule::cf_execute => lower_cf_execute(inner, file, diag, l),
+        Rule::cf_timer => lower_cf_timer(inner, file, diag, l),
+        Rule::cf_trace => lower_cf_trace(inner, file, diag, l),
+        Rule::cf_processingdirective => lower_cf_processingdirective(inner, file, l),
+        Rule::cf_wddx => lower_cf_wddx(inner, file, l),
+        Rule::cf_thread => lower_cf_thread(inner, file, diag, l),
+        Rule::cf_zip => lower_cf_zip(inner, file, l),
+        Rule::cf_ftp => lower_cf_ftp(inner, file, l),
+        Rule::cf_ldap => lower_cf_ldap(inner, file, l),
+        Rule::cf_fileupload => lower_cf_fileupload(inner, file, l),
+        Rule::cf_image => lower_cf_image(inner, file, l),
+        Rule::cf_feed => lower_cf_feed(inner, file, l),
+        Rule::cf_cache => lower_cf_cache(inner, file, diag, l),
+        Rule::cf_error => lower_cf_error(inner, file, l),
+        Rule::cf_pop => lower_cf_mailbox(inner, file, "Pop", l),
+        Rule::cf_imap => lower_cf_mailbox(inner, file, "Imap", l),
+        Rule::cf_login => lower_cf_auth(inner, file, diag, "login", l),
+        Rule::cf_loginuser => lower_cf_auth(inner, file, diag, "loginuser", l),
+        Rule::cf_logout => lower_cf_auth(inner, file, diag, "logout", l),
+        Rule::cf_form
         | Rule::cf_input
         | Rule::cf_select
         | Rule::cf_textarea
@@ -116,12 +108,6 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         | Rule::cf_treeitem
         | Rule::cf_calendar
         | Rule::cf_chart
-        | Rule::cf_htmltopdf
-        | Rule::cf_htmltopdfitem
-        | Rule::cf_fileupload
-        | Rule::cf_objectcache
-        | Rule::cf_ajaxproxy
-        | Rule::cf_ajaximport
         | Rule::cf_div
         | Rule::cf_window
         | Rule::cf_layout
@@ -134,7 +120,24 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         | Rule::cf_mapitem
         | Rule::cf_menu
         | Rule::cf_menuitem
-        | Rule::cf_mediaplayer => unsupported_tag_stmt(inner, file, diag, l),
+        | Rule::cf_mediaplayer
+        | Rule::cf_ajaxproxy
+        | Rule::cf_ajaximport
+        | Rule::cf_objectcache
+        | Rule::cf_ntauthenticate => lower_cf_ui_widget(inner, file, diag, l),
+        // Deferred: spreadsheet / schedule / report / pdf / search
+        Rule::cf_collection
+        | Rule::cf_index
+        | Rule::cf_search
+        | Rule::cf_schedule
+        | Rule::cf_pdf
+        | Rule::cf_document
+        | Rule::cf_documentitem
+        | Rule::cf_documentsection
+        | Rule::cf_spreadsheet
+        | Rule::cf_report
+        | Rule::cf_htmltopdf
+        | Rule::cf_htmltopdfitem => unsupported_tag_stmt(inner, file, diag, l),
         _ => Statement::ErrorNode {
             message: format!("Unexpected rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -214,6 +217,48 @@ fn lower_template_node(
     }
 }
 
+fn lower_one_template_node(
+    node: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> TemplateNode {
+    let l = loc_of(&node, file);
+    if node.as_rule() == Rule::cf_mailparam {
+        return TemplateNode::CfTag {
+            stmt: Box::new(Statement::UnsupportedTag {
+                name: "cfmailparam".to_string(),
+                raw: node.as_str().to_string(),
+                loc: l.clone(),
+            }),
+            loc: l,
+        };
+    }
+    let inner = if node.as_rule() == Rule::template_node {
+        node.into_inner().next().unwrap()
+    } else {
+        node
+    };
+    let l = loc_of(&inner, file);
+    match inner.as_rule() {
+        Rule::html_literal => TemplateNode::HtmlLiteral {
+            text: inner.as_str().replace("##", "#"),
+            loc: l,
+        },
+        Rule::cf_tag => TemplateNode::CfTag {
+            stmt: Box::new(lower_tag(inner, file, diag)),
+            loc: l,
+        },
+        Rule::cf_custom_tag => TemplateNode::CfTag {
+            stmt: Box::new(lower_custom_tag_stmt(inner, file, diag, l.clone())),
+            loc: l,
+        },
+        _ => TemplateNode::HtmlLiteral {
+            text: inner.as_str().to_string(),
+            loc: l,
+        },
+    }
+}
+
 /// Lower a `cf_body` pair to Vec<TemplateNode>.
 pub fn lower_body_as_template(
     pair: Pair<Rule>,
@@ -222,38 +267,7 @@ pub fn lower_body_as_template(
 ) -> Vec<TemplateNode> {
     pair.into_inner()
         .filter(|p| matches!(p.as_rule(), Rule::template_node | Rule::cf_mailparam))
-        .map(|node| {
-            let l = loc_of(&node, file);
-            if node.as_rule() == Rule::cf_mailparam {
-                return TemplateNode::CfTag {
-                    stmt: Box::new(Statement::UnsupportedTag {
-                        name: "cfmailparam".to_string(),
-                        raw: node.as_str().to_string(),
-                        loc: l.clone(),
-                    }),
-                    loc: l,
-                };
-            }
-            let inner = node.into_inner().next().unwrap();
-            match inner.as_rule() {
-                Rule::html_literal => TemplateNode::HtmlLiteral {
-                    text: inner.as_str().replace("##", "#"),
-                    loc: l,
-                },
-                Rule::cf_tag => TemplateNode::CfTag {
-                    stmt: Box::new(lower_tag(inner, file, diag)),
-                    loc: l,
-                },
-                Rule::cf_custom_tag => TemplateNode::CfTag {
-                    stmt: Box::new(lower_custom_tag_stmt(inner, file, diag, l.clone())),
-                    loc: l,
-                },
-                _ => TemplateNode::HtmlLiteral {
-                    text: inner.as_str().to_string(),
-                    loc: l,
-                },
-            }
-        })
+        .map(|node| lower_one_template_node(node, file, diag))
         .collect()
 }
 
@@ -1637,11 +1651,22 @@ fn lower_cf_file(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, 
     let source = get_attr_expr(&attrs, "source");
     let destination = get_attr_expr(&attrs, "destination");
     let variable = get_attr(&attrs, "variable");
+    let result = get_attr(&attrs, "result");
     let filefield = get_attr(&attrs, "filefield");
     let nameconflict = get_attr(&attrs, "nameconflict");
+    let accept = get_attr_expr(&attrs, "accept");
     Statement::File {
-        action, file: file_path, output, source, destination,
-        variable, filefield, nameconflict, loc: l,
+        action,
+        file: file_path,
+        output,
+        source,
+        destination,
+        variable,
+        result,
+        filefield,
+        nameconflict,
+        accept,
+        loc: l,
     }
 }
 
@@ -1683,10 +1708,43 @@ fn lower_cf_mail(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l
     let mail_type = get_attr(&attrs, "type").unwrap_or_else(|| "text".to_string());
     let server = get_attr_expr(&attrs, "server");
     let port = get_attr_expr(&attrs, "port");
-    let body = cf_body_pair(pair)
-        .map(|p| lower_body_as_template(p, file, diag))
-        .unwrap_or_default();
-    Statement::Mail { to, from, subject, mail_type, server, port, body, params: vec![], loc: l }
+    let cc = get_attr_expr(&attrs, "cc");
+    let bcc = get_attr_expr(&attrs, "bcc");
+    let replyto = get_attr_expr(&attrs, "replyto");
+    let charset = get_attr_expr(&attrs, "charset");
+    let mut params = Vec::new();
+    let mut body = Vec::new();
+    if let Some(body_pair) = cf_body_pair(pair) {
+        for node in body_pair.into_inner() {
+            if node.as_rule() == Rule::cf_mailparam {
+                let pl = loc_of(&node, file);
+                let pattrs = attrs_of(&node, file);
+                params.push(MailParamNode {
+                    name: get_attr_expr(&pattrs, "name"),
+                    value: get_attr_expr(&pattrs, "value"),
+                    file: get_attr_expr(&pattrs, "file"),
+                    loc: pl,
+                });
+            } else {
+                body.push(lower_one_template_node(node, file, diag));
+            }
+        }
+    }
+    Statement::Mail {
+        to,
+        from,
+        subject,
+        mail_type,
+        server,
+        port,
+        cc,
+        bcc,
+        replyto,
+        charset,
+        body,
+        params,
+        loc: l,
+    }
 }
 
 fn lower_cf_abort(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -1942,4 +2000,497 @@ fn lower_cf_exit(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     let attrs = attrs_of(&pair, file);
     let method = get_attr(&attrs, "method");
     Statement::Exit { method, loc: l }
+}
+
+fn parse_bool_attr(attrs: &[(String, Option<Expression>)], name: &str) -> Option<bool> {
+    get_attr(attrs, name).map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+}
+
+fn tag_body_nodes(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Vec<TemplateNode> {
+    match cf_body_pair(pair.clone()) {
+        Some(b) => lower_tag_body_with_ws(&pair, b, file, diag),
+        None => Vec::new(),
+    }
+}
+
+fn lower_cf_sleep(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let time = get_attr_expr(&attrs, "time").unwrap_or(Expression::NumberLiteral {
+        value: 0.0,
+        loc: l.clone(),
+    });
+    Statement::Sleep { time, loc: l }
+}
+
+fn lower_cf_xml(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let variable = get_attr_expr(&attrs, "variable").unwrap_or_else(|| Expression::StringLiteral {
+        value: get_attr(&attrs, "variable").unwrap_or_else(|| "cfxml".to_string()),
+        loc: l.clone(),
+    });
+    let case_sensitive = parse_bool_attr(&attrs, "casesensitive").unwrap_or(false);
+    let body = tag_body_nodes(pair, file, diag);
+    Statement::Xml {
+        variable,
+        case_sensitive,
+        body,
+        loc: l,
+    }
+}
+
+fn lower_cf_htmlhead(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::HtmlHead {
+        text: get_attr_expr(&attrs, "text"),
+        body: tag_body_nodes(pair, file, diag),
+        loc: l,
+    }
+}
+
+fn lower_cf_htmlbody(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::HtmlBody {
+        text: get_attr_expr(&attrs, "text"),
+        position: get_attr(&attrs, "position"),
+        body: tag_body_nodes(pair, file, diag),
+        loc: l,
+    }
+}
+
+fn lower_cf_execute(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let name = get_attr_expr(&attrs, "name").unwrap_or(Expression::StringLiteral {
+        value: String::new(),
+        loc: l.clone(),
+    });
+    Statement::Execute {
+        name,
+        arguments: get_attr_expr(&attrs, "arguments"),
+        variable: get_attr_expr(&attrs, "variable"),
+        output_file: get_attr_expr(&attrs, "outputfile"),
+        timeout: get_attr_expr(&attrs, "timeout"),
+        body: tag_body_nodes(pair, file, diag),
+        loc: l,
+    }
+}
+
+fn lower_cf_timer(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::Timer {
+        label: get_attr_expr(&attrs, "label"),
+        timer_type: get_attr(&attrs, "type"),
+        body: tag_body_nodes(pair, file, diag),
+        loc: l,
+    }
+}
+
+fn lower_cf_trace(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::Trace {
+        text: get_attr_expr(&attrs, "text"),
+        var: get_attr_expr(&attrs, "var"),
+        category: get_attr_expr(&attrs, "category"),
+        trace_type: get_attr(&attrs, "type"),
+        inline: parse_bool_attr(&attrs, "inline").unwrap_or(false),
+        abort: parse_bool_attr(&attrs, "abort").unwrap_or(false),
+        body: tag_body_nodes(pair, file, diag),
+        loc: l,
+    }
+}
+
+fn lower_cf_processingdirective(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::ProcessingDirective {
+        page_encoding: get_attr(&attrs, "pageencoding"),
+        suppress_whitespace: parse_bool_attr(&attrs, "suppresswhitespace"),
+        loc: l,
+    }
+}
+
+fn lower_cf_wddx(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let action = get_attr(&attrs, "action").unwrap_or_else(|| "cfml2wddx".to_string());
+    let input = get_attr_expr(&attrs, "input").unwrap_or(Expression::NullLiteral { loc: l.clone() });
+    Statement::Wddx {
+        action,
+        input,
+        output: get_attr_expr(&attrs, "output"),
+        top_level_variable: get_attr_expr(&attrs, "toplevelvariable"),
+        loc: l,
+    }
+}
+
+fn lower_cf_thread(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::Thread {
+        name: get_attr_expr(&attrs, "name"),
+        action: get_attr(&attrs, "action"),
+        duration: get_attr_expr(&attrs, "duration"),
+        timeout: get_attr_expr(&attrs, "timeout"),
+        body: tag_body_nodes(pair, file, diag),
+        loc: l,
+    }
+}
+
+fn lower_cf_zip(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let action = get_attr(&attrs, "action").unwrap_or_else(|| "zip".to_string());
+    let file_expr = get_attr_expr(&attrs, "file").unwrap_or(Expression::StringLiteral {
+        value: String::new(),
+        loc: l.clone(),
+    });
+    let recurse = parse_bool_attr(&attrs, "recurse").unwrap_or(false);
+    let mut params = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() == Rule::cf_zipparam {
+            let pl = loc_of(&child, file);
+            let pattrs = attrs_of(&child, file);
+            params.push(ZipParamNode {
+                source: get_attr_expr(&pattrs, "source"),
+                entry_path: get_attr_expr(&pattrs, "entrypath"),
+                content: get_attr_expr(&pattrs, "content"),
+                recurse: parse_bool_attr(&pattrs, "recurse").unwrap_or(false),
+                filter: get_attr_expr(&pattrs, "filter"),
+                loc: pl,
+            });
+        }
+    }
+    Statement::Zip {
+        action,
+        file: file_expr,
+        source: get_attr_expr(&attrs, "source"),
+        destination: get_attr_expr(&attrs, "destination"),
+        entry_path: get_attr_expr(&attrs, "entrypath"),
+        filter: get_attr_expr(&attrs, "filter"),
+        variable: get_attr_expr(&attrs, "variable")
+            .or_else(|| get_attr_expr(&attrs, "name")),
+        recurse,
+        params,
+        loc: l,
+    }
+}
+
+fn lower_cf_ftp(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let action = get_attr(&attrs, "action").unwrap_or_else(|| "listDir".to_string());
+    // Nested cfftpparam rarely used for simple get/put; attrs cover the common path.
+    let _ = pair;
+    Statement::Ftp {
+        action,
+        server: get_attr_expr(&attrs, "server"),
+        username: get_attr_expr(&attrs, "username"),
+        password: get_attr_expr(&attrs, "password"),
+        port: get_attr_expr(&attrs, "port"),
+        timeout: get_attr_expr(&attrs, "timeout"),
+        passive: parse_bool_attr(&attrs, "passive"),
+        secure: parse_bool_attr(&attrs, "secure").unwrap_or(false)
+            || parse_bool_attr(&attrs, "ssl").unwrap_or(false),
+        local_file: get_attr_expr(&attrs, "localfile"),
+        remote_file: get_attr_expr(&attrs, "remotefile")
+            .or_else(|| get_attr_expr(&attrs, "item")),
+        directory: get_attr_expr(&attrs, "directory"),
+        existing: get_attr_expr(&attrs, "existing"),
+        new_name: get_attr_expr(&attrs, "new"),
+        result: get_attr(&attrs, "result"),
+        name: get_attr(&attrs, "name").or_else(|| get_attr(&attrs, "connection")),
+        loc: l,
+    }
+}
+
+fn lower_cf_ldap(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    let action = get_attr(&attrs, "action").unwrap_or_else(|| "query".to_string());
+    let server = get_attr_expr(&attrs, "server").unwrap_or(Expression::StringLiteral {
+        value: String::new(),
+        loc: l.clone(),
+    });
+    let is_query = action.eq_ignore_ascii_case("query");
+    Statement::Ldap {
+        action,
+        server,
+        port: get_attr_expr(&attrs, "port"),
+        username: get_attr_expr(&attrs, "username"),
+        password: get_attr_expr(&attrs, "password"),
+        start: get_attr_expr(&attrs, "start")
+            .or_else(|| get_attr_expr(&attrs, "basedn")),
+        filter: get_attr_expr(&attrs, "filter"),
+        attributes: get_attr_expr(&attrs, "attributes"),
+        scope: get_attr(&attrs, "scope"),
+        // Non-query: `name` often holds the DN when `dn` is absent.
+        dn: get_attr_expr(&attrs, "dn").or_else(|| {
+            if is_query {
+                None
+            } else {
+                get_attr_expr(&attrs, "name")
+            }
+        }),
+        // Query: `name` is the result variable.
+        name: if is_query {
+            get_attr(&attrs, "name")
+        } else {
+            None
+        },
+        loc: l,
+    }
+}
+
+fn lower_cf_fileupload(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let attrs = attrs_of(&pair, file);
+    Statement::FileUpload {
+        name: get_attr(&attrs, "name"),
+        url: get_attr_expr(&attrs, "url"),
+        max_files: get_attr_expr(&attrs, "maxfileselect")
+            .or_else(|| get_attr_expr(&attrs, "maxfiles")),
+        max_file_size: get_attr_expr(&attrs, "maxfilesize"),
+        extension_filter: get_attr_expr(&attrs, "extensionfilter")
+            .or_else(|| get_attr_expr(&attrs, "accept")),
+        label: get_attr_expr(&attrs, "uploadbuttonlabel")
+            .or_else(|| get_attr_expr(&attrs, "title")),
+        loc: l,
+    }
+}
+
+fn lower_cf_image(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let action = get_attr(&raw, "action").unwrap_or_else(|| "read".to_string());
+    Statement::Image {
+        action,
+        attrs: attrs_to_expr_pairs(raw, &l),
+        loc: l,
+    }
+}
+
+fn lower_cf_feed(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let action = get_attr(&raw, "action").unwrap_or_else(|| "read".to_string());
+    Statement::Feed {
+        action,
+        attrs: attrs_to_expr_pairs(raw, &l),
+        loc: l,
+    }
+}
+
+fn lower_cf_cache(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let action = get_attr(&raw, "action").unwrap_or_else(|| "cache".to_string());
+    let body = cf_body_pair(pair)
+        .map(|p| lower_body_as_template(p, file, diag))
+        .unwrap_or_default();
+    Statement::Service {
+        class: "Cache".into(),
+        action,
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body,
+        result: None,
+        loc: l,
+    }
+}
+
+fn lower_cf_error(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let raw = attrs_of(&pair, file);
+    Statement::Service {
+        class: "ErrorPage".into(),
+        action: String::new(),
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body: vec![],
+        result: None,
+        loc: l,
+    }
+}
+
+fn lower_cf_mailbox(pair: Pair<Rule>, file: &str, class: &str, l: SourceLocation) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let action = get_attr(&raw, "action").unwrap_or_else(|| "getHeader".to_string());
+    let result = get_attr(&raw, "name");
+    Statement::Service {
+        class: class.into(),
+        action,
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body: vec![],
+        result,
+        loc: l,
+    }
+}
+
+fn lower_cf_auth(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    action: &str,
+    l: SourceLocation,
+) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let body = cf_body_pair(pair)
+        .map(|p| lower_body_as_template(p, file, diag))
+        .unwrap_or_default();
+    Statement::Service {
+        class: "Auth".into(),
+        action: action.into(),
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body,
+        result: None,
+        loc: l,
+    }
+}
+
+fn ui_kind_from_rule(rule: Rule) -> &'static str {
+    match rule {
+        Rule::cf_form => "form",
+        Rule::cf_input => "input",
+        Rule::cf_select => "select",
+        Rule::cf_textarea => "textarea",
+        Rule::cf_button => "button",
+        Rule::cf_slider => "slider",
+        Rule::cf_grid => "grid",
+        Rule::cf_gridcolumn => "gridcolumn",
+        Rule::cf_gridrow => "gridrow",
+        Rule::cf_gridupdate => "gridupdate",
+        Rule::cf_tree => "tree",
+        Rule::cf_treeitem => "treeitem",
+        Rule::cf_calendar => "calendar",
+        Rule::cf_chart => "chart",
+        Rule::cf_div => "div",
+        Rule::cf_window => "window",
+        Rule::cf_layout => "layout",
+        Rule::cf_layoutarea => "layoutarea",
+        Rule::cf_pod => "pod",
+        Rule::cf_tooltip => "tooltip",
+        Rule::cf_progressbar => "progressbar",
+        Rule::cf_messagebox => "messagebox",
+        Rule::cf_map => "map",
+        Rule::cf_mapitem => "mapitem",
+        Rule::cf_menu => "menu",
+        Rule::cf_menuitem => "menuitem",
+        Rule::cf_mediaplayer => "mediaplayer",
+        Rule::cf_ajaxproxy => "ajaxproxy",
+        Rule::cf_ajaximport => "ajaximport",
+        Rule::cf_objectcache => "objectcache",
+        Rule::cf_ntauthenticate => "ntauthenticate",
+        _ => "widget",
+    }
+}
+
+fn attrs_to_expr_pairs(
+    attrs: Vec<(String, Option<Expression>)>,
+    loc: &SourceLocation,
+) -> Vec<(String, Expression)> {
+    attrs
+        .into_iter()
+        .map(|(k, v)| {
+            let expr = v.unwrap_or(Expression::BoolLiteral {
+                value: true,
+                loc: loc.clone(),
+            });
+            (k.to_lowercase(), expr)
+        })
+        .collect()
+}
+
+fn lower_cf_ui_widget(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let rule = pair.as_rule();
+    let kind = ui_kind_from_rule(rule).to_string();
+    let attrs = attrs_to_expr_pairs(attrs_of(&pair, file), &l);
+
+    // `<cfchart>` nests `cf_chartseries` / `cf_chartdata`, not a plain `cf_body`.
+    let body = if rule == Rule::cf_chart {
+        let mut nodes = Vec::new();
+        for child in pair.into_inner() {
+            match child.as_rule() {
+                Rule::cf_chartseries => {
+                    let sl = loc_of(&child, file);
+                    let sattrs = attrs_to_expr_pairs(attrs_of(&child, file), &sl);
+                    let mut series_body = Vec::new();
+                    for gc in child.into_inner() {
+                        if gc.as_rule() == Rule::cf_chartdata {
+                            let dl = loc_of(&gc, file);
+                            let dattrs = attrs_to_expr_pairs(attrs_of(&gc, file), &dl);
+                            series_body.push(TemplateNode::CfTag {
+                                stmt: Box::new(Statement::UiWidget {
+                                    kind: "chartdata".into(),
+                                    attrs: dattrs,
+                                    body: vec![],
+                                    loc: dl.clone(),
+                                }),
+                                loc: dl,
+                            });
+                        } else if gc.as_rule() == Rule::template_node {
+                            series_body.push(lower_one_template_node(gc, file, diag));
+                        }
+                    }
+                    nodes.push(TemplateNode::CfTag {
+                        stmt: Box::new(Statement::UiWidget {
+                            kind: "chartseries".into(),
+                            attrs: sattrs,
+                            body: series_body,
+                            loc: sl.clone(),
+                        }),
+                        loc: sl,
+                    });
+                }
+                Rule::template_node => {
+                    nodes.push(lower_one_template_node(child, file, diag));
+                }
+                _ => {}
+            }
+        }
+        nodes
+    } else {
+        tag_body_nodes(pair, file, diag)
+    };
+
+    Statement::UiWidget {
+        kind,
+        attrs,
+        body,
+        loc: l,
+    }
 }

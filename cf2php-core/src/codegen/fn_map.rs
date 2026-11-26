@@ -156,7 +156,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ARRAYSOME" => format!("\\Cf\\array_some({}, {})", get(args, 0), get(args, 1)),
 
         // ─── String Functions ─────────────────────────────────────────────────
-        "LEN" | "LENGTH" => format!("strlen({})", get(args, 0)),
+        "LEN" | "LENGTH" => format!("\\Cf\\len({})", get(args, 0)),
         "LEFT" => format!("substr({}, 0, {})", get(args, 0), get(args, 1)),
         "RIGHT" => format!("substr({}, -{})", get(args, 0), get(args, 1)),
         "MID" => {
@@ -385,6 +385,43 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             format!("\\Cf\\file_move({}, {})", get(args, 0), get(args, 1))
         }
         "FILEINFO" | "GETFILEINFO" => format!("\\Cf\\file_info({})", get(args, 0)),
+        // fileUpload(destination, filefield [, accept, nameconflict]) — CF arg order varies;
+        // map common: fileUpload(filefield, destination) and named-arg form via apply.
+        "FILEUPLOAD" => {
+            if args.len() >= 4 {
+                format!(
+                    "\\Cf\\file_upload({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 3),
+                    get(args, 2)
+                )
+            } else if args.len() >= 3 {
+                format!(
+                    "\\Cf\\file_upload({}, {}, 'error', {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\file_upload({}, {}, 'error', null)",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "FILEUPLOADALL" => {
+            if args.len() >= 2 {
+                format!(
+                    "\\Cf\\file_upload_all({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\file_upload_all({}, 'error', null)", get(args, 0))
+            }
+        }
         "DIRECTORYEXISTS" => format!("\\Cf\\directory_exists({})", get(args, 0)),
         "DIRECTORYCREATE" => {
             if args.len() >= 2 {
@@ -1240,7 +1277,118 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "GETMETADATA" | "GETCOMPONENTMETADATA" => format!("\\Cf\\get_metadata({})", get(args, 0)),
         "GETFUNCTIONLIST" => "\\Cf\\get_function_list()".to_string(),
         "ISUSERINROLE" => format!("\\Cf\\is_user_in_role({})", get(args, 0)),
+        "GETAUTHUSER" => "\\Cf\\get_auth_user()".to_string(),
+        "ISUSERLOGGEDIN" => "\\Cf\\is_user_logged_in()".to_string(),
+        "GETUSERROLES" => "\\Cf\\get_user_roles()".to_string(),
         "GETAPPLICATIONSETTINGS" => "\\Cf\\get_application_settings()".to_string(),
+
+        // ─── Encoding / security helpers ──────────────────────────────────────
+        "ENCODEFORHTML" => format!("\\Cf\\encode_for_html({})", get(args, 0)),
+        "ENCODEFORHTMLATTRIBUTE" => format!(
+            "\\Cf\\encode_for_html_attribute({})",
+            get(args, 0)
+        ),
+        "ENCODEFORJAVASCRIPT" | "ENCODEFORJS" => {
+            format!("\\Cf\\encode_for_javascript({})", get(args, 0))
+        }
+        "ENCODEFORURL" => format!("rawurlencode(\\Cf\\Value::string({}))", get(args, 0)),
+        "ENCODEFORXML" | "ENCODEFORXMLATTRIBUTE" => {
+            format!("\\Cf\\encode_for_xml({})", get(args, 0))
+        }
+        "ENCODEFORCSS" => format!("\\Cf\\encode_for_css({})", get(args, 0)),
+        "CANONICALIZE" => {
+            if args.len() > 1 {
+                format!("\\Cf\\canonicalize({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\canonicalize({})", get(args, 0))
+            }
+        }
+        "HMAC" => {
+            if args.len() > 2 {
+                format!(
+                    "hash_hmac({}, {}, {})",
+                    get(args, 2),
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("hash_hmac('sha256', {}, {})", get(args, 0), get(args, 1))
+            }
+        }
+
+        // ─── Dump / empty / tick / paths ───────────────────────────────────────
+        "WRITEDUMP" => {
+            if args.len() > 1 {
+                format!("\\Cf\\write_dump({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\write_dump({})", get(args, 0))
+            }
+        }
+        "ISJSON" => format!("\\Cf\\is_json({})", get(args, 0)),
+        "ISEMPTY" => format!("\\Cf\\is_empty({})", get(args, 0)),
+        "GETTICKCOUNT" => "\\Cf\\get_tick_count()".to_string(),
+        "GETTEMPFILE" => {
+            if args.len() > 1 {
+                format!("\\Cf\\get_temp_file({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\get_temp_file({})", get(args, 0))
+            }
+        }
+        "GETTEMPDIRECTORY" => "sys_get_temp_dir()".to_string(),
+        "GETHTTPREQUESTDATA" => "\\Cf\\get_http_request_data()".to_string(),
+        "GETCURRENTTEMPLATEPATH" => "(__FILE__)".to_string(),
+        "GETBASETEMPLATEPATH" => "(\\Cf\\Config::appRoot() ?? __FILE__)".to_string(),
+        "CREATEGUID" => "strtoupper(sprintf('%08X-%04X-%04X-%04X-%012X', random_int(0, 0xffffffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffffffffffff)))".to_string(),
+
+        // ─── Cache builtins ───────────────────────────────────────────────────
+        "CACHEGET" => format!("\\Cf\\cache_get({})", get(args, 0)),
+        "CACHEPUT" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\cache_put({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\cache_put({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "CACHEREMOVE" => format!("\\Cf\\cache_remove({})", get(args, 0)),
+        "CACHECLEAR" => "\\Cf\\cache_clear()".to_string(),
+        "CACHEGETALLIDS" => "\\Cf\\Cache::getAllIds()".to_string(),
+
+        // ─── File streaming ───────────────────────────────────────────────────
+        "FILEOPEN" => {
+            if args.len() > 1 {
+                format!("\\Cf\\file_open({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\file_open({})", get(args, 0))
+            }
+        }
+        "FILEREADLINE" => format!("\\Cf\\file_read_line({})", get(args, 0)),
+        "FILECLOSE" => format!("\\Cf\\file_close({})", get(args, 0)),
+        "FILEISEOF" => format!("\\Cf\\file_is_eof({})", get(args, 0)),
+
+        // ─── Thread builtins ──────────────────────────────────────────────────
+        "THREADJOIN" => {
+            if args.is_empty() {
+                "\\Cf\\thread_join()".to_string()
+            } else if args.len() > 1 {
+                format!("\\Cf\\thread_join({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\thread_join({})", get(args, 0))
+            }
+        }
+        "THREADTERMINATE" => format!("\\Cf\\thread_terminate({})", get(args, 0)),
+        "ISTHREADALIVE" => format!("\\Cf\\is_thread_alive({})", get(args, 0)),
+        "LOCATION" => {
+            if args.is_empty() {
+                "\\Cf\\location('')".to_string()
+            } else {
+                format!("\\Cf\\location({})", get(args, 0))
+            }
+        }
 
         // ─── Object / Component ────────────────────────────────────────────────
         "CREATEOBJECT" => {
@@ -1291,7 +1439,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ENCRYPT" | "DECRYPT" => format!("/* {} stub — use openssl_encrypt/decrypt */ null", upper),
         "GENERATETOKEN" => "bin2hex(random_bytes(32))".to_string(),
         "SLEEP" => format!("usleep({} * 1000)", get(args, 0)),
-        "GETMETRICDATA" | "GETAPPLICATIONSETTINGS" => {
+        "GETMETRICDATA" => {
             format!("/* {} — no PHP equivalent */ []", upper)
         }
 
@@ -1651,10 +1799,10 @@ mod tests {
 
     #[test]
     fn known_unmapped_builtins_detect_high_traffic_names() {
-        assert!(is_known_unmapped_builtin("encodeForHTML"));
+        assert!(!is_known_unmapped_builtin("encodeForHTML")); // now mapped
         assert!(is_known_unmapped_builtin("evaluate"));
-        assert!(is_known_unmapped_builtin("writeDump"));
-        assert!(is_known_unmapped_builtin("isJSON"));
+        assert!(!is_known_unmapped_builtin("writeDump")); // now mapped
+        assert!(!is_known_unmapped_builtin("isJSON")); // now mapped
         assert!(is_known_unmapped_builtin("getToken"));
         assert!(!is_known_unmapped_builtin("arrayLen"));
         assert!(!is_known_unmapped_builtin("writeOutput"));

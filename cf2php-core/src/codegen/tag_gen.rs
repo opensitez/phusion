@@ -955,14 +955,33 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             w.writeln("exit;", None);
         }
 
-        Statement::Lock { name, scope, timeout: _, lock_type, body, loc } => {
-            diag.warning(codes::W003, file, loc.start_line, loc.start_col,
-                "cflock has no direct PHP equivalent; advisory comment emitted");
-            let name_str = name.as_ref().map(|n| expr_gen::emit_expr(n, file, diag)).unwrap_or_default();
-            let scope_str = scope.as_deref().unwrap_or("");
-            w.writeln(&format!("// LOCK (scope: '{}', name: '{}', type: {}) {{", scope_str, name_str, lock_type), Some(loc));
-            for s in body { emit_statement(s, w, file, diag); }
-            w.writeln("// } END LOCK", None);
+        Statement::Lock { name, scope, timeout, lock_type, body, loc } => {
+            let name_php = name
+                .as_ref()
+                .map(|n| expr_gen::emit_expr(n, file, diag))
+                .unwrap_or_else(|| "'__cf_lock'".to_string());
+            let timeout_php = timeout
+                .as_ref()
+                .map(|t| expr_gen::emit_expr(t, file, diag))
+                .unwrap_or_else(|| "30".to_string());
+            let typ = lock_type.replace('\'', "\\'");
+            let scope_php = scope
+                .as_deref()
+                .unwrap_or("")
+                .replace('\'', "\\'");
+            w.writeln(
+                &format!(
+                    "\\Cf\\Lock::run({}, {}, '{}', function() {{",
+                    name_php, timeout_php, typ
+                ),
+                Some(loc),
+            );
+            w.indent();
+            for s in body {
+                emit_statement(s, w, file, diag);
+            }
+            w.dedent();
+            w.writeln(&format!("}}, '{}');", scope_php), None);
         }
 
         Statement::Transaction {
@@ -1027,37 +1046,74 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
 
         Statement::Http { method, url, username, password, timeout, result, params, loc } => {
             let u = expr_gen::emit_expr(url, file, diag);
-            w.writeln(&format!("$ch = curl_init({});", u), Some(loc));
-            w.writeln("curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);", None);
-            if !method.is_empty() && method.to_uppercase() == "POST" {
-                w.writeln("curl_setopt($ch, CURLOPT_POST, true);", None);
-            }
+            let meth = if method.is_empty() {
+                "GET".to_string()
+            } else {
+                method.replace('\'', "\\'")
+            };
+            let mut opts: Vec<String> = Vec::new();
             if let Some(t) = timeout {
-                let tv = expr_gen::emit_expr(t, file, diag);
-                w.writeln(&format!("curl_setopt($ch, CURLOPT_TIMEOUT, {});", tv), None);
+                opts.push(format!(
+                    "'timeout' => {}",
+                    expr_gen::emit_expr(t, file, diag)
+                ));
             }
-            if let (Some(u), Some(p)) = (username, password) {
-                let uv = expr_gen::emit_expr(u, file, diag);
-                let pv = expr_gen::emit_expr(p, file, diag);
-                w.writeln(&format!("curl_setopt($ch, CURLOPT_USERPWD, {} . ':' . {});", uv, pv), None);
+            if let Some(un) = username {
+                opts.push(format!(
+                    "'username' => {}",
+                    expr_gen::emit_expr(un, file, diag)
+                ));
             }
+            if let Some(pw) = password {
+                opts.push(format!(
+                    "'password' => {}",
+                    expr_gen::emit_expr(pw, file, diag)
+                ));
+            }
+            let mut param_parts: Vec<String> = Vec::new();
             for param in params {
                 let pv = expr_gen::emit_expr(&param.value, file, diag);
-                match param.param_type.to_lowercase().as_str() {
-                    "formfield" => w.writeln(&format!("curl_setopt($ch, CURLOPT_POSTFIELDS, {});", pv), None),
-                    "header" => w.writeln(&format!("curl_setopt($ch, CURLOPT_HTTPHEADER, [{}]);", pv), None),
-                    "cookie" => w.writeln(&format!("curl_setopt($ch, CURLOPT_COOKIE, {});", pv), None),
-                    "body" => w.writeln(&format!("curl_setopt($ch, CURLOPT_POSTFIELDS, {});", pv), None),
-                    "file" => w.writeln(&format!("curl_setopt($ch, CURLOPT_INFILE, fopen({}, 'r'));", pv), None),
-                    _ => {}
-                }
+                let pt = param.param_type.replace('\'', "\\'");
+                let pn = param
+                    .name
+                    .as_deref()
+                    .unwrap_or("")
+                    .replace('\'', "\\'");
+                param_parts.push(format!(
+                    "['type' => '{}', 'name' => '{}', 'value' => {}]",
+                    pt, pn, pv
+                ));
             }
-            let result_var = result.as_deref().unwrap_or("__http_result");
-            w.writeln(&format!("${} = curl_exec($ch);", result_var), None);
-            w.writeln("curl_close($ch);", None);
+            if !param_parts.is_empty() {
+                opts.push(format!("'params' => [{}]", param_parts.join(", ")));
+            }
+            let opts_php = format!("[{}]", opts.join(", "));
+            let result_var = result
+                .as_deref()
+                .unwrap_or("cfhttp")
+                .to_lowercase();
+            w.writeln(
+                &format!(
+                    "${} = \\Cf\\Http::run('{}', {}, {});",
+                    result_var, meth, u, opts_php
+                ),
+                Some(loc),
+            );
         }
 
-        Statement::File { action, file: file_path, output, source, destination, variable, filefield, nameconflict, loc } => {
+        Statement::File {
+            action,
+            file: file_path,
+            output,
+            source,
+            destination,
+            variable,
+            result,
+            filefield,
+            nameconflict,
+            accept,
+            loc,
+        } => {
             let fp = file_path.as_ref().map(|e| expr_gen::emit_expr(e, file, diag));
             let out = output.as_ref().map(|e| expr_gen::emit_expr(e, file, diag));
             let src = source.as_ref().map(|e| expr_gen::emit_expr(e, file, diag));
@@ -1117,18 +1173,33 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     );
                 }
                 FileAction::Upload => {
-                    let ff = filefield.as_deref().unwrap_or("file");
-                    let nc = nameconflict.as_deref().unwrap_or("overwrite");
-                    w.writeln(&format!("/* cffile upload: nameconflict={} */", nc), Some(loc));
-                    w.writeln(
-                        &format!(
-                            "move_uploaded_file($_FILES['{}']['tmp_name'], {} . '/' . $_FILES['{}']['name']);",
-                            ff,
-                            dst.unwrap_or_default(),
-                            ff
-                        ),
-                        None,
+                    // Multipart HTTP → $_FILES; helper lives in \Cf\ (not a CF-named API).
+                    let ff = filefield
+                        .as_deref()
+                        .unwrap_or("file")
+                        .replace('\'', "\\'");
+                    let nc = nameconflict
+                        .as_deref()
+                        .unwrap_or("error")
+                        .to_lowercase()
+                        .replace('\'', "\\'");
+                    let acc = accept
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_else(|| "null".to_string());
+                    let call = format!(
+                        "\\Cf\\file_upload('{}', {}, '{}', {})",
+                        ff,
+                        dst.unwrap_or_else(|| "''".to_string()),
+                        nc,
+                        acc
                     );
+                    let result_var = result
+                        .as_deref()
+                        .or(variable.as_deref())
+                        .unwrap_or("cffile")
+                        .to_lowercase();
+                    w.writeln(&format!("${} = {};", result_var, call), Some(loc));
                 }
             }
         }
@@ -1182,22 +1253,91 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             }
         }
 
-        Statement::Mail { to, from, subject, body, loc, .. } => {
-            let _ = body; // body nodes: capture via output buffer when mail is fully wired
-            let tv = expr_gen::emit_expr(to, file, diag);
-            let sv = expr_gen::emit_expr(subject, file, diag);
-            let fv = expr_gen::emit_expr(from, file, diag);
-            w.writeln("/* cfmail — using PHP mail(); consider PHPMailer for production */", Some(loc));
-            w.writeln(&format!("mail({}, {}, '', 'From: ' . {});", tv, sv, fv), None);
+        Statement::Mail {
+            to,
+            from,
+            subject,
+            mail_type,
+            server,
+            port,
+            cc,
+            bcc,
+            replyto,
+            charset,
+            body,
+            params,
+            loc,
+        } => {
+            let mut opts: Vec<String> = vec![
+                format!("'to' => {}", expr_gen::emit_expr(to, file, diag)),
+                format!("'from' => {}", expr_gen::emit_expr(from, file, diag)),
+                format!("'subject' => {}", expr_gen::emit_expr(subject, file, diag)),
+                format!(
+                    "'type' => '{}'",
+                    mail_type.replace('\'', "\\'")
+                ),
+            ];
+            if let Some(e) = server {
+                opts.push(format!("'server' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = port {
+                opts.push(format!("'port' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = cc {
+                opts.push(format!("'cc' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = bcc {
+                opts.push(format!("'bcc' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = replyto {
+                opts.push(format!(
+                    "'replyto' => {}",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(e) = charset {
+                opts.push(format!(
+                    "'charset' => {}",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            let mut param_parts: Vec<String> = Vec::new();
+            for p in params {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(n) = &p.name {
+                    parts.push(format!("'name' => {}", expr_gen::emit_expr(n, file, diag)));
+                }
+                if let Some(v) = &p.value {
+                    parts.push(format!("'value' => {}", expr_gen::emit_expr(v, file, diag)));
+                }
+                if let Some(f) = &p.file {
+                    parts.push(format!("'file' => {}", expr_gen::emit_expr(f, file, diag)));
+                }
+                param_parts.push(format!("[{}]", parts.join(", ")));
+            }
+            w.writeln("ob_start();", Some(loc));
+            emit_template_nodes(body, w, file, diag, loc);
+            w.writeln("$__cf_mail_body = ob_get_clean();", None);
+            w.writeln(
+                &format!(
+                    "\\Cf\\Mail::send([{}], $__cf_mail_body, [{}]);",
+                    opts.join(", "),
+                    param_parts.join(", ")
+                ),
+                None,
+            );
         }
 
         Statement::Dump { var, label, loc } => {
             let v = expr_gen::emit_expr(var, file, diag);
             if let Some(l) = label {
                 let lv = expr_gen::emit_expr(l, file, diag);
-                w.writeln(&format!("echo '<pre><strong>' . {} . '</strong>'; var_dump({}); echo '</pre>';", lv, v), Some(loc));
+                w.writeln(
+                    &format!("\\Cf\\write_dump({}, {});", v, lv),
+                    Some(loc),
+                );
             } else {
-                w.writeln(&format!("echo '<pre>'; var_dump({}); echo '</pre>';", v), Some(loc));
+                w.writeln(&format!("\\Cf\\write_dump({});", v), Some(loc));
             }
         }
 
@@ -1371,6 +1511,678 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     Some(loc),
                 );
             }
+        }
+
+        Statement::Sleep { time, loc } => {
+            let tv = expr_gen::emit_expr(time, file, diag);
+            // CF sleep is milliseconds (same as Sleep()).
+            w.writeln(&format!("usleep((int)({}) * 1000);", tv), Some(loc));
+        }
+
+        Statement::Xml {
+            variable,
+            case_sensitive,
+            body,
+            loc,
+        } => {
+            let _ = case_sensitive; // DOMDocument is always case-sensitive for elements
+            w.writeln("ob_start();", Some(loc));
+            emit_template_nodes(body, w, file, diag, loc);
+            w.writeln("$__cf_xml = \\Cf\\dom_load_xml(ob_get_clean());", Some(loc));
+            let target = savecontent_target_expr(variable, loc);
+            emit_statement(
+                &Statement::Set {
+                    target,
+                    value: Expression::Variable {
+                        scope: None,
+                        name: "__cf_xml".into(),
+                        path: vec![],
+                        loc: loc.clone(),
+                    },
+                    loc: loc.clone(),
+                },
+                w,
+                file,
+                diag,
+            );
+        }
+
+        Statement::HtmlHead { text, body, loc } => {
+            if let Some(t) = text {
+                let tv = expr_gen::emit_expr(t, file, diag);
+                w.writeln(&format!("\\Cf\\html_head_append({});", tv), Some(loc));
+            }
+            if !body.is_empty() {
+                w.writeln("ob_start();", Some(loc));
+                emit_template_nodes(body, w, file, diag, loc);
+                w.writeln("\\Cf\\html_head_append(ob_get_clean());", Some(loc));
+            }
+        }
+
+        Statement::HtmlBody {
+            text,
+            position,
+            body,
+            loc,
+        } => {
+            let pos = position
+                .as_deref()
+                .unwrap_or("end")
+                .to_lowercase()
+                .replace('\'', "\\'");
+            if let Some(t) = text {
+                let tv = expr_gen::emit_expr(t, file, diag);
+                w.writeln(
+                    &format!("\\Cf\\html_body_append({}, '{}');", tv, pos),
+                    Some(loc),
+                );
+            }
+            if !body.is_empty() {
+                w.writeln("ob_start();", Some(loc));
+                emit_template_nodes(body, w, file, diag, loc);
+                w.writeln(
+                    &format!("\\Cf\\html_body_append(ob_get_clean(), '{}');", pos),
+                    Some(loc),
+                );
+            }
+        }
+
+        Statement::Execute {
+            name,
+            arguments,
+            variable,
+            output_file,
+            timeout,
+            body,
+            loc,
+        } => {
+            let _ = body; // CF stdin body rarely used; shell command is name+arguments
+            let nv = expr_gen::emit_expr(name, file, diag);
+            let av = arguments
+                .as_ref()
+                .map(|a| expr_gen::emit_expr(a, file, diag))
+                .unwrap_or_else(|| "''".to_string());
+            let tv = timeout
+                .as_ref()
+                .map(|t| expr_gen::emit_expr(t, file, diag))
+                .unwrap_or_else(|| "0".to_string());
+            w.writeln(
+                &format!(
+                    "$__cf_exec = \\Cf\\shell_execute({}, {}, (int){});",
+                    nv, av, tv
+                ),
+                Some(loc),
+            );
+            if let Some(of) = output_file {
+                let ofv = expr_gen::emit_expr(of, file, diag);
+                w.writeln(&format!("file_put_contents({}, $__cf_exec);", ofv), Some(loc));
+            }
+            if let Some(var) = variable {
+                let target = savecontent_target_expr(var, loc);
+                emit_statement(
+                    &Statement::Set {
+                        target,
+                        value: Expression::Variable {
+                            scope: None,
+                            name: "__cf_exec".into(),
+                            path: vec![],
+                            loc: loc.clone(),
+                        },
+                        loc: loc.clone(),
+                    },
+                    w,
+                    file,
+                    diag,
+                );
+            }
+        }
+
+        Statement::Timer {
+            label,
+            timer_type,
+            body,
+            loc,
+        } => {
+            let kind = timer_type
+                .as_deref()
+                .unwrap_or("debug")
+                .to_lowercase();
+            w.writeln("$__cf_t0 = microtime(true);", Some(loc));
+            emit_template_nodes(body, w, file, diag, loc);
+            w.writeln("$__cf_td = (microtime(true) - $__cf_t0) * 1000;", Some(loc));
+            let label_php = label
+                .as_ref()
+                .map(|e| expr_gen::emit_expr(e, file, diag))
+                .unwrap_or_else(|| "'timer'".to_string());
+            match kind.as_str() {
+                "inline" | "outline" => {
+                    w.writeln(
+                        &format!(
+                            "echo '<div class=\"cftimer\">' . {} . ': ' . round($__cf_td, 2) . 'ms</div>';",
+                            label_php
+                        ),
+                        Some(loc),
+                    );
+                }
+                "comment" => {
+                    w.writeln(
+                        &format!(
+                            "echo '<!-- ' . {} . ': ' . round($__cf_td, 2) . 'ms -->';",
+                            label_php
+                        ),
+                        Some(loc),
+                    );
+                }
+                _ => {
+                    w.writeln(
+                        &format!(
+                            "error_log('cftimer ' . {} . ': ' . round($__cf_td, 2) . 'ms');",
+                            label_php
+                        ),
+                        Some(loc),
+                    );
+                }
+            }
+        }
+
+        Statement::Trace {
+            text,
+            var,
+            category,
+            trace_type,
+            inline,
+            abort,
+            body,
+            loc,
+        } => {
+            let _ = (trace_type, body);
+            let mut parts: Vec<String> = Vec::new();
+            parts.push("'cftrace'".into());
+            if let Some(c) = category {
+                parts.push(format!("'[' . {} . ']'", expr_gen::emit_expr(c, file, diag)));
+            }
+            if let Some(t) = text {
+                parts.push(expr_gen::emit_expr(t, file, diag));
+            }
+            if let Some(v) = var {
+                parts.push(format!(
+                    "'var=' . \\Cf\\serialize_json({})",
+                    expr_gen::emit_expr(v, file, diag)
+                ));
+            }
+            let msg = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                parts.join(" . ' ' . ")
+            };
+            w.writeln(&format!("error_log({});", msg), Some(loc));
+            if *inline {
+                w.writeln(&format!("echo '<pre>' . htmlspecialchars((string)({}), ENT_QUOTES, 'UTF-8') . '</pre>';", msg), Some(loc));
+            }
+            if *abort {
+                w.writeln("exit;", Some(loc));
+            }
+        }
+
+        Statement::ProcessingDirective {
+            page_encoding,
+            suppress_whitespace,
+            loc,
+        } => {
+            if let Some(enc) = page_encoding {
+                w.writeln(
+                    &format!("// cfprocessingdirective pageEncoding={}", enc),
+                    Some(loc),
+                );
+            }
+            if let Some(sw) = suppress_whitespace {
+                w.writeln(
+                    &format!("// cfprocessingdirective suppressWhitespace={}", sw),
+                    Some(loc),
+                );
+            }
+        }
+
+        Statement::Wddx {
+            action,
+            input,
+            output,
+            top_level_variable,
+            loc,
+        } => {
+            let _ = top_level_variable;
+            let iv = expr_gen::emit_expr(input, file, diag);
+            let act = action.to_lowercase();
+            let result = match act.as_str() {
+                "wddx2cfml" | "wddx2cfm" => format!("\\Cf\\wddx_deserialize({})", iv),
+                "cfml2js" => format!("\\Cf\\serialize_json({})", iv),
+                _ => format!("\\Cf\\wddx_serialize({})", iv), // cfml2wddx
+            };
+            if let Some(out) = output {
+                let target = savecontent_target_expr(out, loc);
+                // Assign via temp so dotted targets work.
+                w.writeln(&format!("$__cf_wddx = {};", result), Some(loc));
+                emit_statement(
+                    &Statement::Set {
+                        target,
+                        value: Expression::Variable {
+                            scope: None,
+                            name: "__cf_wddx".into(),
+                            path: vec![],
+                            loc: loc.clone(),
+                        },
+                        loc: loc.clone(),
+                    },
+                    w,
+                    file,
+                    diag,
+                );
+            } else {
+                w.writeln(&format!("echo {};", result), Some(loc));
+            }
+        }
+
+        Statement::Thread {
+            name,
+            action,
+            duration,
+            timeout,
+            body,
+            loc,
+        } => {
+            let act = action.as_deref().unwrap_or("run").to_lowercase();
+            match act.as_str() {
+                "sleep" => {
+                    let d = duration
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_else(|| "0".to_string());
+                    w.writeln(&format!("\\Cf\\Thread::sleep({});", d), Some(loc));
+                }
+                "join" => {
+                    let n = name
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_else(|| "null".to_string());
+                    let t = timeout
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_else(|| "null".to_string());
+                    w.writeln(
+                        &format!("\\Cf\\Thread::join({}, {});", n, t),
+                        Some(loc),
+                    );
+                }
+                "terminate" => {
+                    let n = name
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_else(|| "''".to_string());
+                    w.writeln(&format!("\\Cf\\Thread::terminate({});", n), Some(loc));
+                }
+                _ => {
+                    let label = name
+                        .as_ref()
+                        .map(|e| expr_gen::emit_expr(e, file, diag))
+                        .unwrap_or_else(|| "'cfthread'".to_string());
+                    w.writeln(
+                        &format!(
+                            "\\Cf\\Thread::run({}, function($cfthread = null) {{",
+                            label
+                        ),
+                        Some(loc),
+                    );
+                    w.indent();
+                    w.writeln("$thread = $cfthread;", None);
+                    emit_template_nodes(body, w, file, diag, loc);
+                    w.dedent();
+                    w.writeln("});", None);
+                }
+            }
+        }
+
+        Statement::Zip {
+            action,
+            file: zip_file,
+            source,
+            destination,
+            entry_path,
+            filter,
+            variable,
+            recurse,
+            params,
+            loc,
+        } => {
+            let fv = expr_gen::emit_expr(zip_file, file, diag);
+            let mut opts: Vec<String> = vec![
+                format!("'file' => {}", fv),
+                format!("'recurse' => {}", if *recurse { "true" } else { "false" }),
+            ];
+            if let Some(s) = source {
+                opts.push(format!("'source' => {}", expr_gen::emit_expr(s, file, diag)));
+            }
+            if let Some(d) = destination {
+                opts.push(format!(
+                    "'destination' => {}",
+                    expr_gen::emit_expr(d, file, diag)
+                ));
+            }
+            if let Some(e) = entry_path {
+                opts.push(format!(
+                    "'entrypath' => {}",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(f) = filter {
+                opts.push(format!("'filter' => {}", expr_gen::emit_expr(f, file, diag)));
+            }
+            if !params.is_empty() {
+                let parts: Vec<String> = params
+                    .iter()
+                    .map(|p| {
+                        let mut kv = Vec::new();
+                        if let Some(s) = &p.source {
+                            kv.push(format!(
+                                "'source' => {}",
+                                expr_gen::emit_expr(s, file, diag)
+                            ));
+                        }
+                        if let Some(e) = &p.entry_path {
+                            kv.push(format!(
+                                "'entrypath' => {}",
+                                expr_gen::emit_expr(e, file, diag)
+                            ));
+                        }
+                        if let Some(c) = &p.content {
+                            kv.push(format!(
+                                "'content' => {}",
+                                expr_gen::emit_expr(c, file, diag)
+                            ));
+                        }
+                        if let Some(f) = &p.filter {
+                            kv.push(format!(
+                                "'filter' => {}",
+                                expr_gen::emit_expr(f, file, diag)
+                            ));
+                        }
+                        kv.push(format!(
+                            "'recurse' => {}",
+                            if p.recurse { "true" } else { "false" }
+                        ));
+                        format!("[{}]", kv.join(", "))
+                    })
+                    .collect();
+                opts.push(format!("'params' => [{}]", parts.join(", ")));
+            }
+            let call = format!(
+                "\\Cf\\zip_action('{}', [{}])",
+                action.to_lowercase().replace('\'', "\\'"),
+                opts.join(", ")
+            );
+            if let Some(var) = variable {
+                let target = savecontent_target_expr(var, loc);
+                w.writeln(&format!("$__cf_zip = {};", call), Some(loc));
+                emit_statement(
+                    &Statement::Set {
+                        target,
+                        value: Expression::Variable {
+                            scope: None,
+                            name: "__cf_zip".into(),
+                            path: vec![],
+                            loc: loc.clone(),
+                        },
+                        loc: loc.clone(),
+                    },
+                    w,
+                    file,
+                    diag,
+                );
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
+
+        Statement::Ftp {
+            action,
+            server,
+            username,
+            password,
+            port,
+            timeout,
+            passive,
+            secure,
+            local_file,
+            remote_file,
+            directory,
+            existing,
+            new_name,
+            result,
+            name,
+            loc,
+        } => {
+            let mut opts: Vec<String> = Vec::new();
+            for (key, expr) in [
+                ("server", server),
+                ("username", username),
+                ("password", password),
+                ("port", port),
+                ("timeout", timeout),
+                ("localfile", local_file),
+                ("remotefile", remote_file),
+                ("directory", directory),
+                ("existing", existing),
+                ("new", new_name),
+            ] {
+                if let Some(e) = expr {
+                    opts.push(format!(
+                        "'{}' => {}",
+                        key,
+                        expr_gen::emit_expr(e, file, diag)
+                    ));
+                }
+            }
+            if let Some(p) = passive {
+                opts.push(format!("'passive' => {}", if *p { "true" } else { "false" }));
+            }
+            if *secure {
+                opts.push("'secure' => true".into());
+            }
+            let call = format!(
+                "\\Cf\\ftp_action('{}', [{}])",
+                action.to_lowercase().replace('\'', "\\'"),
+                opts.join(", ")
+            );
+            let result_var = result
+                .as_deref()
+                .or(name.as_deref())
+                .unwrap_or("cfftp")
+                .to_lowercase();
+            w.writeln(&format!("${} = {};", result_var, call), Some(loc));
+        }
+
+        Statement::Ldap {
+            action,
+            server,
+            port,
+            username,
+            password,
+            start,
+            filter,
+            attributes,
+            scope,
+            dn,
+            name,
+            loc,
+        } => {
+            let mut opts: Vec<String> =
+                vec![format!("'server' => {}", expr_gen::emit_expr(server, file, diag))];
+            if let Some(e) = port {
+                opts.push(format!("'port' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = username {
+                opts.push(format!(
+                    "'username' => {}",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(e) = password {
+                opts.push(format!(
+                    "'password' => {}",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(e) = start {
+                opts.push(format!("'start' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = filter {
+                opts.push(format!("'filter' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = attributes {
+                opts.push(format!(
+                    "'attributes' => {}",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(s) = scope {
+                opts.push(format!(
+                    "'scope' => '{}'",
+                    s.to_lowercase().replace('\'', "\\'")
+                ));
+            }
+            if let Some(e) = dn {
+                opts.push(format!("'dn' => {}", expr_gen::emit_expr(e, file, diag)));
+            }
+            let call = format!(
+                "\\Cf\\ldap_action('{}', [{}])",
+                action.to_lowercase().replace('\'', "\\'"),
+                opts.join(", ")
+            );
+            if action.eq_ignore_ascii_case("query") {
+                let var = name.as_deref().unwrap_or("cfldap").to_lowercase();
+                w.writeln(&format!("${} = {};", var, call), Some(loc));
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
+
+        Statement::Image { action, attrs, loc } => {
+            let attrs_php = emit_ui_attrs_array(attrs, file, diag);
+            let act = action.to_lowercase().replace('\'', "\\'");
+            // name= result struct for info/read; destination writes files.
+            let name_var = attrs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("name"))
+                .and_then(|(_, e)| match e {
+                    Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+                    _ => None,
+                });
+            let call = format!("\\Cf\\Image::run('{}', {})", act, attrs_php);
+            if let Some(v) = name_var {
+                if matches!(act.as_str(), "info" | "read" | "captcha") {
+                    w.writeln(&format!("${} = {};", v, call), Some(loc));
+                } else {
+                    w.writeln(&format!("{};", call), Some(loc));
+                }
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
+
+        Statement::Feed { action, attrs, loc } => {
+            let attrs_php = emit_ui_attrs_array(attrs, file, diag);
+            let act = action.to_lowercase().replace('\'', "\\'");
+            let name_var = attrs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("name"))
+                .and_then(|(_, e)| match e {
+                    Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+                    _ => None,
+                });
+            let query_var = attrs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("query"))
+                .and_then(|(_, e)| match e {
+                    Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+                    _ => None,
+                });
+            let call = format!("\\Cf\\Feed::run('{}', {})", act, attrs_php);
+            match (name_var, query_var) {
+                (Some(n), Some(q)) => {
+                    w.writeln(&format!("$__cf_feed = {};", call), Some(loc));
+                    w.writeln(
+                        &format!("${} = $__cf_feed['metadata'] ?? $__cf_feed;", n),
+                        Some(loc),
+                    );
+                    w.writeln(
+                        &format!("${} = $__cf_feed['query'] ?? $__cf_feed;", q),
+                        Some(loc),
+                    );
+                }
+                (Some(n), None) => w.writeln(&format!("${} = {};", n, call), Some(loc)),
+                (None, Some(q)) => w.writeln(&format!("${} = {};", q, call), Some(loc)),
+                (None, None) => w.writeln(&format!("{};", call), Some(loc)),
+            }
+        }
+
+        Statement::Service {
+            class,
+            action,
+            attrs,
+            body,
+            result,
+            loc,
+        } => {
+            emit_cf_service(class, action, attrs, body, result.as_deref(), w, file, diag, loc);
+        }
+
+        Statement::UiWidget {
+            kind,
+            attrs,
+            body,
+            loc,
+        } => {
+            emit_ui_widget(kind, attrs, body, w, file, diag, loc);
+        }
+
+        Statement::FileUpload {
+            name,
+            url,
+            max_files,
+            max_file_size,
+            extension_filter,
+            label,
+            loc,
+        } => {
+            let n = name
+                .as_deref()
+                .unwrap_or("fileupload")
+                .replace('\'', "\\'");
+            let mut chain = format!("(new \\Cf\\FileUpload('{}'))", n);
+            if let Some(e) = url {
+                chain.push_str(&format!("->url({})", expr_gen::emit_expr(e, file, diag)));
+            }
+            if let Some(e) = max_files {
+                chain.push_str(&format!(
+                    "->maxFiles((int){})",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(e) = max_file_size {
+                chain.push_str(&format!(
+                    "->maxFileSize((int){})",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(e) = extension_filter {
+                chain.push_str(&format!(
+                    "->accept({})",
+                    expr_gen::emit_expr(e, file, diag)
+                ));
+            }
+            if let Some(e) = label {
+                chain.push_str(&format!("->label({})", expr_gen::emit_expr(e, file, diag)));
+            }
+            w.writeln(&format!("echo {};", chain), Some(loc));
         }
 
         Statement::UnsupportedTag { name: tag_name, raw, loc } => {
@@ -1868,6 +2680,286 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
 }
 
 /// Build an lvalue Expression for `<cfsavecontent variable="…">`.
+fn ui_widget_class(kind: &str) -> &'static str {
+    match kind.to_lowercase().as_str() {
+        "form" => "Form",
+        "input" => "Input",
+        "select" => "Select",
+        "textarea" => "Textarea",
+        "button" => "Button",
+        "slider" => "Slider",
+        "grid" => "Grid",
+        "gridcolumn" => "GridColumn",
+        "gridrow" => "GridRow",
+        "gridupdate" => "GridUpdate",
+        "tree" => "Tree",
+        "treeitem" => "TreeItem",
+        "calendar" => "Calendar",
+        "chart" => "Chart",
+        "chartseries" => "ChartSeries",
+        "chartdata" => "ChartData",
+        "div" => "Div",
+        "window" => "Window",
+        "layout" => "Layout",
+        "layoutarea" => "LayoutArea",
+        "pod" => "Pod",
+        "tooltip" => "Tooltip",
+        "progressbar" => "ProgressBar",
+        "messagebox" => "MessageBox",
+        "map" => "Map",
+        "mapitem" => "MapItem",
+        "menu" => "Menu",
+        "menuitem" => "MenuItem",
+        "mediaplayer" => "MediaPlayer",
+        "ajaxproxy" => "AjaxProxy",
+        "ajaximport" => "AjaxImport",
+        "objectcache" => "ObjectCache",
+        "ntauthenticate" => "NtAuthenticate",
+        _ => "Div",
+    }
+}
+
+fn ui_widget_is_container(kind: &str) -> bool {
+    matches!(
+        kind.to_lowercase().as_str(),
+        "form"
+            | "select"
+            | "textarea"
+            | "grid"
+            | "tree"
+            | "chart"
+            | "chartseries"
+            | "div"
+            | "window"
+            | "layout"
+            | "layoutarea"
+            | "pod"
+            | "tooltip"
+            | "map"
+            | "menu"
+    )
+}
+
+fn emit_ui_attrs_array(
+    attrs: &[(String, Expression)],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    let parts: Vec<String> = attrs
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "'{}' => {}",
+                k.replace('\\', "\\\\").replace('\'', "\\'"),
+                expr_gen::emit_expr(v, file, diag)
+            )
+        })
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+fn emit_cf_service(
+    class: &str,
+    action: &str,
+    attrs: &[(String, Expression)],
+    body: &[TemplateNode],
+    result: Option<&str>,
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    loc: &SourceLocation,
+) {
+    let attrs_php = emit_ui_attrs_array(attrs, file, diag);
+    let cls = class.replace('\'', "\\'");
+    let act = action.replace('\'', "\\'");
+    let has_body = !body.is_empty();
+    let result_var = result.map(|r| r.to_lowercase());
+
+    match cls.as_str() {
+        "ErrorPage" => {
+            w.writeln(
+                &format!("\\Cf\\ErrorPage::run({});", attrs_php),
+                Some(loc),
+            );
+        }
+        "Cache" | "Auth" if has_body => {
+            let call = if cls == "Cache" {
+                format!(
+                    "\\Cf\\Cache::run('{}', {}, function() {{",
+                    if act.is_empty() { "cache" } else { act.as_str() },
+                    attrs_php
+                )
+            } else {
+                format!(
+                    "\\Cf\\Auth::run('{}', {}, function() {{",
+                    act, attrs_php
+                )
+            };
+            w.writeln(&call, Some(loc));
+            w.indent();
+            emit_template_nodes(body, w, file, diag, loc);
+            w.dedent();
+            w.writeln("});", None);
+        }
+        "Cache" | "Auth" => {
+            w.writeln(
+                &format!(
+                    "\\Cf\\{}::run('{}', {});",
+                    cls,
+                    if act.is_empty() && cls == "Cache" {
+                        "cache"
+                    } else {
+                        act.as_str()
+                    },
+                    attrs_php
+                ),
+                Some(loc),
+            );
+        }
+        "Pop" | "Imap" => {
+            let call = format!("\\Cf\\{}::run('{}', {})", cls, act, attrs_php);
+            if let Some(v) = result_var {
+                w.writeln(&format!("${} = {};", v, call), Some(loc));
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
+        _ => {
+            let call = format!("\\Cf\\{}::run('{}', {})", cls, act, attrs_php);
+            if let Some(v) = result_var {
+                w.writeln(&format!("${} = {};", v, call), Some(loc));
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
+    }
+}
+
+fn emit_ui_widget(
+    kind: &str,
+    attrs: &[(String, Expression)],
+    body: &[TemplateNode],
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    loc: &SourceLocation,
+) {
+    let class = ui_widget_class(kind);
+    let attrs_php = emit_ui_attrs_array(attrs, file, diag);
+    let k = kind.to_lowercase();
+
+    if k == "ntauthenticate" {
+        let result = attrs
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("result"))
+            .and_then(|(_, e)| match e {
+                Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "cfauth".to_string());
+        w.writeln(
+            &format!(
+                "${} = \\Cf\\NtAuthenticate::create({});",
+                result, attrs_php
+            ),
+            Some(loc),
+        );
+        return;
+    }
+
+    if k == "objectcache" {
+        w.writeln(
+            &format!("\\Cf\\ObjectCache::create({});", attrs_php),
+            Some(loc),
+        );
+        return;
+    }
+
+    // cfgridupdate → same outcome as CF (query and/or DB updated from POST)
+    if k == "gridupdate" {
+        let query_expr = attrs
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("query"))
+            .map(|(_, e)| expr_gen::emit_expr(e, file, diag));
+        w.writeln(
+            &format!("$__cf_gu = \\Cf\\GridUpdate::create({});", attrs_php),
+            Some(loc),
+        );
+        if let Some(q) = query_expr {
+            w.writeln(
+                &format!(
+                    "if (isset($__cf_gu['query'])) {{ {} = $__cf_gu['query']; }}",
+                    q
+                ),
+                Some(loc),
+            );
+        }
+        return;
+    }
+
+    // cfgrid → one HTML <table> via Grid::render(attrs, columns, rows)
+    if k == "grid" {
+        let mut columns: Vec<String> = Vec::new();
+        let mut rows: Vec<String> = Vec::new();
+        let mut other: Vec<&TemplateNode> = Vec::new();
+        for node in body {
+            match node {
+                TemplateNode::CfTag { stmt, .. } => match stmt.as_ref() {
+                    Statement::UiWidget {
+                        kind: ck,
+                        attrs: ca,
+                        ..
+                    } if ck.eq_ignore_ascii_case("gridcolumn") => {
+                        columns.push(emit_ui_attrs_array(ca, file, diag));
+                    }
+                    Statement::UiWidget {
+                        kind: rk,
+                        attrs: ra,
+                        ..
+                    } if rk.eq_ignore_ascii_case("gridrow") => {
+                        rows.push(emit_ui_attrs_array(ra, file, diag));
+                    }
+                    _ => other.push(node),
+                },
+                _ => other.push(node),
+            }
+        }
+        w.writeln(
+            &format!(
+                "echo \\Cf\\Grid::render({}, [{}], [{}]);",
+                attrs_php,
+                columns.join(", "),
+                rows.join(", ")
+            ),
+            Some(loc),
+        );
+        if !other.is_empty() {
+            let owned: Vec<TemplateNode> = other.into_iter().cloned().collect();
+            emit_template_nodes(&owned, w, file, diag, loc);
+        }
+        return;
+    }
+
+    if ui_widget_is_container(kind) {
+        w.writeln(
+            &format!("echo \\Cf\\{}::open({});", class, attrs_php),
+            Some(loc),
+        );
+        emit_template_nodes(body, w, file, diag, loc);
+        w.writeln(&format!("echo \\Cf\\{}::close();", class), Some(loc));
+        return;
+    }
+
+    w.writeln(
+        &format!("echo \\Cf\\{}::create({});", class, attrs_php),
+        Some(loc),
+    );
+    if !body.is_empty() {
+        // Rare body on void-ish tags — still emit content.
+        emit_template_nodes(body, w, file, diag, loc);
+    }
+}
+
 fn savecontent_target_expr(variable: &Expression, loc: &SourceLocation) -> Expression {
     match variable {
         Expression::StringLiteral { value, .. } => {

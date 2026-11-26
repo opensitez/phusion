@@ -176,8 +176,10 @@ cf_known_or_subtag = _{
     | ^"cfmailparam" | ^"cfmail"
     | ^"cfsavecontent" | ^"cfsilent" | ^"cfsetting" | ^"cfexit"
     | ^"cfprocessingdirective" | ^"cfhtmlhead" | ^"cfhtmlbody"
-    | ^"cfabort" | ^"cfdump" | ^"cflog" | ^"cfflush" | ^"cfheader" | ^"cfcookie" | ^"cfcontent"
-    | ^"cfcache" | ^"cferror" | ^"cfassociate" | ^"cftimer" | ^"cftrace" | ^"cfsleep"
+    | ^"cfabort" | ^"cfdump" | ^"cfloginuser" | ^"cflogin" | ^"cflogout" | ^"cflog"
+    | ^"cfflush" | ^"cfheader" | ^"cfcookie" | ^"cfcontent"
+    | ^"cfcache" | ^"cferror"
+    | ^"cfassociate" | ^"cftimer" | ^"cftrace" | ^"cfsleep"
     | ^"cfthread" | ^"cfxml" | ^"cfwddx" | ^"cfexecute"
     | ^"cfftpparam" | ^"cfftp" | ^"cfldap"
     | ^"cfcollection" | ^"cfindex" | ^"cfsearch"
@@ -308,8 +310,8 @@ cf_silent      = { ^"<cfsilent" ~ ">" ~ cf_body ~ ^"</cfsilent>" }
 cf_setting     = { ^"<cfsetting" ~ attribute_list ~ ("/>" | ">" | ^"</cfsetting>") }
 cf_exit        = { ^"<cfexit" ~ attribute_list ~ ("/>" | ">" | ^"</cfexit>") }
 cf_processingdirective = { ^"<cfprocessingdirective" ~ attribute_list ~ ("/>" | ">" | ^"</cfprocessingdirective>") }
-cf_htmlhead    = { ^"<cfhtmlhead" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfhtmlhead>" | "/>") }
-cf_htmlbody    = { ^"<cfhtmlbody" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfhtmlbody>" | "/>") }
+cf_htmlhead    = { ^"<cfhtmlhead" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfhtmlhead>" | "/>" | ">") }
+cf_htmlbody    = { ^"<cfhtmlbody" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfhtmlbody>" | "/>" | ">") }
 
 // Utility & Response Tags
 cf_abort   = { ^"<cfabort"   ~ attribute_list ~ (^"</cfabort>"   | "/>" | ">") }
@@ -320,22 +322,25 @@ cf_header  = { ^"<cfheader"  ~ attribute_list ~ (^"</cfheader>"  | "/>" | ">") }
 cf_cookie  = { ^"<cfcookie"  ~ attribute_list ~ (^"</cfcookie>"  | "/>" | ">") }
 cf_content = { ^"<cfcontent" ~ attribute_list ~ (^"</cfcontent>" | "/>" | ">") }
 
-// Caching / errors / misc page tags
+// Caching / errors / auth / misc page tags
 cf_cache     = { ^"<cfcache" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfcache>" | "/>") }
 cf_error     = { ^"<cferror" ~ attribute_list ~ ("/>" | ">" | ^"</cferror>") }
+cf_login     = { ^"<cflogin" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cflogin>" | "/>") }
+cf_loginuser = { ^"<cfloginuser" ~ attribute_list ~ ("/>" | ">" | ^"</cfloginuser>") }
+cf_logout    = { ^"<cflogout" ~ attribute_list ~ ("/>" | ">" | ^"</cflogout>") }
 cf_associate = { ^"<cfassociate" ~ attribute_list ~ ("/>" | ">" | ^"</cfassociate>") }
 cf_timer     = { ^"<cftimer" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cftimer>" | "/>") }
-cf_trace     = { ^"<cftrace" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cftrace>" | "/>") }
+cf_trace     = { ^"<cftrace" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cftrace>" | "/>" | ">") }
 cf_sleep     = { ^"<cfsleep" ~ attribute_list ~ ("/>" | ">" | ^"</cfsleep>") }
 
 // Threading / XML / WDDX / process
 cf_thread  = { ^"<cfthread" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfthread>" | "/>") }
 cf_xml     = { ^"<cfxml" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfxml>" | "/>") }
 cf_wddx    = { ^"<cfwddx" ~ attribute_list ~ ("/>" | ">" | ^"</cfwddx>") }
-cf_execute = { ^"<cfexecute" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfexecute>" | "/>") }
+cf_execute = { ^"<cfexecute" ~ attribute_list ~ (">" ~ cf_body ~ ^"</cfexecute>" | "/>" | ">") }
 
 // FTP / LDAP / search / mail retrieval / schedule
-cf_ftp       = { ^"<cfftp" ~ attribute_list ~ (">" ~ cf_ftpparam* ~ ^"</cfftp>" | "/>") }
+cf_ftp       = { ^"<cfftp" ~ attribute_list ~ (">" ~ cf_ftpparam* ~ ^"</cfftp>" | "/>" | ">") }
 cf_ftpparam  = { ^"<cfftpparam" ~ attribute_list ~ ("/>" | ">") }
 cf_ldap      = { ^"<cfldap" ~ attribute_list ~ ("/>" | ">" | ^"</cfldap>") }
 cf_collection = { ^"<cfcollection" ~ attribute_list ~ ("/>" | ">" | ^"</cfcollection>") }
@@ -347,7 +352,7 @@ cf_schedule  = { ^"<cfschedule" ~ attribute_list ~ ("/>" | ">" | ^"</cfschedule>
 
 // Image / zip / pdf / feed / document / spreadsheet / report
 cf_image      = { ^"<cfimage" ~ attribute_list ~ ("/>" | ">" | ^"</cfimage>") }
-cf_zip        = { ^"<cfzip" ~ attribute_list ~ (">" ~ cf_zipparam* ~ ^"</cfzip>" | "/>") }
+cf_zip        = { ^"<cfzip" ~ attribute_list ~ (">" ~ cf_zipparam* ~ ^"</cfzip>" | "/>" | ">") }
 cf_zipparam   = { ^"<cfzipparam" ~ attribute_list ~ ("/>" | ">") }
 cf_pdf        = { ^"<cfpdf" ~ attribute_list ~ (">" ~ cf_pdfparam* ~ ^"</cfpdf>" | "/>") }
 cf_pdfparam   = { ^"<cfpdfparam" ~ attribute_list ~ ("/>" | ">") }
@@ -412,12 +417,15 @@ cf_tag = { cf_output | cf_set | cf_param
          | cf_query | cf_transaction | cf_storedproc | cf_insert | cf_update | cf_dbinfo
          | cf_lock | cf_application
          | cf_http | cf_location
-         | cf_file | cf_directory
+         // Longer tag names before prefixes (`cffileupload` before `cffile`).
+         | cf_fileupload | cf_file | cf_directory
          | cf_mail
          | cf_savecontent | cf_silent | cf_setting | cf_exit
          | cf_processingdirective | cf_htmlhead | cf_htmlbody
-         | cf_abort | cf_dump | cf_log | cf_flush | cf_header | cf_cookie | cf_content
-         | cf_cache | cf_error | cf_associate | cf_timer | cf_trace | cf_sleep
+         | cf_abort | cf_dump | cf_loginuser | cf_login | cf_logout | cf_log
+         | cf_flush | cf_header | cf_cookie | cf_content
+         | cf_cache | cf_error
+         | cf_associate | cf_timer | cf_trace | cf_sleep
          | cf_thread | cf_xml | cf_wddx | cf_execute
          | cf_ftp | cf_ldap | cf_collection | cf_index | cf_search
          | cf_pop | cf_imap | cf_schedule
@@ -425,12 +433,13 @@ cf_tag = { cf_output | cf_set | cf_param
          | cf_document | cf_documentitem | cf_documentsection
          | cf_spreadsheet | cf_report | cf_ntauthenticate
          | cf_form | cf_input | cf_select | cf_textarea | cf_button | cf_slider
-         | cf_grid | cf_gridcolumn | cf_gridrow | cf_gridupdate
-         | cf_tree | cf_treeitem | cf_calendar
-         | cf_chart | cf_htmltopdf | cf_htmltopdfitem | cf_fileupload | cf_objectcache
+         // Longer names before prefixes (`cfgridcolumn` before `cfgrid`).
+         | cf_gridcolumn | cf_gridrow | cf_gridupdate | cf_grid
+         | cf_treeitem | cf_tree | cf_calendar
+         | cf_chart | cf_htmltopdf | cf_htmltopdfitem | cf_objectcache
          | cf_ajaxproxy | cf_ajaximport
-         | cf_div | cf_window | cf_layout | cf_layoutarea | cf_pod | cf_tooltip
-         | cf_progressbar | cf_messagebox | cf_map | cf_mapitem | cf_menu | cf_menuitem
+         | cf_div | cf_window | cf_layoutarea | cf_layout | cf_pod | cf_tooltip
+         | cf_progressbar | cf_messagebox | cf_mapitem | cf_map | cf_menuitem | cf_menu
          | cf_mediaplayer
          | cf_script
          | cf_unknown_tag }
@@ -568,7 +577,8 @@ script_tag_kw = @{ (^"savecontent" | ^"lock" | ^"transaction" | ^"http" | ^"mail
                   | ^"zip" | ^"pdf" | ^"document" | ^"htmlhead" | ^"htmlbody"
                   | ^"processingdirective" | ^"module" | ^"invoke" | ^"wddx" | ^"xml"
                   | ^"sleep" | ^"execute" | ^"schedule" | ^"ldap"
-                  | ^"feed" | ^"spreadsheet" | ^"report")
+                  | ^"feed" | ^"spreadsheet" | ^"report"
+                  | ^"cache" | ^"pop" | ^"imap" | ^"loginuser" | ^"login" | ^"logout")
                   ~ !(ASCII_ALPHANUMERIC | "_") }
 script_tag_attr_value = { string_literal_dq | string_literal_sq | ("#" ~ expression ~ "#") | expression }
 script_tag_attr = { identifier ~ "=" ~ script_tag_attr_value }

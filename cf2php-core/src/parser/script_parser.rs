@@ -428,12 +428,383 @@ fn lower_stmt_script_tag(
             raw,
             loc: l,
         },
+        "sleep" => Statement::Sleep {
+            time: get_attr_expr(&attrs, "time").unwrap_or(Expression::NumberLiteral {
+                value: 0.0,
+                loc: l.clone(),
+            }),
+            loc: l,
+        },
+        "xml" => {
+            let variable =
+                get_attr_expr(&attrs, "variable").unwrap_or_else(|| Expression::StringLiteral {
+                    value: get_attr(&attrs, "variable").unwrap_or_else(|| "cfxml".into()),
+                    loc: l.clone(),
+                });
+            let case_sensitive = get_attr(&attrs, "casesensitive")
+                .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+                .unwrap_or(false);
+            let body = if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            };
+            Statement::Xml {
+                variable,
+                case_sensitive,
+                body,
+                loc: l,
+            }
+        }
+        "htmlhead" => Statement::HtmlHead {
+            text: get_attr_expr(&attrs, "text"),
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            loc: l,
+        },
+        "htmlbody" => Statement::HtmlBody {
+            text: get_attr_expr(&attrs, "text"),
+            position: get_attr(&attrs, "position"),
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            loc: l,
+        },
+        "execute" => Statement::Execute {
+            name: get_attr_expr(&attrs, "name").unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            }),
+            arguments: get_attr_expr(&attrs, "arguments"),
+            variable: get_attr_expr(&attrs, "variable"),
+            output_file: get_attr_expr(&attrs, "outputfile"),
+            timeout: get_attr_expr(&attrs, "timeout"),
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            loc: l,
+        },
+        "timer" => Statement::Timer {
+            label: get_attr_expr(&attrs, "label"),
+            timer_type: get_attr(&attrs, "type"),
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            loc: l,
+        },
+        "trace" => Statement::Trace {
+            text: get_attr_expr(&attrs, "text"),
+            var: get_attr_expr(&attrs, "var"),
+            category: get_attr_expr(&attrs, "category"),
+            trace_type: get_attr(&attrs, "type"),
+            inline: get_attr(&attrs, "inline")
+                .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+                .unwrap_or(false),
+            abort: get_attr(&attrs, "abort")
+                .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+                .unwrap_or(false),
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            loc: l,
+        },
+        "processingdirective" => Statement::ProcessingDirective {
+            page_encoding: get_attr(&attrs, "pageencoding"),
+            suppress_whitespace: get_attr(&attrs, "suppresswhitespace")
+                .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1")),
+            loc: l,
+        },
+        "wddx" => Statement::Wddx {
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "cfml2wddx".to_string()),
+            input: get_attr_expr(&attrs, "input")
+                .unwrap_or(Expression::NullLiteral { loc: l.clone() }),
+            output: get_attr_expr(&attrs, "output"),
+            top_level_variable: get_attr_expr(&attrs, "toplevelvariable"),
+            loc: l,
+        },
+        "thread" => Statement::Thread {
+            name: get_attr_expr(&attrs, "name"),
+            action: get_attr(&attrs, "action"),
+            duration: get_attr_expr(&attrs, "duration"),
+            timeout: get_attr_expr(&attrs, "timeout"),
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            loc: l,
+        },
+        "zip" => Statement::Zip {
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "zip".to_string()),
+            file: get_attr_expr(&attrs, "file").unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            }),
+            source: get_attr_expr(&attrs, "source"),
+            destination: get_attr_expr(&attrs, "destination"),
+            entry_path: get_attr_expr(&attrs, "entrypath"),
+            filter: get_attr_expr(&attrs, "filter"),
+            variable: get_attr_expr(&attrs, "variable")
+                .or_else(|| get_attr_expr(&attrs, "name")),
+            recurse: get_attr(&attrs, "recurse")
+                .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+                .unwrap_or(false),
+            params: Vec::new(),
+            loc: l,
+        },
+        "ftp" => Statement::Ftp {
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "listDir".to_string()),
+            server: get_attr_expr(&attrs, "server"),
+            username: get_attr_expr(&attrs, "username"),
+            password: get_attr_expr(&attrs, "password"),
+            port: get_attr_expr(&attrs, "port"),
+            timeout: get_attr_expr(&attrs, "timeout"),
+            passive: get_attr(&attrs, "passive")
+                .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1")),
+            secure: get_attr(&attrs, "secure")
+                .or_else(|| get_attr(&attrs, "ssl"))
+                .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1"))
+                .unwrap_or(false),
+            local_file: get_attr_expr(&attrs, "localfile"),
+            remote_file: get_attr_expr(&attrs, "remotefile")
+                .or_else(|| get_attr_expr(&attrs, "item")),
+            directory: get_attr_expr(&attrs, "directory"),
+            existing: get_attr_expr(&attrs, "existing"),
+            new_name: get_attr_expr(&attrs, "new"),
+            result: get_attr(&attrs, "result"),
+            name: get_attr(&attrs, "name").or_else(|| get_attr(&attrs, "connection")),
+            loc: l,
+        },
+        "image" => Statement::Image {
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "read".to_string()),
+            attrs: attrs
+                .into_iter()
+                .map(|(k, v)| {
+                    let loc = l.clone();
+                    (
+                        k.to_lowercase(),
+                        v.unwrap_or(Expression::BoolLiteral {
+                            value: true,
+                            loc,
+                        }),
+                    )
+                })
+                .collect(),
+            loc: l,
+        },
+        "feed" => Statement::Feed {
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "read".to_string()),
+            attrs: attrs
+                .into_iter()
+                .map(|(k, v)| {
+                    let loc = l.clone();
+                    (
+                        k.to_lowercase(),
+                        v.unwrap_or(Expression::BoolLiteral {
+                            value: true,
+                            loc,
+                        }),
+                    )
+                })
+                .collect(),
+            loc: l,
+        },
+        "cache" => {
+            let action = get_attr(&attrs, "action").unwrap_or_else(|| "cache".to_string());
+            let body = if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            };
+            Statement::Service {
+                class: "Cache".into(),
+                action,
+                attrs: attrs_to_service_pairs(attrs, &l),
+                body,
+                result: None,
+                loc: l,
+            }
+        }
+        "pop" => Statement::Service {
+            class: "Pop".into(),
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "getHeader".to_string()),
+            result: get_attr(&attrs, "name"),
+            attrs: attrs_to_service_pairs(attrs, &l),
+            body: vec![],
+            loc: l,
+        },
+        "imap" => Statement::Service {
+            class: "Imap".into(),
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "getHeader".to_string()),
+            result: get_attr(&attrs, "name"),
+            attrs: attrs_to_service_pairs(attrs, &l),
+            body: vec![],
+            loc: l,
+        },
+        "login" | "loginuser" | "logout" => {
+            let action = kw.clone();
+            let body = if !body_nodes.is_empty() {
+                body_nodes
+            } else if !body_stmts.is_empty() {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            } else {
+                vec![]
+            };
+            Statement::Service {
+                class: "Auth".into(),
+                action,
+                attrs: attrs_to_service_pairs(attrs, &l),
+                body,
+                result: None,
+                loc: l,
+            }
+        }
+        "lock" => Statement::Lock {
+            name: get_attr_expr(&attrs, "name"),
+            scope: get_attr(&attrs, "scope"),
+            timeout: get_attr_expr(&attrs, "timeout"),
+            lock_type: get_attr(&attrs, "type").unwrap_or_else(|| "exclusive".to_string()),
+            body: body_stmts,
+            loc: l,
+        },
+        "http" => Statement::Http {
+            method: get_attr(&attrs, "method").unwrap_or_else(|| "GET".to_string()),
+            url: get_attr_expr(&attrs, "url").unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            }),
+            username: get_attr_expr(&attrs, "username"),
+            password: get_attr_expr(&attrs, "password"),
+            timeout: get_attr_expr(&attrs, "timeout"),
+            result: get_attr(&attrs, "result"),
+            params: Vec::new(),
+            loc: l,
+        },
+        "mail" => Statement::Mail {
+            to: get_attr_expr(&attrs, "to").unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            }),
+            from: get_attr_expr(&attrs, "from").unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            }),
+            subject: get_attr_expr(&attrs, "subject").unwrap_or(Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            }),
+            mail_type: get_attr(&attrs, "type").unwrap_or_else(|| "text".to_string()),
+            server: get_attr_expr(&attrs, "server"),
+            port: get_attr_expr(&attrs, "port"),
+            cc: get_attr_expr(&attrs, "cc"),
+            bcc: get_attr_expr(&attrs, "bcc"),
+            replyto: get_attr_expr(&attrs, "replyto"),
+            charset: get_attr_expr(&attrs, "charset"),
+            body: if !body_nodes.is_empty() {
+                body_nodes
+            } else {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            },
+            params: Vec::new(),
+            loc: l,
+        },
+        "ldap" => {
+            let action = get_attr(&attrs, "action").unwrap_or_else(|| "query".to_string());
+            let is_query = action.eq_ignore_ascii_case("query");
+            Statement::Ldap {
+                action,
+                server: get_attr_expr(&attrs, "server").unwrap_or(Expression::StringLiteral {
+                    value: String::new(),
+                    loc: l.clone(),
+                }),
+                port: get_attr_expr(&attrs, "port"),
+                username: get_attr_expr(&attrs, "username"),
+                password: get_attr_expr(&attrs, "password"),
+                start: get_attr_expr(&attrs, "start")
+                    .or_else(|| get_attr_expr(&attrs, "basedn")),
+                filter: get_attr_expr(&attrs, "filter"),
+                attributes: get_attr_expr(&attrs, "attributes"),
+                scope: get_attr(&attrs, "scope"),
+                dn: get_attr_expr(&attrs, "dn").or_else(|| {
+                    if is_query {
+                        None
+                    } else {
+                        get_attr_expr(&attrs, "name")
+                    }
+                }),
+                name: if is_query {
+                    get_attr(&attrs, "name")
+                } else {
+                    None
+                },
+                loc: l,
+            }
+        },
         _ => Statement::UnsupportedTag {
             name: kw,
             raw,
             loc: l,
         },
     }
+}
+
+fn attrs_to_service_pairs(
+    attrs: Vec<(String, Option<Expression>)>,
+    loc: &SourceLocation,
+) -> Vec<(String, Expression)> {
+    attrs
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_lowercase(),
+                v.unwrap_or(Expression::BoolLiteral {
+                    value: true,
+                    loc: loc.clone(),
+                }),
+            )
+        })
+        .collect()
 }
 
 fn loc_of(pair: &Pair<Rule>, file: &str) -> SourceLocation {

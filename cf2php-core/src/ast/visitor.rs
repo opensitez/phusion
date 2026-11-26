@@ -443,6 +443,221 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
         }
         Statement::Log { text, .. } => v.visit_expression(text),
         Statement::Expr { expr, .. } => v.visit_expression(expr),
+        Statement::Sleep { time, .. } => v.visit_expression(time),
+        Statement::Xml { variable, body, .. } => {
+            v.visit_expression(variable);
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::HtmlHead { text, body, .. } => {
+            if let Some(e) = text {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::HtmlBody { text, body, .. } => {
+            if let Some(e) = text {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::Execute {
+            name,
+            arguments,
+            variable,
+            output_file,
+            timeout,
+            body,
+            ..
+        } => {
+            v.visit_expression(name);
+            if let Some(e) = arguments {
+                v.visit_expression(e);
+            }
+            if let Some(e) = variable {
+                v.visit_expression(e);
+            }
+            if let Some(e) = output_file {
+                v.visit_expression(e);
+            }
+            if let Some(e) = timeout {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::Timer { label, body, .. } => {
+            if let Some(e) = label {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::Trace {
+            text,
+            var,
+            category,
+            body,
+            ..
+        } => {
+            if let Some(e) = text {
+                v.visit_expression(e);
+            }
+            if let Some(e) = var {
+                v.visit_expression(e);
+            }
+            if let Some(e) = category {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::Wddx {
+            input,
+            output,
+            top_level_variable,
+            ..
+        } => {
+            v.visit_expression(input);
+            if let Some(e) = output {
+                v.visit_expression(e);
+            }
+            if let Some(e) = top_level_variable {
+                v.visit_expression(e);
+            }
+        }
+        Statement::Thread {
+            name,
+            duration,
+            timeout,
+            body,
+            ..
+        } => {
+            if let Some(e) = name {
+                v.visit_expression(e);
+            }
+            if let Some(e) = duration {
+                v.visit_expression(e);
+            }
+            if let Some(e) = timeout {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::Zip {
+            file,
+            source,
+            destination,
+            entry_path,
+            filter,
+            variable,
+            params,
+            ..
+        } => {
+            v.visit_expression(file);
+            for e in [source, destination, entry_path, filter, variable]
+                .into_iter()
+                .flatten()
+            {
+                v.visit_expression(e);
+            }
+            for p in params {
+                for e in [&p.source, &p.entry_path, &p.content, &p.filter]
+                    .into_iter()
+                    .flatten()
+                {
+                    v.visit_expression(e);
+                }
+            }
+        }
+        Statement::Ftp {
+            server,
+            username,
+            password,
+            port,
+            timeout,
+            local_file,
+            remote_file,
+            directory,
+            existing,
+            new_name,
+            ..
+        } => {
+            for e in [
+                server, username, password, port, timeout, local_file, remote_file, directory,
+                existing, new_name,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                v.visit_expression(e);
+            }
+        }
+        Statement::Ldap {
+            server,
+            port,
+            username,
+            password,
+            start,
+            filter,
+            attributes,
+            dn,
+            ..
+        } => {
+            v.visit_expression(server);
+            for e in [port, username, password, start, filter, attributes, dn]
+                .into_iter()
+                .flatten()
+            {
+                v.visit_expression(e);
+            }
+        }
+        Statement::FileUpload {
+            url,
+            max_files,
+            max_file_size,
+            extension_filter,
+            label,
+            ..
+        } => {
+            for e in [url, max_files, max_file_size, extension_filter, label]
+                .into_iter()
+                .flatten()
+            {
+                v.visit_expression(e);
+            }
+        }
+        Statement::Image { attrs, .. } | Statement::Feed { attrs, .. } => {
+            for (_, e) in attrs {
+                v.visit_expression(e);
+            }
+        }
+        Statement::Service { attrs, body, .. } => {
+            for (_, e) in attrs {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
+        Statement::UiWidget { attrs, body, .. } => {
+            for (_, e) in attrs {
+                v.visit_expression(e);
+            }
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
         _ => {}
     }
 }
