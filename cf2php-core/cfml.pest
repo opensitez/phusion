@@ -578,7 +578,8 @@ script_tag_kw = @{ (^"savecontent" | ^"lock" | ^"transaction" | ^"http" | ^"mail
                   | ^"processingdirective" | ^"module" | ^"invoke" | ^"wddx" | ^"xml"
                   | ^"sleep" | ^"execute" | ^"schedule" | ^"ldap"
                   | ^"feed" | ^"spreadsheet" | ^"report"
-                  | ^"cache" | ^"pop" | ^"imap" | ^"loginuser" | ^"login" | ^"logout")
+                  | ^"cache" | ^"pop" | ^"imap" | ^"loginuser" | ^"login" | ^"logout"
+                  | ^"htmltopdf" | ^"document" | ^"pdf")
                   ~ !(ASCII_ALPHANUMERIC | "_") }
 script_tag_attr_value = { string_literal_dq | string_literal_sq | ("#" ~ expression ~ "#") | expression }
 script_tag_attr = { identifier ~ "=" ~ script_tag_attr_value }

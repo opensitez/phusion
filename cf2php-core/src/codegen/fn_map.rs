@@ -1672,6 +1672,326 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             }
         }
 
+        // Spreadsheet
+        "SPREADSHEETNEW" => {
+            if args.is_empty() {
+                "\\Cf\\spreadsheet_new()".to_string()
+            } else if args.len() == 1 {
+                format!("\\Cf\\spreadsheet_new({})", get(args, 0))
+            } else {
+                format!(
+                    "\\Cf\\spreadsheet_new({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "SPREADSHEETREAD" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\spreadsheet_read({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\spreadsheet_read({})", get(args, 0))
+            }
+        }
+        "SPREADSHEETWRITE" => {
+            if args.len() > 3 {
+                format!(
+                    "\\Cf\\spreadsheet_write({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() > 2 {
+                format!(
+                    "\\Cf\\spreadsheet_write({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\spreadsheet_write({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "SPREADSHEETADDROWS" | "SPREADSHEETADDROW" => {
+            let fn_name = if upper == "SPREADSHEETADDROWS" {
+                "spreadsheet_add_rows"
+            } else {
+                "spreadsheet_add_row"
+            };
+            let n = args.len().min(7);
+            if n <= 1 {
+                format!("\\Cf\\{}({}, null)", fn_name, get(args, 0))
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\{}({})", fn_name, parts.join(", "))
+            }
+        }
+        "SPREADSHEETADDCOLUMN" => {
+            let n = args.len().min(5);
+            if n <= 1 {
+                format!("\\Cf\\spreadsheet_add_column({}, null)", get(args, 0))
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\spreadsheet_add_column({})", parts.join(", "))
+            }
+        }
+        "SPREADSHEETFORMATROW" => format!(
+            "\\Cf\\spreadsheet_format_row({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETFORMATROWS" => format!(
+            "\\Cf\\spreadsheet_format_rows({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETFORMATCOLUMN" => format!(
+            "\\Cf\\spreadsheet_format_column({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETFORMATCOLUMNS" => format!(
+            "\\Cf\\spreadsheet_format_columns({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETFORMATCELL" => format!(
+            "\\Cf\\spreadsheet_format_cell({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3)
+        ),
+        "SPREADSHEETFORMATCELLRANGE" => format!(
+            "\\Cf\\spreadsheet_format_cell_range({}, {}, {}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3),
+            get(args, 4),
+            get(args, 5)
+        ),
+        "SPREADSHEETSETCELLVALUE" => format!(
+            "\\Cf\\spreadsheet_set_cell({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3)
+        ),
+        "SPREADSHEETGETCELLVALUE" => format!(
+            "\\Cf\\spreadsheet_get_cell({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETSETCELLFORMULA" => format!(
+            "\\Cf\\spreadsheet_set_cell_formula({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3)
+        ),
+        "SPREADSHEETGETCELLFORMULA" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\spreadsheet_get_cell_formula({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() == 1 {
+                format!("\\Cf\\spreadsheet_get_cell_formula({})", get(args, 0))
+            } else {
+                format!(
+                    "\\Cf\\spreadsheet_get_cell_formula({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "SPREADSHEETMERGECELLS" => format!(
+            "\\Cf\\spreadsheet_merge_cells({}, {}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3),
+            get(args, 4)
+        ),
+        "SPREADSHEETDELETEROW" => format!(
+            "\\Cf\\spreadsheet_delete_row({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETDELETEROWS" => format!(
+            "\\Cf\\spreadsheet_delete_rows({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETDELETECOLUMN" => format!(
+            "\\Cf\\spreadsheet_delete_column({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETDELETECOLUMNS" => format!(
+            "\\Cf\\spreadsheet_delete_columns({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETCREATESHEET" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\spreadsheet_create_sheet({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\spreadsheet_create_sheet({})", get(args, 0))
+            }
+        }
+        "SPREADSHEETREMOVESHEET" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\spreadsheet_remove_sheet({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\spreadsheet_remove_sheet({})", get(args, 0))
+            }
+        }
+        "SPREADSHEETSETACTIVESHEET" => format!(
+            "\\Cf\\spreadsheet_set_active_sheet({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETSETACTIVESHEETNUMBER" => format!(
+            "\\Cf\\spreadsheet_set_active_sheet_number({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETSETCOLUMNWIDTH" => format!(
+            "\\Cf\\spreadsheet_set_column_width({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETSETROWHEIGHT" => format!(
+            "\\Cf\\spreadsheet_set_row_height({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETGETCOLUMNCOUNT" => {
+            format!("\\Cf\\spreadsheet_get_column_count({})", get(args, 0))
+        }
+        "SPREADSHEETSHIFTROWS" => {
+            let n = args.len().min(4);
+            let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+            format!("\\Cf\\spreadsheet_shift_rows({})", parts.join(", "))
+        }
+        "SPREADSHEETSHIFTCOLUMNS" => {
+            let n = args.len().min(4);
+            let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+            format!("\\Cf\\spreadsheet_shift_columns({})", parts.join(", "))
+        }
+        "SPREADSHEETREADBINARY" => {
+            format!("\\Cf\\spreadsheet_read_binary({})", get(args, 0))
+        }
+        "SPREADSHEETADDFREEZEPANE" | "SPREADSHEETADDFREEZEPANES" => format!(
+            "\\Cf\\spreadsheet_add_freeze_pane({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SPREADSHEETADDAUTOFILTER" | "SPREADSHEETADDAUTOFILTERS" => format!(
+            "\\Cf\\spreadsheet_add_autofilter({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETADDIMAGE" => {
+            let n = args.len().min(5);
+            let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+            format!("\\Cf\\spreadsheet_add_image({})", parts.join(", "))
+        }
+        "SPREADSHEETSETCELLCOMMENT" => format!(
+            "\\Cf\\spreadsheet_set_cell_comment({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3)
+        ),
+        "SPREADSHEETGETCELLCOMMENT" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\spreadsheet_get_cell_comment({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\spreadsheet_get_cell_comment({})", get(args, 0))
+            }
+        }
+        "SPREADSHEETADDPAGEBREAKS" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\spreadsheet_add_pagebreaks({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\spreadsheet_add_pagebreaks({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "SPREADSHEETADDSPLITPANE" => {
+            let n = args.len().min(4);
+            let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+            format!("\\Cf\\spreadsheet_add_split_pane({})", parts.join(", "))
+        }
+        "SPREADSHEETADDCHART" => {
+            let n = args.len().min(5);
+            let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+            format!("\\Cf\\spreadsheet_add_chart({})", parts.join(", "))
+        }
+        "SPREADSHEETADDINFO" => format!(
+            "\\Cf\\spreadsheet_add_info({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "SPREADSHEETSETHEADER" => format!(
+            "\\Cf\\spreadsheet_set_header({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3)
+        ),
+        "SPREADSHEETSETFOOTER" => format!(
+            "\\Cf\\spreadsheet_set_footer({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3)
+        ),
+        "SPREADSHEETINFO" => format!("\\Cf\\spreadsheet_info({})", get(args, 0)),
+
         // Not found
         _ => return None,
     };
@@ -1907,8 +2227,26 @@ pub fn is_known_cf_builtin(name: &str) -> bool {
             | "IMAGENEW" | "IMAGEREAD" | "IMAGEWRITE" | "IMAGEGETWIDTH"
             | "IMAGEGETHEIGHT" | "IMAGERESIZE" | "IMAGECROP" | "IMAGEROTATE"
             | "IMAGEGRAYSCALE" | "IMAGEBLUR" | "IMAGESHARPEN" | "IMAGEINFO"
-            | "SPREADSHEETNEW" | "SPREADSHEETREAD" | "SPREADSHEETWRITE"
-            | "SPREADSHEETADDROW" | "SPREADSHEETADDCOLUMN" | "SPREADSHEETFORMATROW"
+            | "SPREADSHEETNEW" | "SPREADSHEETREAD" | "SPREADSHEETWRITE" | "SPREADSHEETREADBINARY"
+            | "SPREADSHEETADDROW" | "SPREADSHEETADDROWS" | "SPREADSHEETADDCOLUMN"
+            | "SPREADSHEETFORMATROW" | "SPREADSHEETFORMATROWS"
+            | "SPREADSHEETFORMATCOLUMN" | "SPREADSHEETFORMATCOLUMNS"
+            | "SPREADSHEETFORMATCELL" | "SPREADSHEETFORMATCELLRANGE"
+            | "SPREADSHEETSETCELLVALUE" | "SPREADSHEETGETCELLVALUE"
+            | "SPREADSHEETSETCELLFORMULA" | "SPREADSHEETGETCELLFORMULA"
+            | "SPREADSHEETMERGECELLS"
+            | "SPREADSHEETDELETEROW" | "SPREADSHEETDELETEROWS"
+            | "SPREADSHEETDELETECOLUMN" | "SPREADSHEETDELETECOLUMNS"
+            | "SPREADSHEETCREATESHEET" | "SPREADSHEETREMOVESHEET"
+            | "SPREADSHEETSETACTIVESHEET" | "SPREADSHEETSETACTIVESHEETNUMBER"
+            | "SPREADSHEETSETCOLUMNWIDTH" | "SPREADSHEETSETROWHEIGHT"
+            | "SPREADSHEETGETCOLUMNCOUNT" | "SPREADSHEETSHIFTROWS" | "SPREADSHEETSHIFTCOLUMNS"
+            | "SPREADSHEETADDFREEZEPANE" | "SPREADSHEETADDFREEZEPANES" | "SPREADSHEETADDINFO"
+            | "SPREADSHEETADDAUTOFILTER" | "SPREADSHEETADDAUTOFILTERS" | "SPREADSHEETADDIMAGE"
+            | "SPREADSHEETSETCELLCOMMENT" | "SPREADSHEETGETCELLCOMMENT"
+            | "SPREADSHEETADDPAGEBREAKS" | "SPREADSHEETADDSPLITPANE"
+            | "SPREADSHEETADDCHART"
+            | "SPREADSHEETSETHEADER" | "SPREADSHEETSETFOOTER" | "SPREADSHEETINFO"
             | "OBJECTLOAD" | "OBJECTSAVE" | "OBJECTEQUALS" | "CREATEOBJECT"
             | "INVOKE" | "APPLICATIONSTOP" | "APPLICATIONSTART"
     )

@@ -94,6 +94,11 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_login => lower_cf_auth(inner, file, diag, "login", l),
         Rule::cf_loginuser => lower_cf_auth(inner, file, diag, "loginuser", l),
         Rule::cf_logout => lower_cf_auth(inner, file, diag, "logout", l),
+        Rule::cf_pdf => lower_cf_pdf(inner, file, diag, l),
+        Rule::cf_document | Rule::cf_htmltopdf => lower_cf_pdf_document(inner, file, diag, l),
+        Rule::cf_documentitem
+        | Rule::cf_documentsection
+        | Rule::cf_htmltopdfitem => lower_cf_pdf_fragment(inner, file, diag, l),
         Rule::cf_form
         | Rule::cf_input
         | Rule::cf_select
@@ -125,19 +130,13 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         | Rule::cf_ajaximport
         | Rule::cf_objectcache
         | Rule::cf_ntauthenticate => lower_cf_ui_widget(inner, file, diag, l),
-        // Deferred: spreadsheet / schedule / report / pdf / search
+        Rule::cf_spreadsheet => lower_cf_spreadsheet(inner, file, l),
+        // Deferred: schedule / report / search
         Rule::cf_collection
         | Rule::cf_index
         | Rule::cf_search
         | Rule::cf_schedule
-        | Rule::cf_pdf
-        | Rule::cf_document
-        | Rule::cf_documentitem
-        | Rule::cf_documentsection
-        | Rule::cf_spreadsheet
-        | Rule::cf_report
-        | Rule::cf_htmltopdf
-        | Rule::cf_htmltopdfitem => unsupported_tag_stmt(inner, file, diag, l),
+        | Rule::cf_report => unsupported_tag_stmt(inner, file, diag, l),
         _ => Statement::ErrorNode {
             message: format!("Unexpected rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -2309,6 +2308,16 @@ fn lower_cf_feed(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     }
 }
 
+fn lower_cf_spreadsheet(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let action = get_attr(&raw, "action").unwrap_or_else(|| "read".to_string());
+    Statement::Spreadsheet {
+        action,
+        attrs: attrs_to_expr_pairs(raw, &l),
+        loc: l,
+    }
+}
+
 fn lower_cf_cache(
     pair: Pair<Rule>,
     file: &str,
@@ -2370,6 +2379,69 @@ fn lower_cf_auth(
     Statement::Service {
         class: "Auth".into(),
         action: action.into(),
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body,
+        result: None,
+        loc: l,
+    }
+}
+
+fn lower_cf_pdf(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let action = get_attr(&raw, "action").unwrap_or_else(|| "write".to_string());
+    let result = get_attr(&raw, "name");
+    let body = cf_body_pair(pair)
+        .map(|p| lower_body_as_template(p, file, diag))
+        .unwrap_or_default();
+    Statement::Service {
+        class: "Pdf".into(),
+        action,
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body,
+        result,
+        loc: l,
+    }
+}
+
+fn lower_cf_pdf_document(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let result = get_attr(&raw, "name");
+    let body = cf_body_pair(pair.clone())
+        .map(|p| lower_tag_body_with_ws(&pair, p, file, diag))
+        .unwrap_or_default();
+    Statement::Service {
+        class: "Pdf".into(),
+        action: "document".into(),
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body,
+        result,
+        loc: l,
+    }
+}
+
+fn lower_cf_pdf_fragment(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let body = cf_body_pair(pair.clone())
+        .map(|p| lower_tag_body_with_ws(&pair, p, file, diag))
+        .unwrap_or_default();
+    Statement::Service {
+        class: "Pdf".into(),
+        action: "fragment".into(),
         attrs: attrs_to_expr_pairs(raw, &l),
         body,
         result: None,

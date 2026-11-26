@@ -1013,6 +1013,12 @@ pub enum Statement {
         attrs: Vec<(String, Expression)>,
         loc: SourceLocation,
     },
+    /// `<cfspreadsheet action="…" …>` → `\Cf\Spreadsheet`
+    Spreadsheet {
+        action: String,
+        attrs: Vec<(String, Expression)>,
+        loc: SourceLocation,
+    },
     /// Generic `\Cf\{class}::run…` service tags (cache, pop, imap, error, auth, …)
     Service {
         class: String,
@@ -1110,6 +1116,7 @@ impl Statement {
             Statement::FileUpload { loc, .. } => loc,
             Statement::Image { loc, .. } => loc,
             Statement::Feed { loc, .. } => loc,
+            Statement::Spreadsheet { loc, .. } => loc,
             Statement::Service { loc, .. } => loc,
             Statement::UiWidget { loc, .. } => loc,
             Statement::UnsupportedTag { loc, .. } => loc,

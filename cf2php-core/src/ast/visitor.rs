@@ -637,7 +637,9 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_expression(e);
             }
         }
-        Statement::Image { attrs, .. } | Statement::Feed { attrs, .. } => {
+        Statement::Image { attrs, .. }
+        | Statement::Feed { attrs, .. }
+        | Statement::Spreadsheet { attrs, .. } => {
             for (_, e) in attrs {
                 v.visit_expression(e);
             }

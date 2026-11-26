@@ -1,0 +1,21 @@
+{
+  "php": ">=8.1",
+  "libraries": [
+    {
+      "id": "pdf",
+      "package": "dompdf/dompdf",
+      "version": "^3.0",
+      "group": "pdf",
+      "description": "cfpdf / cfdocument / cfhtmltopdf (write-time password via Dompdf RC4)",
+      "enabled": true
+    },
+    {
+      "id": "spreadsheet",
+      "package": "phpoffice/phpspreadsheet",
+      "version": "^2.2",
+      "group": "spreadsheet",
+      "description": "cfspreadsheet + Spreadsheet* builtins",
+      "enabled": true
+    }
+  ]
+}

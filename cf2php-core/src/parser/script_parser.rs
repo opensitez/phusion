@@ -641,6 +641,23 @@ fn lower_stmt_script_tag(
                 .collect(),
             loc: l,
         },
+        "spreadsheet" => Statement::Spreadsheet {
+            action: get_attr(&attrs, "action").unwrap_or_else(|| "read".to_string()),
+            attrs: attrs
+                .into_iter()
+                .map(|(k, v)| {
+                    let loc = l.clone();
+                    (
+                        k.to_lowercase(),
+                        v.unwrap_or(Expression::BoolLiteral {
+                            value: true,
+                            loc,
+                        }),
+                    )
+                })
+                .collect(),
+            loc: l,
+        },
         "cache" => {
             let action = get_attr(&attrs, "action").unwrap_or_else(|| "cache".to_string());
             let body = if !body_nodes.is_empty() {
@@ -718,6 +735,31 @@ fn lower_stmt_script_tag(
             params: Vec::new(),
             loc: l,
         },
+        "pdf" | "document" | "htmltopdf" => {
+            let action = if kw == "pdf" {
+                get_attr(&attrs, "action").unwrap_or_else(|| "write".to_string())
+            } else {
+                "document".to_string()
+            };
+            let body = if !body_nodes.is_empty() {
+                body_nodes
+            } else if !body_stmts.is_empty() {
+                vec![TemplateNode::ScriptBlock {
+                    stmts: body_stmts,
+                    loc: l.clone(),
+                }]
+            } else {
+                vec![]
+            };
+            Statement::Service {
+                class: "Pdf".into(),
+                action,
+                result: get_attr(&attrs, "name"),
+                attrs: attrs_to_service_pairs(attrs, &l),
+                body,
+                loc: l,
+            }
+        }
         "mail" => Statement::Mail {
             to: get_attr_expr(&attrs, "to").unwrap_or(Expression::StringLiteral {
                 value: String::new(),

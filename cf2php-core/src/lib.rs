@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod cli;
 pub mod codegen;
+pub mod composer_deps;
 pub mod diagnostics;
 pub mod error;
 pub mod parser;
@@ -186,16 +187,12 @@ fn write_composer_json(output_dir: &Path) -> Result<(), TranspileError> {
     if path.is_file() {
         return Ok(());
     }
-    let body = r#"{
-  "name": "app/converted",
-  "description": "cf2php converted application",
-  "autoload": {
-    "psr-4": {
-      "App\\": ""
-    }
-  }
-}
-"#;
+    // Only when the catalog has enabled Packagist libs — no empty composer.json.
+    let Some(body) =
+        composer_deps::generate_composer_json(composer_deps::ComposerJsonKind::App)
+    else {
+        return Ok(());
+    };
     std::fs::write(path, body)?;
     Ok(())
 }

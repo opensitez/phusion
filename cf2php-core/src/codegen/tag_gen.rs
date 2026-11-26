@@ -2124,6 +2124,10 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             }
         }
 
+        Statement::Spreadsheet { action, attrs, loc } => {
+            emit_cfspreadsheet(action, attrs, w, file, diag, loc);
+        }
+
         Statement::Service {
             class,
             action,
@@ -2758,6 +2762,95 @@ fn emit_ui_attrs_array(
     format!("[{}]", parts.join(", "))
 }
 
+/// `<cfspreadsheet>` — read assigns name=/query=; write/update pass those as variable refs.
+fn emit_cfspreadsheet(
+    action: &str,
+    attrs: &[(String, Expression)],
+    w: &mut PhpWriter,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    loc: &SourceLocation,
+) {
+    let act = action.to_lowercase().replace('\'', "\\'");
+    let is_read = act == "read" || act.is_empty();
+
+    let name_lit = attrs
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("name"))
+        .and_then(|(_, e)| match e {
+            Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+            _ => None,
+        });
+    let query_lit = attrs
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("query"))
+        .and_then(|(_, e)| match e {
+            Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+            _ => None,
+        });
+
+    // For write/update, rewrite name/query string attrs to PHP variable expressions
+    // so Spreadsheet::run receives the actual query/object, not the variable name.
+    let attrs_php = if !is_read && (name_lit.is_some() || query_lit.is_some()) {
+        let rewritten: Vec<(String, Expression)> = attrs
+            .iter()
+            .map(|(k, v)| {
+                let key = k.to_lowercase();
+                if (key == "name" || key == "query")
+                    && matches!(v, Expression::StringLiteral { .. })
+                {
+                    if let Expression::StringLiteral { value, loc } = v {
+                        (
+                            k.clone(),
+                            Expression::Variable {
+                                scope: None,
+                                name: value.to_lowercase(),
+                                path: vec![],
+                                loc: loc.clone(),
+                            },
+                        )
+                    } else {
+                        (k.clone(), v.clone())
+                    }
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+        emit_ui_attrs_array(&rewritten, file, diag)
+    } else {
+        emit_ui_attrs_array(attrs, file, diag)
+    };
+
+    let call = format!(
+        "\\Cf\\Spreadsheet::run('{}', {})",
+        if act.is_empty() { "read" } else { act.as_str() },
+        attrs_php
+    );
+
+    if is_read {
+        match (name_lit, query_lit) {
+            (Some(n), Some(q)) => {
+                w.writeln(&format!("$__cf_ss = {};", call), Some(loc));
+                // When both requested, prefer query result; also stash object/string in name
+                w.writeln(
+                    &format!("${} = \\is_array($__cf_ss) && isset($__cf_ss['query']) ? $__cf_ss['query'] : $__cf_ss;", q),
+                    Some(loc),
+                );
+                w.writeln(
+                    &format!("${} = \\is_array($__cf_ss) && isset($__cf_ss['name']) ? $__cf_ss['name'] : $__cf_ss;", n),
+                    Some(loc),
+                );
+            }
+            (Some(n), None) => w.writeln(&format!("${} = {};", n, call), Some(loc)),
+            (None, Some(q)) => w.writeln(&format!("${} = {};", q, call), Some(loc)),
+            (None, None) => w.writeln(&format!("{};", call), Some(loc)),
+        }
+    } else {
+        w.writeln(&format!("{};", call), Some(loc));
+    }
+}
+
 fn emit_cf_service(
     class: &str,
     action: &str,
@@ -2781,6 +2874,45 @@ fn emit_cf_service(
                 &format!("\\Cf\\ErrorPage::run({});", attrs_php),
                 Some(loc),
             );
+        }
+        "Pdf" if act == "fragment" => {
+            // cfdocumentitem / section / htmltopdfitem — emit HTML into parent buffer
+            emit_template_nodes(body, w, file, diag, loc);
+        }
+        "Pdf" if has_body => {
+            if result_var.is_some() {
+                w.writeln(
+                    &format!(
+                        "$__cf_pdf = \\Cf\\Pdf::fromBody({}, function() {{",
+                        attrs_php
+                    ),
+                    Some(loc),
+                );
+            } else {
+                w.writeln(
+                    &format!("\\Cf\\Pdf::fromBody({}, function() {{", attrs_php),
+                    Some(loc),
+                );
+            }
+            w.indent();
+            emit_template_nodes(body, w, file, diag, loc);
+            w.dedent();
+            w.writeln("});", None);
+            if let Some(v) = result_var {
+                w.writeln(&format!("${} = $__cf_pdf;", v), None);
+            }
+        }
+        "Pdf" => {
+            let call = format!(
+                "\\Cf\\Pdf::run('{}', {})",
+                if act.is_empty() { "write" } else { act.as_str() },
+                attrs_php
+            );
+            if let Some(v) = result_var {
+                w.writeln(&format!("${} = {};", v, call), Some(loc));
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
         }
         "Cache" | "Auth" if has_body => {
             let call = if cls == "Cache" {

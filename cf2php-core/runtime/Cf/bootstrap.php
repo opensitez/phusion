@@ -4,18 +4,32 @@
  * Loads once per request; further requires are no-ops (same or different path).
  *
  * $GLOBALS['cf_runtime_groups'] = list of groups to load; null loads all present.
+ *
+ * Optional Composer libs (dompdf, …): loads the first existing
+ *   Cf/vendor/autoload.php  or  app_root/vendor/autoload.php
  */
 if (\defined('CF_RUNTIME_LOADED')) {
     return;
 }
 \define('CF_RUNTIME_LOADED', 1);
 
+foreach ([
+    __DIR__ . '/vendor/autoload.php',
+    \dirname(__DIR__) . '/vendor/autoload.php',
+] as $__cfAutoload) {
+    if (\is_file($__cfAutoload)) {
+        require_once $__cfAutoload;
+        break;
+    }
+}
+unset($__cfAutoload);
+
 $cfGroups = $GLOBALS['cf_runtime_groups'] ?? $GLOBALS['__cf_runtime_groups'] ?? null;
 $dir = __DIR__ . '/groups';
 // Order matters: auth before rest; cache/async/net are independent of each other.
 $all = [
     'core', 'struct', 'array', 'date', 'query', 'sql', 'xml',
-    'io', 'media', 'cache', 'async', 'net', 'auth', 'crypto',
+    'io', 'media', 'cache', 'async', 'net', 'auth', 'crypto', 'pdf', 'spreadsheet',
     'ui', 'app', 'meta', 'rest',
 ];
 $want = $cfGroups === null ? $all : $cfGroups;

@@ -14,9 +14,28 @@ use include_dir::{include_dir, Dir, File};
 /// Full Cf runtime tree baked into the binary.
 pub static CF_RUNTIME: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/runtime/Cf");
 
-/// Load order for groups (dependencies first).
+/// Load order for groups (dependencies first). Keep in sync with `bootstrap.php` `$all`.
 pub const GROUP_ORDER: &[&str] = &[
-    "core", "struct", "array", "date", "query", "sql", "xml", "app", "meta", "rest",
+    "core",
+    "struct",
+    "array",
+    "date",
+    "query",
+    "sql",
+    "xml",
+    "io",
+    "media",
+    "cache",
+    "async",
+    "net",
+    "auth",
+    "crypto",
+    "pdf",
+    "spreadsheet",
+    "ui",
+    "app",
+    "meta",
+    "rest",
 ];
 
 /// How generated PHP obtains the Cf runtime.
@@ -66,7 +85,7 @@ pub fn inline_groups(groups: &[&str]) -> String {
     // Guard must live *inside* `namespace Cf { }` — PHP rejects `namespace` inside `if`.
     // Same `CF_RUNTIME_LOADED` flag as Shared bootstrap.php.
     let mut out = String::from(
-        "<?php\n// Cf runtime (embedded groups, inline mode) — load at most once per request\nnamespace Cf {\nif (!\\defined('CF_RUNTIME_LOADED')) {\n\\define('CF_RUNTIME_LOADED', 1);\n",
+        "<?php\n// Cf runtime (embedded groups, inline mode) — load at most once per request\nnamespace Cf {\nif (!\\defined('CF_RUNTIME_LOADED')) {\n\\define('CF_RUNTIME_LOADED', 1);\n// Optional Composer libs (dompdf, phpspreadsheet, …)\nforeach ([\\dirname(__DIR__) . '/vendor/autoload.php', __DIR__ . '/vendor/autoload.php', __DIR__ . '/Cf/vendor/autoload.php'] as $__cfAutoload) {\n    if (\\is_file($__cfAutoload)) { require_once $__cfAutoload; break; }\n}\nunset($__cfAutoload);\n",
     );
     for g in resolved {
         let Some(file) = group_file(g) else { continue };
@@ -109,16 +128,32 @@ fn strip_group_header(src: &str) -> String {
 }
 
 /// Write the embedded Cf tree into `output_dir/Cf/` (shared mode).
+///
+/// `composer.json` is **generated** from `composer.libs.json` (not copied from the
+/// embed), so optional Packagist deps stay a single catalog.
 pub fn materialize(output_dir: &Path) -> io::Result<()> {
     let dest = output_dir.join("Cf");
     std::fs::create_dir_all(dest.join("groups"))?;
     write_tree(&CF_RUNTIME, &dest)?;
+    // No composer.json when the catalog has zero enabled libraries.
+    if let Some(composer) = crate::composer_deps::generate_composer_json(
+        crate::composer_deps::ComposerJsonKind::RuntimeCf,
+    ) {
+        std::fs::write(dest.join("composer.json"), composer)?;
+    }
     Ok(())
 }
 
 fn write_tree(dir: &Dir<'_>, dest: &Path) -> io::Result<()> {
     for file in dir.files() {
         let rel = file.path();
+        // Skip hand-checked-in / stale composer.json and never ship vendor.
+        if rel.file_name().and_then(|n| n.to_str()) == Some("composer.json") {
+            continue;
+        }
+        if rel.components().any(|c| c.as_os_str() == "vendor") {
+            continue;
+        }
         let path = dest.join(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -126,6 +161,9 @@ fn write_tree(dir: &Dir<'_>, dest: &Path) -> io::Result<()> {
         std::fs::write(&path, file.contents())?;
     }
     for sub in dir.dirs() {
+        if sub.path().file_name().and_then(|n| n.to_str()) == Some("vendor") {
+            continue;
+        }
         write_tree(sub, dest)?;
     }
     Ok(())

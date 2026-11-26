@@ -377,6 +377,11 @@ final class Member
     {
         $m = \strtolower($method);
 
+        // SpreadsheetBook members (CF: sheet.addRows(...), sheet.formatCell(...), …)
+        if ($object instanceof SpreadsheetBook && \class_exists(__NAMESPACE__ . '\\Spreadsheet', false)) {
+            return Spreadsheet::memberCall($object, $m, $args);
+        }
+
         // CFC / plain object method or onMissingMethod proxy.
         if (\is_object($object)
             && !($object instanceof \ArrayObject)
