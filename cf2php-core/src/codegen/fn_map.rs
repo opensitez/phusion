@@ -315,9 +315,13 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "REVERSE" => format!("strrev({})", get(args, 0)),
         "REPEATSTRING" => format!("str_repeat({}, {})", get(args, 0), get(args, 1)),
         "STRIPCR" => format!("str_replace(\"\\r\", \"\", {})", get(args, 0)),
-        "HTMLEDITFORMAT" => format!("htmlspecialchars({})", get(args, 0)),
-        "HTMLCODEFORMAT" => format!("'<pre>' . htmlspecialchars({}) . '</pre>'", get(args, 0)),
-        "URLENCODEDFORMAT" | "URLENCODE" => format!("urlencode({})", get(args, 0)),
+        // ENT_COMPAT: escape & < > " but leave apostrophe alone (Adobe CF).
+        "HTMLEDITFORMAT" => format!("htmlspecialchars({}, ENT_COMPAT)", get(args, 0)),
+        "HTMLCODEFORMAT" => {
+            format!("'<pre>' . htmlspecialchars({}, ENT_COMPAT) . '</pre>'", get(args, 0))
+        }
+        // CF urlEncodedFormat uses %20 for spaces (RFC 3986), not '+'.
+        "URLENCODEDFORMAT" | "URLENCODE" => format!("rawurlencode({})", get(args, 0)),
         "ASC" => format!("ord({})", get(args, 0)),
         "CHR" => format!("\\Cf\\chr_cf({})", get(args, 0)),
         "COMPARE" => format!("strcmp({}, {})", get(args, 0), get(args, 1)),
@@ -373,7 +377,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("\\Cf\\file_read({})", get(args, 0))
             }
         }
-        "FILEREADBINARY" => format!("\\Cf\\file_read_binary({})", get(args, 0)),
+        "FILEREADBINARY" => format!("new \\Cf\\Binary(\\Cf\\file_read_binary({}))", get(args, 0)),
         "FILEEXISTS" => format!("\\Cf\\file_exists_cf({})", get(args, 0)),
         "FILEDELETE" => format!("\\Cf\\file_delete({})", get(args, 0)),
         "FILECOPY" => format!("\\Cf\\file_copy({}, {})", get(args, 0), get(args, 1)),
@@ -436,31 +440,17 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 ),
             }
         }
-        "BINARYENCODE" => {
-            let enc = get(args, 1).to_lowercase();
-            if enc.contains("hex") {
-                format!("bin2hex({})", get(args, 0))
-            } else {
-                format!("base64_encode({})", get(args, 0))
-            }
-        }
-        "BINARYDECODE" => {
-            let enc = get(args, 1).to_lowercase();
-            if enc.contains("hex") {
-                format!("hex2bin({})", get(args, 0))
-            } else {
-                format!("base64_decode({})", get(args, 0))
-            }
-        }
-        // CF binary values are byte strings in PHP.
-        "ISBINARY" => format!("is_string({})", get(args, 0)),
-        "CHARSETENCODE" => format!("{}", get(args, 0)),
-        "CHARSETDECODE" => format!("{}", get(args, 0)),
+        "BINARYENCODE" => format!("\\Cf\\binary_encode({}, {})", get(args, 0), get(args, 1)),
+        "BINARYDECODE" => format!("\\Cf\\binary_decode({}, {})", get(args, 0), get(args, 1)),
+        // CF binary values are \Cf\Binary objects wrapping raw bytes.
+        "ISBINARY" => format!("({} instanceof \\Cf\\Binary)", get(args, 0)),
+        "CHARSETENCODE" => format!("\\Cf\\charset_encode({}, {})", get(args, 0), get(args, 1)),
+        "CHARSETDECODE" => format!("\\Cf\\charset_decode({}, {})", get(args, 0), get(args, 1)),
         "DOLLARFORMAT" => format!("'$' . number_format({}, 2)", get(args, 0)),
         "DECIMALFORMAT" => format!("number_format({}, 2)", get(args, 0)),
         "FORMATBASEN" => format!("base_convert({}, 10, {})", get(args, 0), get(args, 1)),
         "INPUTBASEN" => format!("base_convert({}, {}, 10)", get(args, 0), get(args, 1)),
-        "JSFORMAT" | "JSSTRINGFORMAT" => format!("addslashes({})", get(args, 0)),
+        "JSFORMAT" | "JSSTRINGFORMAT" => format!("\\Cf\\js_string_format({})", get(args, 0)),
 
         // ─── Number Functions ─────────────────────────────────────────────────
         "ABS" => format!("abs({})", get(args, 0)),
@@ -1100,6 +1090,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "STRUCTDELETE" => format!("\\Cf\\struct_delete({0}, {1})", get(args, 0), get(args, 1)),
         "STRUCTFIND" => format!("\\Cf\\struct_find({0}, {1})", get(args, 0), get(args, 1)),
+        "STRUCTGET" => format!("\\Cf\\struct_get({})", get(args, 0)),
         "STRUCTKEYEXISTS" | "STRUCTHASKEY" => {
             format!("\\Cf\\struct_key_exists({0}, {1})", get(args, 0), get(args, 1))
         }
@@ -1291,7 +1282,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             format!("({} instanceof \\Cf\\Xml)", get(args, 0))
         }
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
-        "TOBINARY" => format!("base64_decode({})", get(args, 0)),
+        "TOBINARY" => format!("new \\Cf\\Binary(base64_decode({}))", get(args, 0)),
         "HASH" => format!("hash({}, {})", get(args, 1), get(args, 0)),
         "ENCRYPT" | "DECRYPT" => format!("/* {} stub — use openssl_encrypt/decrypt */ null", upper),
         "GENERATETOKEN" => "bin2hex(random_bytes(32))".to_string(),

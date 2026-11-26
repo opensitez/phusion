@@ -59,6 +59,10 @@ final class Access
     /** Read with a PHP 0-based list index (transpile-folded CF position). Throws on OOR. */
     public static function phpGet($collection, $phpIndex)
     {
+        // Struct / map: folded numeric indexes address string keys ("42"), not list slots.
+        if (!self::isList($collection)) {
+            return self::get($collection, ((int) $phpIndex) + 1);
+        }
         $k = (int) $phpIndex;
         $arr = Value::toArray($collection);
         if (!\array_key_exists($k, $arr)) {
@@ -308,7 +312,7 @@ function struct_clear(&$s) { if ($s instanceof \ArrayObject) { $s->exchangeArray
 function struct_append(&$dest, $src, $overwrite = true) { $src = as_array($src); $overwrite = to_bool($overwrite); $cs = struct_is_case_sensitive($dest); foreach ($src as $k => $v) { $found = null; if ($dest instanceof \ArrayObject || \is_array($dest)) { foreach ($dest as $dk => $_) { if ($cs) { if ((string)$dk === (string)$k) { $found = $dk; break; } } elseif ((\is_string($dk) && \is_string($k) && \strcasecmp($dk, $k) === 0) || (string)$dk === (string)$k) { $found = $dk; break; } } } if ($found !== null) { if ($overwrite) $dest[$found] = $v; } else { $dest[$k] = $v; } } return true; }
 function struct_key_exists($s, $k) { $k = (string)$k; $cs = struct_is_case_sensitive($s); foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) return true; } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) return true; } return false; }
 function struct_find($s, $k) { $k = (string)$k; $cs = struct_is_case_sensitive($s); foreach (as_array($s) as $sk => $sv) { if ($cs) { if ((string)$sk === $k) return $sv; } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) return $sv; } throw new ExpressionException('Cannot find ' . $k . ' key in struct'); }
-function struct_insert(&$s, $k, $v, $overwrite = true) { $k = (string)$k; $overwrite = to_bool($overwrite); $cs = struct_is_case_sensitive($s); $found = null; foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) { $found = $sk; break; } } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) { $found = $sk; break; } } if ($found !== null) { if (!$overwrite) return false; $s[$found] = $v; return true; } $s[$k] = $v; return true; }
+function struct_insert(&$s, $k, $v, $overwrite = false) { $k = (string)$k; $overwrite = to_bool($overwrite); $cs = struct_is_case_sensitive($s); $found = null; foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) { $found = $sk; break; } } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) { $found = $sk; break; } } if ($found !== null) { if (!$overwrite) { throw new ExpressionException('Cannot insert duplicate key into struct: ' . $k); } $s[$found] = $v; return true; } $s[$k] = $v; return true; }
 function struct_update(&$s, $k, $v) { $k = (string)$k; $cs = struct_is_case_sensitive($s); foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) { $s[$sk] = $v; return true; } } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) { $s[$sk] = $v; return true; } } throw new ExpressionException('Cannot find ' . $k . ' key in struct'); }
 function struct_copy($s) { $out = struct_new(struct_is_case_sensitive($s) ? 'casesensitive' : (($s instanceof Struct && !empty($s->ordered)) ? 'ordered' : null)); foreach (as_array($s) as $k => $v) { $out[$k] = $v; } return $out; }
 function duplicate($v) {
@@ -379,3 +383,46 @@ function get($a, $i) { return Access::get($a, $i); }
 function set(&$a, $i, $v) { Access::set($a, $i, $v); }
 function prop($o, $k) { return Access::property($o, (string)$k); }
 function prop_set(&$o, $k, $v) { Access::setProperty($o, (string)$k, $v); }
+
+/** structGet("a.b.c"): first segment resolved from the variables scope (then other scopes), rest walked case-insensitively. */
+function struct_get($path)
+{
+    $parts = \explode('.', (string)$path);
+    $first = (string)\array_shift($parts);
+    $found = false;
+    $cur = null;
+    $lookup = static function ($scope, string $key) use (&$found, &$cur): void {
+        if ($found || !(\is_array($scope) || $scope instanceof \ArrayObject)) return;
+        foreach ($scope as $k => $v) {
+            if ((string)$k === $key || (\is_string($k) && \strcasecmp($k, $key) === 0)) { $found = true; $cur = $v; return; }
+        }
+    };
+    $lookup($GLOBALS['variables'] ?? null, $first);
+    foreach (['request', 'session', 'application', 'server', 'url', 'form', 'cookie', 'client'] as $sc) {
+        if ($found) break;
+        $lookup($GLOBALS[$sc] ?? ($GLOBALS['variables'][$sc] ?? null), $first);
+    }
+    if (!$found) {
+        // `structGet("scope.key")` where scope is a named scope.
+        $sc = \strtolower($first);
+        if ($parts && \in_array($sc, ['variables', 'request', 'session', 'application', 'server', 'url', 'form', 'cookie', 'client'], true)) {
+            $scopeVal = $sc === 'variables' ? ($GLOBALS['variables'] ?? null) : ($GLOBALS[$sc] ?? ($GLOBALS['variables'][$sc] ?? null));
+            if ($scopeVal !== null) { $found = true; $cur = $scopeVal; }
+        }
+    }
+    if (!$found) {
+        throw new ExpressionException('Variable ' . $first . ' is undefined');
+    }
+    foreach ($parts as $seg) {
+        $hit = false;
+        if (\is_array($cur) || $cur instanceof \ArrayObject) {
+            foreach ($cur as $k => $v) {
+                if ((string)$k === $seg || (\is_string($k) && \strcasecmp($k, $seg) === 0)) { $cur = $v; $hit = true; break; }
+            }
+        }
+        if (!$hit) {
+            throw new ExpressionException('Cannot find ' . $seg . ' in path ' . $path);
+        }
+    }
+    return $cur;
+}

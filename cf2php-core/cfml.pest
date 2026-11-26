@@ -7,7 +7,8 @@
 WHITESPACE    = _{ " " | "\t" | "\r" | "\n" }
 // NOTE: `//` line comments are NOT global silent COMMENTs — Pest would skip them
 // inside `"//xpath"` string literals. They are explicit script_statement alternatives.
-line_comment  = { "//" ~ (!"\n" ~ ANY)* ~ ("\n" | EOI) }
+// Atomic so WHITESPACE cannot swallow the terminating newline mid-rule.
+line_comment  = @{ "//" ~ (!"\n" ~ ANY)* ~ ("\n" | EOI) }
 block_comment = _{ "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
 cf_comment    = _{ "<!---" ~ (!"--->" ~ ANY)* ~ "--->" }
 COMMENT       = _{ cf_comment | block_comment }
@@ -214,7 +215,10 @@ cf_output = { ^"<cfoutput" ~ attribute_list ~ ">" ~ interpolated_text ~ ^"</cfou
 cf_set_lhs = { scoped_name ~ ("[" ~ expression ~ "]" | "." ~ identifier)* }
 // Raw body so a closing `>` is not consumed as a compare operator (PEG greed).
 cf_set_body = @{ (string_literal_dq | string_literal_sq | (!(">" | "/>" | "</cfset>") ~ ANY))* }
-cf_set     = { ^"<cfset" ~ cf_set_body ~ (^"</cfset>" | "/>" | ">") }
+// Keyword boundary: `<cfset` must not match as a prefix of `<cfsetting`.
+cfsetting_kw = @{ ^"<cfsetting" ~ !(ASCII_ALPHANUMERIC | "_") }
+cfset_kw   = _{ !cfsetting_kw ~ ^"<cfset" }
+cf_set     = { cfset_kw ~ cf_set_body ~ (^"</cfset>" | "/>" | ">") }
 cf_param   = { ^"<cfparam" ~ attribute_list ~ (^"</cfparam>" | "/>" | ">") }
 
 // Tag expression bodies stop at `>` (use GT/LT words for comparisons in tags).
@@ -298,7 +302,8 @@ cf_mail_body = { (cf_mailparam | template_node)* }
 cf_mailparam = { ^"<cfmailparam" ~ attribute_list ~ ("/>" | ">") }
 
 // Output capture / suppression / page settings
-cf_savecontent = { ^"<cfsavecontent" ~ attribute_list ~ ">" ~ cf_body ~ ^"</cfsavecontent>" }
+// tag_open_gt keeps leading body whitespace (unlike bare `>` which WHITESPACE-skips).
+cf_savecontent = { ^"<cfsavecontent" ~ attribute_list ~ tag_open_gt ~ cf_body ~ ^"</cfsavecontent>" }
 cf_silent      = { ^"<cfsilent" ~ ">" ~ cf_body ~ ^"</cfsilent>" }
 cf_setting     = { ^"<cfsetting" ~ attribute_list ~ ("/>" | ">" | ^"</cfsetting>") }
 cf_exit        = { ^"<cfexit" ~ attribute_list ~ ("/>" | ">" | ^"</cfexit>") }

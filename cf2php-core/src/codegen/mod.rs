@@ -144,6 +144,9 @@ fn emit_cf_runtime_shared(w: &mut PhpWriter, opts: &Options) {
 fn emit_template_node(node: &TemplateNode, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector) {
     match node {
         TemplateNode::HtmlLiteral { text, loc } => {
+            if emit_ctx::suppress_literal_output() {
+                return;
+            }
             let escaped = text.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
             w.writeln(&format!("echo \"{}\";", escaped), Some(loc));
         }

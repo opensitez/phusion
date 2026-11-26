@@ -264,6 +264,15 @@ pub enum LoopKind {
     DoWhile {
         cond: Expression,
     },
+    /// General script `for (var = init; cond; var = step_value)` where the step/condition
+    /// cannot be expressed as an `Index` loop (e.g. `i *= 2`, `i > 0; i--`).
+    ScriptFor {
+        var: String,
+        init: Expression,
+        cond: Expression,
+        /// New value of `var` after each iteration (e.g. `i * 2`).
+        step_value: Expression,
+    },
 }
 
 // ─── Access Modifiers & Action Enums ─────────────────────────────────────────

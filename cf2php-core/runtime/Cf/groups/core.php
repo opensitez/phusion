@@ -58,6 +58,13 @@ final class Value
         if (\is_string($a) && \is_string($b)) {
             return \strcasecmp($a, $b) === 0;
         }
+        // CF coerces "true"/"false"/"yes"/"no" when compared to a boolean.
+        if (\is_bool($a) && \is_string($b)) {
+            return $a === self::toBool($b);
+        }
+        if (\is_bool($b) && \is_string($a)) {
+            return $b === self::toBool($a);
+        }
         return $a == $b;
     }
 
@@ -152,6 +159,9 @@ final class Value
     /** CF binary → PHP string of raw bytes (ArrayObject of bytes also accepted). */
     public static function asBinary($v)
     {
+        if ($v instanceof Binary) {
+            return $v;
+        }
         if (\is_string($v)) {
             return $v;
         }
@@ -200,6 +210,8 @@ if (!\class_exists(__NAMESPACE__ . '\\Exception', false)) {
         public $cfDetail;
         public $cfErrorCode;
         public $cfExtendedInfo;
+        /** Additional custom fields (e.g. cfthrow errorCode structs) surfaced by info(). */
+        public $cfExtra = [];
 
         public function __construct($type, $message = '', $detail = '', $errorCode = '', $extendedInfo = '')
         {
@@ -218,11 +230,39 @@ if (!\class_exists(__NAMESPACE__ . '\\Exception', false)) {
                 || \strncasecmp($t, $type . '.', \strlen($type) + 1) === 0;
         }
 
+        /** Build an Exception from a struct / array (case-insensitive standard keys; others kept as extras). */
+        public static function from($v): self
+        {
+            if ($v instanceof \Throwable) {
+                if ($v instanceof self) {
+                    return $v;
+                }
+                return new self(\get_class($v), $v->getMessage());
+            }
+            $data = Value::toArray($v);
+            if (!\is_array($data)) {
+                return new self('Application', (string) $v);
+            }
+            $std = ['type' => '', 'message' => '', 'detail' => '', 'errorcode' => '', 'extendedinfo' => ''];
+            $extra = [];
+            foreach ($data as $k => $val) {
+                $lk = \strtolower((string) $k);
+                if (\array_key_exists($lk, $std)) {
+                    $std[$lk] = \is_scalar($val) || $val === null ? (string) $val : $val;
+                } else {
+                    $extra[$k] = $val;
+                }
+            }
+            $e = new self($std['type'] !== '' ? $std['type'] : 'Application', $std['message'], $std['detail'], $std['errorcode'], $std['extendedinfo']);
+            $e->cfExtra = $extra;
+            return $e;
+        }
+
         /** Normalize any throwable to a CF-like catch struct. */
         public static function info(\Throwable $e): array
         {
             if ($e instanceof self) {
-                return [
+                return $e->cfExtra + [
                     'message' => $e->cfMessage,
                     'detail' => $e->cfDetail,
                     'type' => $e->cfType,
@@ -275,6 +315,94 @@ if (!\class_exists(__NAMESPACE__ . '\\MissingIncludeException', false)) {
             parent::__construct('MissingInclude', $m, $d);
         }
     }
+}
+
+/** CF binary value (raw byte string wrapper so isBinary / binary args can be told apart from text). */
+if (!\class_exists(__NAMESPACE__ . '\\Binary', false)) {
+    final class Binary implements \Stringable
+    {
+        public string $bytes;
+
+        public function __construct(string $bytes)
+        {
+            $this->bytes = $bytes;
+        }
+
+        public function __toString(): string
+        {
+            return $this->bytes;
+        }
+    }
+}
+
+function binary_decode($data, $encoding)
+{
+    $enc = \strtolower(\trim((string) $encoding));
+    $str = (string) $data;
+    if ($enc === 'hex') {
+        if ((\strlen($str) % 2) !== 0 || ($str !== '' && !\ctype_xdigit($str))) {
+            throw new ExpressionException('Input string is not a valid hexadecimal string');
+        }
+        return new Binary((string) \hex2bin($str));
+    }
+    if ($enc === 'base64') {
+        $out = \base64_decode($str, true);
+        if ($out === false) {
+            throw new ExpressionException('Input string is not a valid base-64 string');
+        }
+        return new Binary($out);
+    }
+    if ($enc === 'uu') {
+        $out = \convert_uudecode($str);
+        if ($out === false) {
+            throw new ExpressionException('Input string is not a valid UU-encoded string');
+        }
+        return new Binary($out);
+    }
+    throw new ExpressionException('Unsupported binary encoding: ' . $encoding);
+}
+
+function binary_encode($data, $encoding)
+{
+    $enc = \strtolower(\trim((string) $encoding));
+    $bytes = $data instanceof Binary ? $data->bytes : (string) $data;
+    if ($enc === 'hex') {
+        return \strtoupper(\bin2hex($bytes));
+    }
+    if ($enc === 'base64') {
+        return \base64_encode($bytes);
+    }
+    if ($enc === 'uu') {
+        return \convert_uuencode($bytes);
+    }
+    throw new ExpressionException('Unsupported binary encoding: ' . $encoding);
+}
+
+/** charsetEncode(binary, encoding): bytes in $encoding → text (UTF-8). */
+function charset_encode($bin, $encoding)
+{
+    $bytes = $bin instanceof Binary ? $bin->bytes : (string) $bin;
+    return \mb_convert_encoding($bytes, 'UTF-8', (string) $encoding);
+}
+
+/** charsetDecode(string, encoding): text → binary bytes in $encoding. */
+function charset_decode($str, $encoding)
+{
+    return new Binary(\mb_convert_encoding((string) $str, (string) $encoding, 'UTF-8'));
+}
+
+function js_string_format($s)
+{
+    return \strtr((string) $s, [
+        '\\' => '\\\\',
+        "'" => "\\'",
+        '"' => '\\"',
+        "\n" => '\\n',
+        "\r" => '\\r',
+        "\t" => '\\t',
+        "\f" => '\\f',
+        "\x08" => '\\b',
+    ]);
 }
 
 function list_items($list, $delims = ',')
@@ -831,8 +959,7 @@ function param_assert_type($value, string $type): void
             $ok = \function_exists(__NAMESPACE__.'\\is_date') && is_date($value);
             break;
         case 'binary':
-            // CF binary values are opaque byte strings in this runtime (toBinary → string).
-            $ok = \is_string($value);
+            $ok = $value instanceof Binary;
             break;
         case 'function':
             $ok = \is_callable($value);

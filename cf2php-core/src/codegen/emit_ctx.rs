@@ -8,6 +8,12 @@ thread_local! {
     static IN_CLASS: Cell<bool> = const { Cell::new(false) };
     static IN_FUNCTION: Cell<u32> = const { Cell::new(0) };
     static LOOP_TMP: Cell<u32> = const { Cell::new(0) };
+    /// Nesting depth of `<cfsetting enablecfoutputonly="true">` (lexical, compile-time).
+    static OUTPUT_ONLY: Cell<u32> = const { Cell::new(0) };
+    /// Nesting depth of `<cfoutput>` bodies currently being emitted.
+    static IN_CFOUTPUT: Cell<u32> = const { Cell::new(0) };
+    /// Stack of PHP throwable variable names for nested catch/rethrow (e.g. `$__cf_ex`).
+    static CATCH_THROWABLES: RefCell<Vec<String>> = RefCell::new(Vec::new());
     static CF_GROUPS: RefCell<BTreeSet<&'static str>> = RefCell::new(BTreeSet::new());
     static APP_ROOT: RefCell<Option<PathBuf>> = RefCell::new(None);
     static CURRENT_OUTPUT: RefCell<Option<PathBuf>> = RefCell::new(None);
@@ -69,8 +75,50 @@ pub fn next_loop_tmp(prefix: &str) -> String {
     })
 }
 
+/// cfsetting enablecfoutputonly=true/false → increment / decrement the nesting counter.
+pub fn output_only_set(enabled: bool) {
+    OUTPUT_ONLY.with(|c| {
+        if enabled {
+            c.set(c.get() + 1);
+        } else {
+            c.set(c.get().saturating_sub(1));
+        }
+    });
+}
+
+/// Run `f` while emitting a `<cfoutput>` body (literals always visible).
+pub fn with_cfoutput<R>(f: impl FnOnce() -> R) -> R {
+    IN_CFOUTPUT.with(|c| c.set(c.get() + 1));
+    let r = f();
+    IN_CFOUTPUT.with(|c| c.set(c.get().saturating_sub(1)));
+    r
+}
+
+/// True when template literals outside `<cfoutput>` must be suppressed.
+pub fn suppress_literal_output() -> bool {
+    OUTPUT_ONLY.with(|c| c.get() > 0) && IN_CFOUTPUT.with(|c| c.get() == 0)
+}
+
+/// Push a catch throwable PHP var for the duration of `f` (rethrow reads the top).
+pub fn with_catch_throwable<R>(php_var: &str, f: impl FnOnce() -> R) -> R {
+    CATCH_THROWABLES.with(|s| s.borrow_mut().push(php_var.to_string()));
+    let out = f();
+    CATCH_THROWABLES.with(|s| {
+        s.borrow_mut().pop();
+    });
+    out
+}
+
+/// Innermost catch throwable PHP variable (`$__cf_ex`), if any.
+pub fn current_catch_throwable() -> Option<String> {
+    CATCH_THROWABLES.with(|s| s.borrow().last().cloned())
+}
+
 /// Clear Cf group usage for the current generate() pass.
 pub fn cf_usage_reset() {
+    OUTPUT_ONLY.with(|c| c.set(0));
+    IN_CFOUTPUT.with(|c| c.set(0));
+    CATCH_THROWABLES.with(|s| s.borrow_mut().clear());
     CF_GROUPS.with(|g| g.borrow_mut().clear());
     UDFS.with(|u| u.borrow_mut().clear());
 }

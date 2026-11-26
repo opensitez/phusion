@@ -143,8 +143,62 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     emit_path_assignment(target, &v, w, file, diag, loc);
                 }
                 Expression::Subscript { base, index, .. } => {
-                    // `q.col[row] = v` via FieldAccess base.
-                    if let Expression::FieldAccess { object, field, .. } = base.as_ref() {
+                    // `variables[k] = v` must write the real page scope array (by reference),
+                    // not a copy via Access::set($GLOBALS['variables'], …).
+                    let variables_slot = match base.as_ref() {
+                        Expression::Variable {
+                            scope: None,
+                            name,
+                            path,
+                            ..
+                        } if path.is_empty() && name.eq_ignore_ascii_case("variables") => {
+                            Some("$GLOBALS['variables']".to_string())
+                        }
+                        Expression::Variable {
+                            scope: Some(s),
+                            name,
+                            path,
+                            ..
+                        } if path.is_empty()
+                            && s.eq_ignore_ascii_case("variables")
+                            && name.is_empty() =>
+                        {
+                            Some("$GLOBALS['variables']".to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(bag) = variables_slot {
+                        let i = expr_gen::emit_expr(index, file, diag);
+                        w.writeln(
+                            &format!("{} ??= [];", bag),
+                            Some(loc),
+                        );
+                        w.writeln(
+                            &format!(
+                                "{}[\\strtolower((string)({}))] = {};",
+                                bag, i, v
+                            ),
+                            None,
+                        );
+                        // Bare `$key` alias when the key is a literal identifier-like string.
+                        if let Expression::StringLiteral { value, .. } = index.as_ref() {
+                            let lower = value.to_lowercase();
+                            if lower
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                                && lower
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            {
+                                w.writeln(
+                                    &format!("${0} = &{1}['{0}'];", lower, bag),
+                                    None,
+                                );
+                            }
+                        }
+                    } else if let Expression::FieldAccess { object, field, .. } = base.as_ref() {
+                        // `q.col[row] = v` via FieldAccess base.
                         let obj = expr_gen::emit_expr(object, file, diag);
                         let row = if let Some(zero) = expr_gen::fold_cf_list_index(index) {
                             (zero + 1).to_string()
@@ -274,21 +328,23 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             max_rows,
             loc,
         } => {
-            if let Some(qn) = query {
-                emit_cf_output_query(
-                    qn,
-                    group.as_deref(),
-                    start_row.as_ref(),
-                    max_rows.as_ref(),
-                    body,
-                    w,
-                    file,
-                    diag,
-                    loc,
-                );
-            } else {
-                emit_template_nodes(body, w, file, diag, loc);
-            }
+            emit_ctx::with_cfoutput(|| {
+                if let Some(qn) = query {
+                    emit_cf_output_query(
+                        qn,
+                        group.as_deref(),
+                        start_row.as_ref(),
+                        max_rows.as_ref(),
+                        body,
+                        w,
+                        file,
+                        diag,
+                        loc,
+                    );
+                } else {
+                    emit_template_nodes(body, w, file, diag, loc);
+                }
+            });
         }
 
         Statement::If { condition, consequent, alternates, else_body, loc } => {
@@ -635,47 +691,53 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         Statement::Property { .. } => {}
 
         Statement::Try { body, catches, finally, loc } => {
-            // PHP can only take the first matching catch type; emit one Throwable
-            // catch and dispatch like CF (specifics in order, then `any`).
+            // Keep the raw Throwable in `$__cf_ex_*` so `rethrow` still works when the
+            // CF catch variable is also named `e` (info() would otherwise overwrite `$e`).
+            let ex_var = emit_ctx::next_loop_tmp("__cf_ex");
             w.writeln("try {", Some(loc));
             w.indent();
             for s in body {
                 emit_statement(s, w, file, diag);
             }
             w.dedent();
-            w.writeln("} catch (\\Throwable $e) {", None);
+            w.writeln(&format!("}} catch (\\Throwable ${}) {{", ex_var), None);
             w.indent();
             let (specifics, anys): (Vec<_>, Vec<_>) = catches
                 .iter()
                 .partition(|c| !c.cf_type.eq_ignore_ascii_case("any"));
             w.writeln("if (false) {", None);
-            for c in specifics.into_iter().chain(anys.into_iter()) {
-                let v = c.var_name.to_lowercase();
-                if c.cf_type.eq_ignore_ascii_case("any") {
-                    w.writeln("} elseif (true) {", None);
-                } else {
-                    let ty = c.cf_type.replace('\\', "\\\\").replace('\'', "\\'");
+            emit_ctx::with_catch_throwable(&format!("${}", ex_var), || {
+                for c in specifics.into_iter().chain(anys.into_iter()) {
+                    let v = c.var_name.to_lowercase();
+                    if c.cf_type.eq_ignore_ascii_case("any") {
+                        w.writeln("} elseif (true) {", None);
+                    } else {
+                        let ty = c.cf_type.replace('\\', "\\\\").replace('\'', "\\'");
+                        w.writeln(
+                            &format!(
+                                "}} elseif (\\Cf\\Exception::isType(${}, '{}')) {{",
+                                ex_var, ty
+                            ),
+                            None,
+                        );
+                    }
+                    w.indent();
                     w.writeln(
-                        &format!(
-                            "}} elseif (\\Cf\\Exception::isType($e, '{}')) {{",
-                            ty
-                        ),
+                        &format!("${} = \\Cf\\Exception::info(${});", v, ex_var),
                         None,
                     );
+                    if v != "cfcatch" {
+                        w.writeln(&format!("$cfcatch = ${};", v), None);
+                    }
+                    for s in &c.body {
+                        emit_statement(s, w, file, diag);
+                    }
+                    w.dedent();
                 }
-                w.indent();
-                w.writeln(&format!("${} = \\Cf\\Exception::info($e);", v), None);
-                if v != "cfcatch" {
-                    w.writeln(&format!("$cfcatch = ${};", v), None);
-                }
-                for s in &c.body {
-                    emit_statement(s, w, file, diag);
-                }
-                w.dedent();
-            }
+            });
             w.writeln("} else {", None);
             w.indent();
-            w.writeln("throw $e;", None);
+            w.writeln(&format!("throw ${};", ex_var), None);
             w.dedent();
             w.writeln("}", None);
             w.dedent();
@@ -698,6 +760,30 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             extended_info,
             loc,
         } => {
+            // Lone positional struct/object → Exception::from (preserves type/message/…).
+            let structish = matches!(
+                message,
+                Some(Expression::StructLiteral { .. })
+                    | Some(Expression::Variable { .. })
+                    | Some(Expression::FunctionCall { .. })
+                    | Some(Expression::New { .. })
+            ) && detail.is_none()
+                && error_code.is_none()
+                && extended_info.is_none()
+                && cf_type.eq_ignore_ascii_case("Application");
+            if structish {
+                if let Some(expr) = message {
+                    // String literals are messages, not exception structs.
+                    if !matches!(expr, Expression::StringLiteral { .. }) {
+                        let e = expr_gen::emit_expr(expr, file, diag);
+                        w.writeln(
+                            &format!("throw \\Cf\\Exception::from({});", e),
+                            Some(loc),
+                        );
+                        return;
+                    }
+                }
+            }
             let msg = message
                 .as_ref()
                 .map(|e| expr_gen::emit_expr(e, file, diag))
@@ -1221,8 +1307,25 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         Statement::SaveContent { variable, body, loc } => {
             w.writeln("ob_start();", Some(loc));
             emit_template_nodes(body, w, file, diag, loc);
-            let target = savecontent_target(variable, file, diag);
-            w.writeln(&format!("{} = ob_get_clean();", target), Some(loc));
+            // Capture into a temp, then assign through normal Set paths so
+            // `request.x` / `local.y` / dotted targets stay valid PHP.
+            w.writeln("$__cf_sc = ob_get_clean();", Some(loc));
+            let target_expr = savecontent_target_expr(variable, loc);
+            emit_statement(
+                &Statement::Set {
+                    target: target_expr,
+                    value: Expression::Variable {
+                        scope: None,
+                        name: "__cf_sc".to_string(),
+                        path: vec![],
+                        loc: loc.clone(),
+                    },
+                    loc: loc.clone(),
+                },
+                w,
+                file,
+                diag,
+            );
         }
 
         Statement::Silent { body, loc } => {
@@ -1232,8 +1335,8 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         }
 
         Statement::Rethrow { loc } => {
-            // Matches cfcatch.message → $e mapping in expr_gen.
-            w.writeln("throw $e;", Some(loc));
+            let raw = emit_ctx::current_catch_throwable().unwrap_or_else(|| "$e".to_string());
+            w.writeln(&format!("throw {};", raw), Some(loc));
         }
 
         Statement::Exit { method, loc } => {
@@ -1271,6 +1374,7 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             loc,
         } => {
             if let Some(v) = enable_cfoutput_only {
+                emit_ctx::output_only_set(*v);
                 w.writeln(
                     &format!("// cfsetting enablecfoutputonly={}", v),
                     Some(loc),
@@ -1596,6 +1700,9 @@ fn emit_template_nodes(nodes: &[TemplateNode], w: &mut PhpWriter, file: &str, di
     for node in nodes {
         match node {
             TemplateNode::HtmlLiteral { text, loc } => {
+                if emit_ctx::suppress_literal_output() {
+                    continue;
+                }
                 // Escape the string for PHP
                 let escaped = text.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
                 w.writeln(&format!("echo \"{}\";", escaped), Some(loc));
@@ -1603,7 +1710,8 @@ fn emit_template_nodes(nodes: &[TemplateNode], w: &mut PhpWriter, file: &str, di
             TemplateNode::CfTag { stmt, .. } => {
                 if let Statement::Expr { expr, loc } = stmt.as_ref() {
                     let e = expr_gen::emit_expr(expr, file, diag);
-                    w.writeln(&format!("echo {};", e), Some(loc));
+                    // CF renders booleans as "true"/"false"; bare PHP echo hides false.
+                    w.writeln(&format!("echo \\Cf\\Value::string({});", e), Some(loc));
                 } else {
                     emit_statement(stmt, w, file, diag);
                 }
@@ -1780,6 +1888,20 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
             let c = expr_gen::emit_expr(cond, file, diag);
             w.writeln(&format!("while (\\Cf\\Value::asBool({})) {{", c), Some(loc));
         }
+        LoopKind::ScriptFor { var, init, cond, step_value } => {
+            let i = expr_gen::emit_expr(init, file, diag);
+            let c = expr_gen::emit_expr(cond, file, diag);
+            let sv = expr_gen::emit_expr(step_value, file, diag);
+            let driver = loop_driver_var(var);
+            w.writeln(
+                &format!(
+                    "for (${0} = {1}; \\Cf\\Value::asBool({2}); ${0} = {3}) {{",
+                    driver, i, c, sv
+                ),
+                Some(loc),
+            );
+            emit_loop_var_bind(w, var, &driver);
+        }
         LoopKind::DoWhile { cond } => {
             let c = expr_gen::emit_expr(cond, file, diag);
             w.writeln("do {", Some(loc));
@@ -1800,14 +1922,52 @@ fn emit_loop(kind: &LoopKind, body: &[Statement], loc: &SourceLocation, w: &mut 
     w.writeln("}", None);
 }
 
-fn savecontent_target(
-    variable: &Expression,
-    file: &str,
-    diag: &mut DiagnosticCollector,
-) -> String {
+/// Build an lvalue Expression for `<cfsavecontent variable="…">`.
+fn savecontent_target_expr(variable: &Expression, loc: &SourceLocation) -> Expression {
     match variable {
         Expression::StringLiteral { value, .. } => {
-            format!("${}", value.to_lowercase())
+            let parts: Vec<&str> = value.split('.').filter(|p| !p.is_empty()).collect();
+            if parts.is_empty() {
+                return Expression::Variable {
+                    scope: None,
+                    name: "cfsavecontent".to_string(),
+                    path: vec![],
+                    loc: loc.clone(),
+                };
+            }
+            let scopes = [
+                "variables",
+                "local",
+                "request",
+                "session",
+                "application",
+                "cookie",
+                "client",
+                "cgi",
+                "form",
+                "url",
+                "arguments",
+                "this",
+                "attributes",
+            ];
+            let (scope, name_idx) = if parts.len() >= 2
+                && scopes.iter().any(|s| s.eq_ignore_ascii_case(parts[0]))
+            {
+                (Some(parts[0].to_string()), 1)
+            } else {
+                (None, 0)
+            };
+            let name = parts.get(name_idx).unwrap_or(&"cfsavecontent").to_string();
+            let path = parts[name_idx + 1..]
+                .iter()
+                .map(|p| PathSegment::Field(p.to_string()))
+                .collect();
+            Expression::Variable {
+                scope,
+                name,
+                path,
+                loc: loc.clone(),
+            }
         }
         Expression::Variable {
             scope: None,
@@ -1815,13 +1975,15 @@ fn savecontent_target(
             path,
             ..
         } if path.is_empty() => {
-            // variable="#targetName#" → write into the named var (CF names are case-insensitive).
-            format!("${{strtolower((string)${})}}", name.to_lowercase())
+            // variable="#targetName#" — dynamic name; fall back to bare local.
+            Expression::Variable {
+                scope: None,
+                name: name.clone(),
+                path: vec![],
+                loc: loc.clone(),
+            }
         }
-        other => {
-            let e = expr_gen::emit_expr(other, file, diag);
-            format!("${{strtolower((string){})}}", e)
-        }
+        other => other.clone(),
     }
 }
 

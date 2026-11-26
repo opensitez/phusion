@@ -499,6 +499,8 @@ fn lower_stmt_compound_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> S
             "-=" => BinaryOperator::Sub,
             "*=" => BinaryOperator::Mul,
             "/=" => BinaryOperator::Div,
+            "\\=" => BinaryOperator::IntDiv,
+            "%=" => BinaryOperator::Mod,
             "&=" => BinaryOperator::Concat,
             _ => BinaryOperator::Add,
         };
@@ -621,6 +623,34 @@ fn lower_stmt_for_index(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticColle
     let step_pair = children[3].clone();
     let body = lower_script_block(children[4].clone(), file, diag);
 
+    // Steps / conditions that don't fit Index semantics (`i *= 2`, `i > 0; i--`, …)
+    // lower to a general script `for`.
+    let cond_simple = matches!(
+        cond_expr,
+        Expression::BinaryOp { op: BinaryOperator::Lt | BinaryOperator::Lte, .. }
+    );
+    let bare_var = !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if bare_var {
+        let step_value = for_step_general(&step_pair, file, &var, &l);
+        if !cond_simple || step_value.is_some() {
+            let step_value = step_value.unwrap_or_else(|| {
+                // Simple step but non-`<`/`<=` condition: rebuild `var = var ± step`.
+                let step = parse_for_step(step_pair.clone(), file, &l);
+                Expression::BinaryOp {
+                    op: BinaryOperator::Add,
+                    lhs: Box::new(Expression::Variable { scope: None, name: var.clone(), path: vec![], loc: l.clone() }),
+                    rhs: Box::new(step),
+                    loc: l.clone(),
+                }
+            });
+            return Statement::Loop {
+                kind: LoopKind::ScriptFor { var, init: from, cond: cond_expr, step_value },
+                body,
+                loc: l,
+            };
+        }
+    }
+
     // Derive upper bound `to` from standard `i <= N` or `i < N` condition
     let to = match cond_expr {
         Expression::BinaryOp { op: BinaryOperator::Lte, rhs, .. } => *rhs,
@@ -646,6 +676,43 @@ fn lower_stmt_for_index(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticColle
         body,
         loc: l,
     }
+}
+
+/// For steps that can't be modelled as a numeric Index increment, return the
+/// new value of `var` (e.g. `i *= 2` → `i * 2`, `i = i - 1` → `i - 1`).
+fn for_step_general(pair: &Pair<Rule>, file: &str, var: &str, l: &SourceLocation) -> Option<Expression> {
+    let inner: Vec<_> = pair.clone().into_inner().collect();
+    if inner.iter().any(|p| p.as_rule() == Rule::inc_dec_op) {
+        return None;
+    }
+    let var_expr = || Expression::Variable { scope: None, name: var.to_string(), path: vec![], loc: l.clone() };
+    if let Some(op) = inner.iter().find(|p| p.as_rule() == Rule::compound_assign_op) {
+        let expr_p = inner.iter().find(|p| is_expr_rule(p.as_rule()))?;
+        let op = match op.as_str().trim() {
+            "+=" | "-=" => return None,
+            "*=" => BinaryOperator::Mul,
+            "/=" => BinaryOperator::Div,
+            "\\=" => BinaryOperator::IntDiv,
+            "%=" => BinaryOperator::Mod,
+            "&=" => BinaryOperator::Concat,
+            _ => return None,
+        };
+        return Some(Expression::BinaryOp {
+            op,
+            lhs: Box::new(var_expr()),
+            rhs: Box::new(lower_expr(expr_p.clone(), file)),
+            loc: l.clone(),
+        });
+    }
+    // `identifier = expression` form (first child is the identifier).
+    if inner.len() == 2 && inner[0].as_rule() == Rule::identifier && is_expr_rule(inner[1].as_rule()) {
+        let e = lower_expr(inner[1].clone(), file);
+        if let Expression::BinaryOp { op: BinaryOperator::Add, .. } = &e {
+            return None;
+        }
+        return Some(e);
+    }
+    None
 }
 
 fn parse_for_step(pair: Pair<Rule>, file: &str, l: &SourceLocation) -> Expression {

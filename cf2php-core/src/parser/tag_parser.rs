@@ -1736,11 +1736,10 @@ fn lower_cf_savecontent(
             loc: l.clone(),
         }
     });
-    let body = pair
-        .into_inner()
-        .find(|p| p.as_rule() == Rule::cf_body)
-        .map(|p| lower_body_as_template(p, file, diag))
-        .unwrap_or_default();
+    let body = match cf_body_pair(pair.clone()) {
+        Some(b) => lower_tag_body_with_ws(&pair, b, file, diag),
+        None => Vec::new(),
+    };
     Statement::SaveContent {
         variable,
         body,

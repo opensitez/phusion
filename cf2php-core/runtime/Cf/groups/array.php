@@ -5,6 +5,9 @@ namespace Cf;
 /** Length of CF array / binary (byte string). */
 function array_len($arr)
 {
+    if ($arr instanceof Binary) {
+        return \strlen($arr->bytes);
+    }
     if (\is_string($arr)) {
         return \strlen($arr);
     }

@@ -148,6 +148,11 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 LoopKind::Condition { cond } | LoopKind::DoWhile { cond } => {
                     v.visit_expression(cond)
                 }
+                LoopKind::ScriptFor { init, cond, step_value, .. } => {
+                    v.visit_expression(init);
+                    v.visit_expression(cond);
+                    v.visit_expression(step_value);
+                }
             }
             for s in body {
                 v.visit_statement(s);
