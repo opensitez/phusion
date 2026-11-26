@@ -1226,7 +1226,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             get(args, 0)
         ),
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
-        "ISBOOLEAN" => format!("is_bool({}) /* CF boolean stub */", get(args, 0)),
+        // ISBOOLEAN mapped below via is_boolean_cf
         "ISSIMPLEVALUE" => format!("(!is_array({}) && !is_object({}))", get(args, 0), get(args, 0)),
         "ISDEFINED" => {
             let arg = get(args, 0);
@@ -1306,13 +1306,13 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "HMAC" => {
             if args.len() > 2 {
                 format!(
-                    "hash_hmac({}, {}, {})",
-                    get(args, 2),
+                    "\\Cf\\Crypto::hmac({}, {}, {})",
                     get(args, 0),
-                    get(args, 1)
+                    get(args, 1),
+                    get(args, 2)
                 )
             } else {
-                format!("hash_hmac('sha256', {}, {})", get(args, 0), get(args, 1))
+                format!("\\Cf\\Crypto::hmac({}, {})", get(args, 0), get(args, 1))
             }
         }
 
@@ -1436,11 +1436,240 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
         "TOBINARY" => format!("new \\Cf\\Binary(base64_decode({}))", get(args, 0)),
         "HASH" => format!("hash({}, {})", get(args, 1), get(args, 0)),
-        "ENCRYPT" | "DECRYPT" => format!("/* {} stub — use openssl_encrypt/decrypt */ null", upper),
+        "ENCRYPT" => {
+            if args.len() > 3 {
+                format!(
+                    "\\Cf\\encrypt({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() > 2 {
+                format!(
+                    "\\Cf\\encrypt({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\encrypt({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "DECRYPT" => {
+            if args.len() > 3 {
+                format!(
+                    "\\Cf\\decrypt({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() > 2 {
+                format!(
+                    "\\Cf\\decrypt({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\decrypt({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "GENERATESECRETKEY" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\generate_secret_key({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else if args.is_empty() {
+                "\\Cf\\generate_secret_key()".to_string()
+            } else {
+                format!("\\Cf\\generate_secret_key({})", get(args, 0))
+            }
+        }
         "GENERATETOKEN" => "bin2hex(random_bytes(32))".to_string(),
         "SLEEP" => format!("usleep({} * 1000)", get(args, 0)),
         "GETMETRICDATA" => {
             format!("/* {} — no PHP equivalent */ []", upper)
+        }
+
+        // Dynamic / session / misc
+        "IIF" => format!(
+            "\\Cf\\iif({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SETVARIABLE" => format!("\\Cf\\set_variable({}, {})", get(args, 0), get(args, 1)),
+        "GETVARIABLE" => format!("\\Cf\\get_variable({})", get(args, 0)),
+        "SESSIONINVALIDATE" => "\\Cf\\session_invalidate()".to_string(),
+        "SESSIONROTATE" => "\\Cf\\session_rotate()".to_string(),
+        "TONUMERIC" => format!("\\Cf\\to_numeric({})", get(args, 0)),
+        "URLDECODE" => format!("rawurldecode(\\Cf\\Value::string({}))", get(args, 0)),
+        "ISBOOLEAN" => format!("\\Cf\\is_boolean_cf({})", get(args, 0)),
+
+        // Collections
+        "ARRAYFINDALL" => format!("\\Cf\\array_find_all({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYFINDALLNOCASE" => {
+            format!("\\Cf\\array_find_all_nocase({}, {})", get(args, 0), get(args, 1))
+        }
+        "ARRAYMERGE" => format!("\\Cf\\array_merge_cf({}, {})", get(args, 0), get(args, 1)),
+        "ARRAYMEDIAN" => format!("\\Cf\\array_median({})", get(args, 0)),
+        "ARRAYINDEXEXISTS" => {
+            format!("\\Cf\\array_index_exists({}, {})", get(args, 0), get(args, 1))
+        }
+        "ARRAYISDEFINED" => {
+            format!("\\Cf\\array_is_defined({}, {})", get(args, 0), get(args, 1))
+        }
+        "ARRAYTOSTRUCT" => format!("\\Cf\\array_to_struct({})", get(args, 0)),
+        "STRUCTSORT" => {
+            if args.len() > 3 {
+                format!(
+                    "\\Cf\\struct_sort({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() > 2 {
+                format!(
+                    "\\Cf\\struct_sort({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() > 1 {
+                format!("\\Cf\\struct_sort({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\struct_sort({})", get(args, 0))
+            }
+        }
+        "STRUCTTOSORTED" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\struct_to_sorted({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() > 1 {
+                format!("\\Cf\\struct_to_sorted({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\struct_to_sorted({})", get(args, 0))
+            }
+        }
+        "STRUCTEVERY" => format!("\\Cf\\struct_every({}, {})", get(args, 0), get(args, 1)),
+        "STRUCTSOME" => format!("\\Cf\\struct_some({}, {})", get(args, 0), get(args, 1)),
+        "STRUCTEQUALS" => format!("\\Cf\\struct_equals({}, {})", get(args, 0), get(args, 1)),
+        "QUERYGETROW" => {
+            if args.len() > 1 {
+                format!("\\Cf\\query_get_row({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\query_get_row({})", get(args, 0))
+            }
+        }
+        "QUERYEVERY" => format!("\\Cf\\query_every({}, {})", get(args, 0), get(args, 1)),
+        "QUERYSOME" => format!("\\Cf\\query_some({}, {})", get(args, 0), get(args, 1)),
+        "QUERYCOLUMNARRAY" => format!("\\Cf\\query_column_array({})", get(args, 0)),
+        "QUERYCURRENTROW" => format!("\\Cf\\query_current_row({})", get(args, 0)),
+        "LISTINSERTAT" => format!(
+            "\\Cf\\list_insert_at({}, {}, {}{})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            if args.len() > 3 {
+                format!(", {}", get(args, 3))
+            } else {
+                String::new()
+            }
+        ),
+        "GETTOKEN" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\get_token({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\get_token({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LJUSTIFY" => format!("\\Cf\\ljustify({}, {})", get(args, 0), get(args, 1)),
+        "RJUSTIFY" => format!("\\Cf\\rjustify({}, {})", get(args, 0), get(args, 1)),
+        "CJUSTIFY" => format!("\\Cf\\cjustify({}, {})", get(args, 0), get(args, 1)),
+        "REMOVECHARS" => format!(
+            "\\Cf\\remove_chars({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+
+        // Dates
+        "MONTHASSTRING" => format!("\\Cf\\month_as_string({})", get(args, 0)),
+        "DAYOFWEEKASSTRING" => format!("\\Cf\\day_of_week_as_string({})", get(args, 0)),
+        "ISLEAPYEAR" => format!("\\Cf\\is_leap_year({})", get(args, 0)),
+        "FIRSTDAYOFMONTH" => format!("\\Cf\\first_day_of_month({})", get(args, 0)),
+        "DAYSINYEAR" => format!("\\Cf\\days_in_year({})", get(args, 0)),
+        "GETHTTPTIMESTRING" => {
+            if args.is_empty() {
+                "\\Cf\\get_http_time_string()".to_string()
+            } else {
+                format!("\\Cf\\get_http_time_string({})", get(args, 0))
+            }
+        },
+
+        // XML / image
+        "XMLTRANSFORM" => format!("\\Cf\\xml_transform({}, {})", get(args, 0), get(args, 1)),
+        "IMAGEREAD" => format!("\\Cf\\image_read({})", get(args, 0)),
+        "IMAGEWRITE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\image_write({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\image_write({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "IMAGERESIZE" => {
+            if args.len() > 3 {
+                format!(
+                    "\\Cf\\image_resize({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() > 2 {
+                format!(
+                    "\\Cf\\image_resize({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\image_resize({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "IMAGEINFO" => format!("\\Cf\\image_info({})", get(args, 0)),
+        "IMAGEGETWIDTH" => format!("\\Cf\\image_get_width({})", get(args, 0)),
+        "IMAGEGETHEIGHT" => format!("\\Cf\\image_get_height({})", get(args, 0)),
+        "IMAGENEW" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\image_new({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\image_new({}, {})", get(args, 0), get(args, 1))
+            }
         }
 
         // Not found

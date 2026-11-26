@@ -537,3 +537,70 @@ final class Feed
         return $out;
     }
 }
+
+function image_read($source)
+{
+    return Image::run('read', ['source' => $source]);
+}
+
+function image_write($source, $destination, $format = '')
+{
+    $a = ['source' => $source, 'destination' => $destination];
+    if ($format !== '') {
+        $a['format'] = $format;
+    }
+    return Image::run('write', $a);
+}
+
+function image_resize($source, $width, $height = '', $destination = '')
+{
+    $a = ['source' => $source, 'width' => $width];
+    if ($height !== '' && $height !== null) {
+        $a['height'] = $height;
+    }
+    if ($destination !== '') {
+        $a['destination'] = $destination;
+    }
+    return Image::run('resize', $a);
+}
+
+function image_info($source): array
+{
+    return Image::run('info', ['source' => $source]);
+}
+
+function image_get_width($source): int
+{
+    $i = image_info($source);
+    return (int) ($i['width'] ?? 0);
+}
+
+function image_get_height($source): int
+{
+    $i = image_info($source);
+    return (int) ($i['height'] ?? 0);
+}
+
+function image_new($width, $height, $canvasColor = 'white')
+{
+    if (!\function_exists('imagecreatetruecolor')) {
+        throw new ExpressionException('imageNew requires the PHP GD extension');
+    }
+    $w = \max(1, (int) $width);
+    $h = \max(1, (int) $height);
+    $img = \imagecreatetruecolor($w, $h);
+    $color = \strtolower(\trim((string) $canvasColor));
+    $rgb = [255, 255, 255];
+    if (\preg_match('/^#?([0-9a-f]{6})$/i', $color, $m)) {
+        $rgb = [\hexdec(\substr($m[1], 0, 2)), \hexdec(\substr($m[1], 2, 2)), \hexdec(\substr($m[1], 4, 2))];
+    } elseif ($color === 'black') {
+        $rgb = [0, 0, 0];
+    }
+    $fill = \imagecolorallocate($img, $rgb[0], $rgb[1], $rgb[2]);
+    \imagefilledrectangle($img, 0, 0, $w, $h, $fill);
+    \ob_start();
+    \imagepng($img);
+    $bin = \ob_get_clean();
+    \imagedestroy($img);
+    return $bin === false ? '' : $bin;
+}

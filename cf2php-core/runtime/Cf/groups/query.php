@@ -142,6 +142,55 @@ function query_delete_column($q, $col) {
 function query_delete_row($q, $row) { $i = ((int)$row) - 1; $data = query_data_get($q); if ($i < 0 || $i >= \count($data)) throw new ExpressionException('queryDeleteRow row out of range'); \array_splice($data, $i, 1); query_data_set($q, $data); return true; }
 function query_clear($q) { query_data_set($q, []); return true; }
 function query_column_data($q, $col) { $col = query_colkey($q, $col); $out = []; foreach (query_data_get($q) as $row) { $out[] = $row[$col] ?? null; } return new \ArrayObject($out); }
+
+/** CF 1-based row as struct. */
+function query_get_row($q, $row = 1): Struct
+{
+    $i = ((int) $row) - 1;
+    $data = query_data_get($q);
+    if ($i < 0 || $i >= \count($data)) {
+        throw new ExpressionException('queryGetRow row out of range');
+    }
+    return new Struct($data[$i]);
+}
+
+function query_column_array($q): \ArrayObject
+{
+    return new \ArrayObject($q['columns'] ?? []);
+}
+
+function query_every($q, $cb): bool
+{
+    $rows = query_data_get($q);
+    if (!$rows) {
+        return false;
+    }
+    $i = 1;
+    foreach ($rows as $row) {
+        if (!to_bool($cb(new Struct($row), $i, $q))) {
+            return false;
+        }
+        $i++;
+    }
+    return true;
+}
+
+function query_some($q, $cb): bool
+{
+    $i = 1;
+    foreach (query_data_get($q) as $row) {
+        if (to_bool($cb(new Struct($row), $i, $q))) {
+            return true;
+        }
+        $i++;
+    }
+    return false;
+}
+
+function query_current_row($q): int
+{
+    return (int) ($q['currentrow'] ?? $q['currentRow'] ?? 1);
+}
 function query_cmp($a, $b, $type): int {
     $t = \strtolower((string)$type);
     if (query_type_is_numeric($t)) {

@@ -249,3 +249,24 @@ function xml_text_content(\DOMNode $node): string
 {
     return xml_text($node);
 }
+
+function xml_transform($xml, $xsl)
+{
+    if (!class_exists('XSLTProcessor')) {
+        throw new ExpressionException('xmlTransform requires the PHP XSL extension');
+    }
+    $doc = $xml instanceof \DOMDocument ? $xml : dom_load_xml($xml);
+    $style = new \DOMDocument();
+    if (is_string($xsl) && is_file($xsl)) {
+        $style->load($xsl);
+    } else {
+        $style->loadXML(is_string($xsl) ? $xsl : $xsl->saveXML());
+    }
+    $proc = new \XSLTProcessor();
+    $proc->importStylesheet($style);
+    $out = $proc->transformToXml($doc);
+    if ($out === false) {
+        throw new ExpressionException('xmlTransform failed');
+    }
+    return $out;
+}

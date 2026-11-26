@@ -307,6 +307,37 @@ if (!\class_exists(__NAMESPACE__ . '\\ExpressionException', false)) {
         }
     }
 }
+
+/**
+ * Shared case-insensitive attribute helpers for tag/runtime classes.
+ * Prefer this over per-group traits.
+ */
+if (!\trait_exists(__NAMESPACE__ . '\\Attrs', false)) {
+    trait Attrs
+    {
+        /** @param array<string|int,mixed> $attrs */
+        private static function atr(array $attrs, string $key, $default = null)
+        {
+            foreach ($attrs as $k => $v) {
+                if (\strcasecmp((string) $k, $key) === 0) {
+                    return $v;
+                }
+            }
+            return $default;
+        }
+
+        private static function truthy($v, bool $default = false): bool
+        {
+            if ($v === null || $v === '') {
+                return $default;
+            }
+            if (\is_bool($v)) {
+                return $v;
+            }
+            return \in_array(\strtolower(\trim((string) $v)), ['1', 'true', 'yes', 'on', 'y'], true);
+        }
+    }
+}
 if (!\class_exists(__NAMESPACE__ . '\\MissingIncludeException', false)) {
     class MissingIncludeException extends Exception
     {
@@ -2122,4 +2153,149 @@ function file_is_eof(FileStream $f): bool
         return true;
     }
     return \feof($f->handle);
+}
+
+function list_insert_at($list, $pos, $value, $delim = ',')
+{
+    $a = list_items($list, $delim);
+    $i = max(0, (int) $pos - 1);
+    array_splice($a, $i, 0, [(string) $value]);
+    return implode((string) $delim, $a);
+}
+
+function get_token($str, $index, $delims = ' ')
+{
+    $parts = preg_split('/[' . preg_quote((string) $delims, '/') . ']+/', (string) $str, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    $i = (int) $index - 1;
+    return $parts[$i] ?? '';
+}
+
+function ljustify($str, $length): string
+{
+    return str_pad(Value::string($str), (int) $length, ' ', STR_PAD_RIGHT);
+}
+
+function rjustify($str, $length): string
+{
+    return str_pad(Value::string($str), (int) $length, ' ', STR_PAD_LEFT);
+}
+
+function cjustify($str, $length): string
+{
+    return str_pad(Value::string($str), (int) $length, ' ', STR_PAD_BOTH);
+}
+
+function remove_chars($str, $start, $count): string
+{
+    $s = Value::string($str);
+    $start = max(1, (int) $start);
+    $count = max(0, (int) $count);
+    return substr($s, 0, $start - 1) . substr($s, $start - 1 + $count);
+}
+
+function iif($cond, $trueVal, $falseVal)
+{
+    return to_bool($cond) ? $trueVal : $falseVal;
+}
+
+function set_variable($name, $value)
+{
+    $name = trim((string) $name);
+    if ($name === '') {
+        throw new ExpressionException('setVariable: empty name');
+    }
+    if (!isset($GLOBALS['variables']) || !is_array($GLOBALS['variables'])) {
+        $GLOBALS['variables'] = [];
+    }
+    // dotted path: a.b.c
+    $parts = preg_split('/\./', $name) ?: [$name];
+    $cur =& $GLOBALS['variables'];
+    foreach ($parts as $i => $seg) {
+        if ($i === count($parts) - 1) {
+            $cur[$seg] = $value;
+            break;
+        }
+        if (!isset($cur[$seg]) || (!is_array($cur[$seg]) && !$cur[$seg] instanceof \ArrayAccess)) {
+            $cur[$seg] = [];
+        }
+        $cur =& $cur[$seg];
+    }
+    return $value;
+}
+
+function get_variable($name)
+{
+    $name = trim((string) $name);
+    $parts = preg_split('/\./', $name) ?: [$name];
+    $cur = $GLOBALS['variables'] ?? [];
+    foreach ($parts as $seg) {
+        if (is_array($cur) || $cur instanceof \ArrayAccess) {
+            $found = false;
+            foreach ($cur as $k => $v) {
+                if ((string) $k === $seg || (is_string($k) && strcasecmp($k, $seg) === 0)) {
+                    $cur = $v;
+                    $found = true;
+                    break;
+                }
+            }
+            if (!$found) {
+                throw new ExpressionException('Variable ' . $name . ' is undefined');
+            }
+        } else {
+            throw new ExpressionException('Variable ' . $name . ' is undefined');
+        }
+    }
+    return $cur;
+}
+
+function session_invalidate(): bool
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        @session_start();
+    }
+    $_SESSION = [];
+    if (ini_get('session.use_cookies')) {
+        $p = session_get_cookie_params();
+        setcookie(session_name(), '', [
+            'expires' => time() - 42000,
+            'path' => $p['path'],
+            'domain' => $p['domain'],
+            'secure' => (bool) $p['secure'],
+            'httponly' => (bool) $p['httponly'],
+            'samesite' => $p['samesite'] ?? 'Lax',
+        ]);
+    }
+    return session_destroy();
+}
+
+function session_rotate(): bool
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        @session_start();
+    }
+    return session_regenerate_id(true);
+}
+
+function to_numeric($v)
+{
+    if (is_numeric($v)) {
+        return $v + 0;
+    }
+    $s = trim(Value::string($v));
+    if ($s !== '' && is_numeric($s)) {
+        return $s + 0;
+    }
+    return 0;
+}
+
+function is_boolean_cf($v): bool
+{
+    if (is_bool($v)) {
+        return true;
+    }
+    if (is_numeric($v)) {
+        return true;
+    }
+    $s = strtolower(trim(Value::string($v)));
+    return in_array($s, ['true', 'false', 'yes', 'no', 'y', 'n', '1', '0'], true);
 }

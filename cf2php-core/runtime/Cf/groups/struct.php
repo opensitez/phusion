@@ -788,3 +788,84 @@ function struct_get($path)
     }
     return $cur;
 }
+
+/**
+ * Sort struct by key or value. Returns array of keys in sorted order (CF structSort).
+ */
+function struct_sort($s, $sortType = 'text', $sortOrder = 'asc', $path = null)
+{
+    $data = as_array($s);
+    $type = \strtolower((string) $sortType);
+    $desc = \strtolower((string) $sortOrder) === 'desc';
+    $keys = \array_keys($data);
+    \usort($keys, static function ($a, $b) use ($data, $type, $path) {
+        $va = $path ? (as_array($data[$a] ?? [])[(string) $path] ?? null) : $a;
+        $vb = $path ? (as_array($data[$b] ?? [])[(string) $path] ?? null) : $b;
+        if ($type === 'numeric') {
+            return ((float) $va) <=> ((float) $vb);
+        }
+        return \strcasecmp((string) $va, (string) $vb);
+    });
+    if ($desc) {
+        $keys = \array_reverse($keys);
+    }
+    return new \ArrayObject($keys);
+}
+
+function struct_to_sorted($s, $sortType = 'text', $sortOrder = 'asc', $path = null): Struct
+{
+    $out = new Struct();
+    foreach (struct_sort($s, $sortType, $sortOrder, $path) as $k) {
+        $out[$k] = as_array($s)[$k] ?? null;
+    }
+    return $out;
+}
+
+function struct_every($s, $cb): bool
+{
+    $data = as_array($s);
+    if (!$data) {
+        return false;
+    }
+    foreach ($data as $k => $v) {
+        if (!to_bool($cb($v, $k, $s))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function struct_some($s, $cb): bool
+{
+    foreach (as_array($s) as $k => $v) {
+        if (to_bool($cb($v, $k, $s))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function struct_equals($a, $b): bool
+{
+    $aa = as_array($a);
+    $bb = as_array($b);
+    if (\count($aa) !== \count($bb)) {
+        return false;
+    }
+    foreach ($aa as $k => $v) {
+        $found = false;
+        foreach ($bb as $bk => $bv) {
+            if (\is_string($k) && \is_string($bk) ? \strcasecmp($k, $bk) === 0 : (string) $k === (string) $bk) {
+                $found = true;
+                if ($v != $bv) {
+                    return false;
+                }
+                break;
+            }
+        }
+        if (!$found) {
+            return false;
+        }
+    }
+    return true;
+}

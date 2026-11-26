@@ -55,3 +55,75 @@ function array_reduce($arr, $cb, $init = null) { $data = \array_values(as_array(
 function array_every($arr, $cb) { $data = as_array($arr); if (!$data) return false; $n = cb_arity($cb); $i = 1; foreach ($data as $v) { $ok = ($n >= 3) ? $cb($v, $i, $arr) : (($n === 2) ? $cb($v, $i) : $cb($v)); if (!to_bool($ok)) return false; $i++; } return true; }
 function array_some($arr, $cb) { $data = as_array($arr); if (!$data) return false; $n = cb_arity($cb); $i = 1; foreach ($data as $v) { $ok = ($n >= 3) ? $cb($v, $i, $arr) : (($n === 2) ? $cb($v, $i) : $cb($v)); if (to_bool($ok)) return true; $i++; } return false; }
 function array_contains_nocase($arr, $val) { foreach ($arr as $v) { if (\strcasecmp((string)$v, (string)$val) === 0) return true; } return false; }
+
+/** CF 1-based positions of all matches. */
+function array_find_all($arr, $val, bool $nocase = false): \ArrayObject
+{
+    $out = [];
+    $i = 1;
+    foreach (as_array($arr) as $v) {
+        $ok = $nocase ? (\strcasecmp((string) $v, (string) $val) === 0) : ($v == $val);
+        if ($ok) {
+            $out[] = $i;
+        }
+        $i++;
+    }
+    return new \ArrayObject($out);
+}
+
+function array_find_all_nocase($arr, $val): \ArrayObject
+{
+    return array_find_all($arr, $val, true);
+}
+
+function array_merge_cf($a, $b): \ArrayObject
+{
+    return new \ArrayObject(\array_merge(\array_values(as_array($a)), \array_values(as_array($b))));
+}
+
+function array_median($arr)
+{
+    $nums = [];
+    foreach (as_array($arr) as $v) {
+        if (\is_numeric($v)) {
+            $nums[] = (float) $v;
+        }
+    }
+    $n = \count($nums);
+    if ($n === 0) {
+        return 0;
+    }
+    \sort($nums, \SORT_NUMERIC);
+    $mid = intdiv($n, 2);
+    return $n % 2 ? $nums[$mid] : (($nums[$mid - 1] + $nums[$mid]) / 2);
+}
+
+function array_index_exists($arr, $index): bool
+{
+    $i = (int) $index;
+    if ($i < 1) {
+        return false;
+    }
+    return $i <= \count(as_array($arr));
+}
+
+function array_is_defined($arr, $index): bool
+{
+    if (!array_index_exists($arr, $index)) {
+        return false;
+    }
+    $data = \array_values(as_array($arr));
+    $v = $data[(int) $index - 1] ?? null;
+    return $v !== null;
+}
+
+function array_to_struct($arr): Struct
+{
+    $s = new Struct();
+    $i = 1;
+    foreach (as_array($arr) as $v) {
+        $s[(string) $i] = $v;
+        $i++;
+    }
+    return $s;
+}

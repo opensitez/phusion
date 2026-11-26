@@ -1740,5 +1740,110 @@ function normalize_app_dsn($cfg)
     return \is_array($cfg) ? $cfg : [];
 }
 
+
+final class ErrorPage
+{
+    use Attrs;
+
+    private static bool $exceptionHooked = false;
+    private static bool $requestHooked = false;
+
+    /** @param array<string,mixed> $attrs type=exception|request|validation, template, mailto, exception */
+    public static function run(array $attrs): void
+    {
+        $type = \strtolower((string) self::atr($attrs, 'type', 'exception'));
+        if (!\in_array($type, ['exception', 'request', 'validation'], true)) {
+            throw new ExpressionException('cferror: invalid type ' . $type);
+        }
+        $tpl = (string) self::atr($attrs, 'template', '');
+        if ($tpl === '') {
+            throw new ExpressionException('cferror: template required');
+        }
+        $GLOBALS['cf_error_pages'][$type] = [
+            'template' => $tpl,
+            'mailto' => (string) self::atr($attrs, 'mailto', ''),
+            'exception' => (string) self::atr($attrs, 'exception', 'any'),
+        ];
+        if ($type === 'exception' && !self::$exceptionHooked) {
+            self::$exceptionHooked = true;
+            \set_exception_handler(static function (\Throwable $e): void {
+                if (!self::render('exception', $e)) {
+                    \fwrite(PHP_SAPI === 'cli' ? STDERR : \fopen('php://output', 'w'), $e->getMessage() . "\n");
+                }
+            });
+        }
+        if ($type === 'request' && !self::$requestHooked) {
+            self::$requestHooked = true;
+            \set_error_handler(static function (int $no, string $msg, string $file, int $line): bool {
+                if (!(\error_reporting() & $no) || !\in_array($no, [E_USER_ERROR, E_RECOVERABLE_ERROR], true)) {
+                    return false;
+                }
+                self::render('request', new \ErrorException($msg, 0, $no, $file, $line));
+                exit(1);
+            });
+            \register_shutdown_function(static function (): void {
+                $e = \error_get_last();
+                if ($e && \in_array($e['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
+                    self::render('request', new \ErrorException($e['message'], 0, $e['type'], $e['file'], $e['line']));
+                }
+            });
+        }
+    }
+
+    /** Render the validation template for a list of messages. @param string[] $messages */
+    public static function validation(array $messages): bool
+    {
+        return self::render('validation', new \InvalidArgumentException(\implode('; ', $messages)), \implode("\n", $messages));
+    }
+
+    /** Include the registered template for $type with an `$error` struct. Returns false if none usable. */
+    public static function render(string $type, \Throwable $e, string $detail = ''): bool
+    {
+        $cfg = $GLOBALS['cf_error_pages'][$type] ?? null;
+        $file = $cfg ? self::resolve($cfg['template']) : null;
+        if ($file === null) {
+            return false;
+        }
+        $isCf = $e instanceof Exception;
+        $error = new \ArrayObject([
+            'message' => $isCf ? $e->cfMessage : $e->getMessage(),
+            'type' => $isCf ? $e->cfType : \get_class($e),
+            'detail' => $detail !== '' ? $detail : ($isCf ? (string) $e->cfDetail : ''),
+            'template' => $_SERVER['SCRIPT_NAME'] ?? '',
+            'browser' => $_SERVER['HTTP_USER_AGENT'] ?? '',
+            'mailto' => $cfg['mailto'],
+            'datetime' => \date('Y-m-d H:i:s'),
+            'stacktrace' => $e->getTraceAsString(),
+            'file' => $e->getFile(),
+            'line' => $e->getLine(),
+        ], \ArrayObject::ARRAY_AS_PROPS);
+        while (\ob_get_level() > 0) {
+            @\ob_end_clean();
+        }
+        if (PHP_SAPI !== 'cli' && !\headers_sent()) {
+            \http_response_code($type === 'validation' ? 400 : 500);
+        }
+        (static function (string $__file, \ArrayObject $error): void {
+            include $__file;
+        })($file, $error);
+        return true;
+    }
+
+    private static function resolve(string $tpl): ?string
+    {
+        $bases = ['', (string) \getcwd() . '/', \rtrim((string) ($_SERVER['DOCUMENT_ROOT'] ?? ''), '/') . '/'];
+        if (isset($_SERVER['SCRIPT_FILENAME'])) {
+            $bases[] = \dirname((string) $_SERVER['SCRIPT_FILENAME']) . '/';
+        }
+        foreach ($bases as $b) {
+            if (\is_file($b . $tpl)) {
+                return $b . $tpl;
+            }
+        }
+        return null;
+    }
+}
+
+
 // Register App\ autoload as soon as the app group loads (supports idiomatic `new \App\…`).
 ensure_component_autoload();

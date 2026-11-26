@@ -1,44 +1,9 @@
 <?php
 /**
  * Cf runtime group: rest — thin dispatcher over config/routes.php.
+ * Roles checks live in auth.php (`is_user_in_role` / `user_has_roles`).
  */
 namespace Cf;
-
-/** Session-backed roles bag for roles= checks (stub until cflogin). */
-function is_user_in_role($role): bool
-{
-    if (\session_status() !== \PHP_SESSION_ACTIVE) {
-        @\session_start();
-    }
-    $roles = $_SESSION['cf_roles'] ?? $_SESSION['roles'] ?? [];
-    if (\is_string($roles)) {
-        $roles = \preg_split('/\s*,\s*/', $roles, -1, PREG_SPLIT_NO_EMPTY) ?: [];
-    }
-    if (!\is_array($roles)) {
-        return false;
-    }
-    $want = \strtolower(\trim((string) $role));
-    foreach ($roles as $r) {
-        if (\strtolower(\trim((string) $r)) === $want) {
-            return true;
-        }
-    }
-    return false;
-}
-
-function user_has_roles($rolesCsv): bool
-{
-    $rolesCsv = \trim((string) $rolesCsv);
-    if ($rolesCsv === '') {
-        return true;
-    }
-    foreach (\preg_split('/\s*,\s*/', $rolesCsv, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $r) {
-        if (!is_user_in_role($r)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 /**
  * Lightweight REST router: loads config/routes.php and dispatches.

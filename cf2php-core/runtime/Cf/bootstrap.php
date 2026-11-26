@@ -12,7 +12,12 @@ if (\defined('CF_RUNTIME_LOADED')) {
 
 $cfGroups = $GLOBALS['cf_runtime_groups'] ?? $GLOBALS['__cf_runtime_groups'] ?? null;
 $dir = __DIR__ . '/groups';
-$all = ['core','struct','array','date','query','sql','xml','io','media','net','ui','app','meta','rest'];
+// Order matters: auth before rest; cache/async/net are independent of each other.
+$all = [
+    'core', 'struct', 'array', 'date', 'query', 'sql', 'xml',
+    'io', 'media', 'cache', 'async', 'net', 'auth', 'crypto',
+    'ui', 'app', 'meta', 'rest',
+];
 $want = $cfGroups === null ? $all : $cfGroups;
 foreach ($all as $g) {
     if (!\in_array($g, $want, true)) {

@@ -822,3 +822,48 @@ function create_object($type, $name = null, ...$ctor)
     }
     return $ctor ? new $class(...$ctor) : new $class();
 }
+
+function month_as_string($month, $locale = null): string
+{
+    $m = (int) $month;
+    if ($m < 1 || $m > 12) {
+        $m = (int) date_part('m', $month);
+    }
+    $names = [1=>'January',2=>'February',3=>'March',4=>'April',5=>'May',6=>'June',7=>'July',8=>'August',9=>'September',10=>'October',11=>'November',12=>'December'];
+    return $names[$m] ?? '';
+}
+
+function day_of_week_as_string($day, $locale = null): string
+{
+    $d = (int) $day;
+    if ($d < 1 || $d > 7) {
+        $d = (int) date_part('w', $day);
+    }
+    $names = [1=>'Sunday',2=>'Monday',3=>'Tuesday',4=>'Wednesday',5=>'Thursday',6=>'Friday',7=>'Saturday'];
+    return $names[$d] ?? '';
+}
+
+function is_leap_year($year): bool
+{
+    $y = (int) (\is_object($year) ? date_part('yyyy', $year) : $year);
+    return ($y % 4 === 0 && $y % 100 !== 0) || ($y % 400 === 0);
+}
+
+function first_day_of_month($date): int
+{
+    return (int) dt($date)->format('w') + 1; // CF 1=Sunday
+}
+
+function days_in_year($date): int
+{
+    $y = (int) date_part('yyyy', $date);
+    return is_leap_year($y) ? 366 : 365;
+}
+
+function get_http_time_string($date = null): string
+{
+    $d = $date === null ? new \DateTime('now', new \DateTimeZone('UTC')) : dt($date);
+    $d = clone $d;
+    $d->setTimezone(new \DateTimeZone('UTC'));
+    return $d->format('D, d M Y H:i:s') . ' GMT';
+}
