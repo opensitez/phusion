@@ -29,7 +29,7 @@ $dir = __DIR__ . '/groups';
 // Order matters: auth before rest; cache/async/net are independent of each other.
 $all = [
     'core', 'struct', 'array', 'date', 'query', 'sql', 'xml',
-    'io', 'media', 'cache', 'async', 'net', 'auth', 'crypto', 'pdf', 'spreadsheet',
+    'io', 'media', 'cache', 'async', 'net', 'auth', 'crypto', 'pdf', 'spreadsheet', 'report',
     'ui', 'app', 'meta', 'rest',
 ];
 $want = $cfGroups === null ? $all : $cfGroups;

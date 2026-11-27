@@ -16,6 +16,14 @@
       "group": "spreadsheet",
       "description": "cfspreadsheet + Spreadsheet* builtins",
       "enabled": true
+    },
+    {
+      "id": "word",
+      "package": "phpoffice/phpword",
+      "version": "^1.3",
+      "group": "report",
+      "description": "cfreport format=rtf|docx (PHPWord)",
+      "enabled": true
     }
   ]
 }

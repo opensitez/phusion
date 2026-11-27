@@ -3,6 +3,9 @@
  * Cf runtime group: pdf
  * HTML → PDF via Composer `dompdf/dompdf` (cfhtmltopdf / cfdocument / cfpdf write).
  *
+ * Migration-friendly: `<cfdocument format="rtf|docx|html">` is accepted and routed
+ * through `\Cf\Report` / PHPWord (Adobe only allowed PDF|FlashPaper on cfdocument).
+ *
  * Requires: composer require dompdf/dompdf
  *   (Cf/composer.json or app-root composer.json — see bootstrap autoload)
  *
@@ -93,7 +96,6 @@ final class Pdf
      */
     public static function writeHtml(string $html, array $attrs = [])
     {
-        self::requireDompdf();
         if ($html === '' && ($src = self::atr($attrs, 'source')) !== null && $src !== '') {
             $path = (string) $src;
             if (\is_file($path)) {
@@ -105,6 +107,26 @@ final class Pdf
         if ($html === '') {
             throw new ExpressionException('cfpdf: empty HTML source');
         }
+
+        // Non-PDF formats on cfdocument (transpile / migration): delegate.
+        $fmt = \strtolower(\trim((string) self::atr($attrs, 'format', 'pdf')));
+        $fmt = match ($fmt) {
+            'flashpaper', 'pdf', '' => 'pdf',
+            'htm', 'html' => 'html',
+            'rtf' => 'rtf',
+            'docx', 'doc', 'word' => 'docx',
+            default => $fmt,
+        };
+        if ($fmt !== 'pdf') {
+            if (!\class_exists(__NAMESPACE__ . '\\Report', false)) {
+                throw new ExpressionException(
+                    'cfdocument format=' . $fmt . ' requires the report runtime group'
+                );
+            }
+            return Report::fromHtml($html, \array_merge($attrs, ['format' => $fmt]));
+        }
+
+        self::requireDompdf();
 
         $html = self::injectPageCss($html, $attrs);
         $html = self::injectWatermarkMarkup($html, $attrs);

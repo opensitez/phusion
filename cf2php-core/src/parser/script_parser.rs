@@ -760,6 +760,14 @@ fn lower_stmt_script_tag(
                 loc: l,
             }
         }
+        "report" => Statement::Service {
+            class: "Report".into(),
+            action: "run".into(),
+            result: get_attr(&attrs, "name"),
+            attrs: attrs_to_service_pairs(attrs, &l),
+            body: vec![],
+            loc: l,
+        },
         "mail" => Statement::Mail {
             to: get_attr_expr(&attrs, "to").unwrap_or(Expression::StringLiteral {
                 value: String::new(),

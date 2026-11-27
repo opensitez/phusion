@@ -815,10 +815,16 @@ pub enum Statement {
         httponly: bool,
         loc: SourceLocation,
     },
+    /// `<cfcontent type= … file= … reset= … deletefile= … filename=/variable=>`
     Content {
         content_type: Option<Expression>,
         reset: bool,
         file: Option<Expression>,
+        delete_file: bool,
+        /// Download name for Content-Disposition (migration-friendly; also Lucee-ish).
+        filename: Option<Expression>,
+        /// Serve string contents instead of a file (common with RTF templates).
+        variable: Option<Expression>,
         loc: SourceLocation,
     },
     Log {

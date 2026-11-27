@@ -1375,15 +1375,54 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             ), Some(loc));
         }
 
-        Statement::Content { content_type, file: content_file, loc, .. } => {
+        Statement::Content {
+            content_type,
+            reset,
+            file: content_file,
+            delete_file,
+            filename,
+            variable,
+            loc,
+            ..
+        } => {
+            let mut parts: Vec<String> = Vec::new();
             if let Some(ct) = content_type {
-                let ctv = expr_gen::emit_expr(ct, file, diag);
-                w.writeln(&format!("header('Content-Type: ' . {});", ctv), Some(loc));
+                parts.push(format!(
+                    "'type' => {}",
+                    expr_gen::emit_expr(ct, file, diag)
+                ));
             }
+            parts.push(format!("'reset' => {}", if *reset { "true" } else { "false" }));
+            parts.push(format!(
+                "'deletefile' => {}",
+                if *delete_file { "true" } else { "false" }
+            ));
             if let Some(cf) = content_file {
-                let cfv = expr_gen::emit_expr(cf, file, diag);
-                w.writeln(&format!("readfile({});", cfv), None);
+                parts.push(format!(
+                    "'file' => {}",
+                    expr_gen::emit_expr(cf, file, diag)
+                ));
             }
+            if let Some(fnm) = filename {
+                parts.push(format!(
+                    "'filename' => {}",
+                    expr_gen::emit_expr(fnm, file, diag)
+                ));
+            }
+            if let Some(var) = variable {
+                // CF: variable="rtfBody" is a variable *name* when a string literal.
+                let var_php = match var {
+                    Expression::StringLiteral { value, .. } => {
+                        format!("${}", value.to_lowercase())
+                    }
+                    other => expr_gen::emit_expr(other, file, diag),
+                };
+                parts.push(format!("'variable' => {}", var_php));
+            }
+            w.writeln(
+                &format!("\\Cf\\Content::run([{}]);", parts.join(", ")),
+                Some(loc),
+            );
         }
 
         Statement::Expr { expr, loc } => {
@@ -2950,6 +2989,51 @@ fn emit_cf_service(
         }
         "Pop" | "Imap" => {
             let call = format!("\\Cf\\{}::run('{}', {})", cls, act, attrs_php);
+            if let Some(v) = result_var {
+                w.writeln(&format!("${} = {};", v, call), Some(loc));
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
+        "Report" => {
+            // CF: query="qName" is a variable reference, not a string.
+            let query_lit = attrs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("query"))
+                .and_then(|(_, e)| match e {
+                    Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+                    _ => None,
+                });
+            let report_attrs = if let Some(qname) = query_lit {
+                let rewritten: Vec<(String, Expression)> = attrs
+                    .iter()
+                    .map(|(k, v)| {
+                        if k.eq_ignore_ascii_case("query")
+                            && matches!(v, Expression::StringLiteral { .. })
+                        {
+                            (
+                                k.clone(),
+                                Expression::Variable {
+                                    scope: None,
+                                    name: qname.clone(),
+                                    path: vec![],
+                                    loc: loc.clone(),
+                                },
+                            )
+                        } else {
+                            (k.clone(), v.clone())
+                        }
+                    })
+                    .collect();
+                emit_ui_attrs_array(&rewritten, file, diag)
+            } else {
+                attrs_php
+            };
+            let call = format!(
+                "\\Cf\\Report::run('{}', {})",
+                if act.is_empty() { "run" } else { act.as_str() },
+                report_attrs
+            );
             if let Some(v) = result_var {
                 w.writeln(&format!("${} = {};", v, call), Some(loc));
             } else {

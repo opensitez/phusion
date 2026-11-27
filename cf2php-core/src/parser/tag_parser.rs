@@ -131,12 +131,12 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         | Rule::cf_objectcache
         | Rule::cf_ntauthenticate => lower_cf_ui_widget(inner, file, diag, l),
         Rule::cf_spreadsheet => lower_cf_spreadsheet(inner, file, l),
-        // Deferred: schedule / report / search
+        Rule::cf_report => lower_cf_report(inner, file, l),
+        // Deferred: schedule / search
         Rule::cf_collection
         | Rule::cf_index
         | Rule::cf_search
-        | Rule::cf_schedule
-        | Rule::cf_report => unsupported_tag_stmt(inner, file, diag, l),
+        | Rule::cf_schedule => unsupported_tag_stmt(inner, file, diag, l),
         _ => Statement::ErrorNode {
             message: format!("Unexpected rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -1797,9 +1797,30 @@ fn lower_cf_cookie(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector
 fn lower_cf_content(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let attrs = attrs_of(&pair, file);
     let content_type = get_attr_expr(&attrs, "type");
-    let reset = get_attr(&attrs, "reset").map(|v| v.to_lowercase() == "true").unwrap_or(false);
+    let reset = get_attr(&attrs, "reset")
+        .map(|v| {
+            let v = v.to_lowercase();
+            v == "true" || v == "yes" || v == "1"
+        })
+        .unwrap_or(true); // ACF default reset=yes
+    let delete_file = get_attr(&attrs, "deletefile")
+        .map(|v| {
+            let v = v.to_lowercase();
+            v == "true" || v == "yes" || v == "1"
+        })
+        .unwrap_or(false);
     let file_attr = get_attr_expr(&attrs, "file");
-    Statement::Content { content_type, reset, file: file_attr, loc: l }
+    let filename = get_attr_expr(&attrs, "filename").or_else(|| get_attr_expr(&attrs, "name"));
+    let variable = get_attr_expr(&attrs, "variable");
+    Statement::Content {
+        content_type,
+        reset,
+        file: file_attr,
+        delete_file,
+        filename,
+        variable,
+        loc: l,
+    }
 }
 
 fn lower_cf_script(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -2314,6 +2335,56 @@ fn lower_cf_spreadsheet(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Stat
     Statement::Spreadsheet {
         action,
         attrs: attrs_to_expr_pairs(raw, &l),
+        loc: l,
+    }
+}
+
+/// Idiomatic cfreport → `\Cf\Report` (html/pdf/excel/csv; not CFR/Crystal).
+fn lower_cf_report(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let result = get_attr(&raw, "name");
+    let mut attrs = attrs_to_expr_pairs(raw, &l);
+    let mut param_entries: Vec<(Expression, Expression)> = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() != Rule::cf_reportparam {
+            continue;
+        }
+        let pl = loc_of(&child, file);
+        let pattrs = attrs_of(&child, file);
+        // name/value input params (chart=/subreport= ignored — Adobe Report Builder only)
+        let Some(pname) = get_attr(&pattrs, "name") else {
+            continue;
+        };
+        if pname.is_empty() {
+            continue;
+        }
+        let value = get_attr_expr(&pattrs, "value").unwrap_or(Expression::StringLiteral {
+            value: String::new(),
+            loc: pl.clone(),
+        });
+        param_entries.push((
+            Expression::StringLiteral {
+                value: pname,
+                loc: pl.clone(),
+            },
+            value,
+        ));
+    }
+    if !param_entries.is_empty() {
+        attrs.push((
+            "params".into(),
+            Expression::StructLiteral {
+                entries: param_entries,
+                loc: l.clone(),
+            },
+        ));
+    }
+    Statement::Service {
+        class: "Report".into(),
+        action: "run".into(),
+        attrs,
+        body: vec![],
+        result,
         loc: l,
     }
 }

@@ -592,3 +592,141 @@ function ldap_action(string $action, array $opts = [])
         @\ldap_unbind($conn);
     }
 }
+
+/**
+ * `<cfcontent>` — set response MIME, optionally stream a file or variable.
+ *
+ * Normalizes short type aliases used in migrated apps (rtf, msword, docx, pdf, excel, …)
+ * and supports filename=/name= for Content-Disposition downloads (common with RTF/Word).
+ *
+ * Attrs: type, file, variable, filename|name, reset (default true), deletefile
+ */
+final class Content
+{
+    use Attrs;
+
+    /** @param array<string,mixed> $attrs */
+    public static function run(array $attrs = []): bool
+    {
+        if (self::truthy(self::atr($attrs, 'reset', true), true)) {
+            while (\ob_get_level() > 0) {
+                \ob_end_clean();
+            }
+        }
+
+        $type = self::normalizeMime((string) self::atr($attrs, 'type', ''));
+        $download = (string) self::atr($attrs, 'filename', self::atr($attrs, 'name', ''));
+        $file = self::atr($attrs, 'file');
+        $variable = self::atr($attrs, 'variable');
+
+        $body = null;
+        $path = null;
+        if ($file !== null && $file !== '') {
+            $path = (string) $file;
+            if (!\is_file($path) || !\is_readable($path)) {
+                throw new ExpressionException('cfcontent: file not found: ' . $path);
+            }
+            if ($type === '') {
+                $type = self::mimeFromPath($path);
+            }
+            if ($download === '') {
+                $download = \basename($path);
+            }
+        } elseif ($variable !== null) {
+            if (\is_array($variable) || $variable instanceof \ArrayObject) {
+                $body = \json_encode(as_array($variable), JSON_UNESCAPED_UNICODE) ?: '';
+                if ($type === '') {
+                    $type = 'application/json';
+                }
+            } else {
+                $body = (string) $variable;
+            }
+        }
+
+        if ($type === '') {
+            $type = 'text/html; charset=utf-8';
+        }
+
+        if (PHP_SAPI !== 'cli' && !\headers_sent()) {
+            \header('Content-Type: ' . $type);
+            if ($download !== '') {
+                $safe = \str_replace(['"', "\r", "\n"], '', $download);
+                $disp = self::truthy(self::atr($attrs, 'attachment', true), true)
+                    ? 'attachment'
+                    : 'inline';
+                \header('Content-Disposition: ' . $disp . '; filename="' . $safe . '"');
+            }
+        }
+
+        if ($path !== null) {
+            \readfile($path);
+            if (self::truthy(self::atr($attrs, 'deletefile', false), false)) {
+                @\unlink($path);
+            }
+            return true;
+        }
+        if ($body !== null) {
+            echo $body;
+            return true;
+        }
+        // type-only: subsequent page output uses the new Content-Type
+        return true;
+    }
+
+    /** Map CF/migration aliases → MIME. */
+    public static function normalizeMime(string $type): string
+    {
+        $t = \trim($type);
+        if ($t === '') {
+            return '';
+        }
+        // Already a MIME type
+        if (\str_contains($t, '/')) {
+            $lower = \strtolower($t);
+            // Fix common wrong labels for RTF served as Word
+            if ($lower === 'application/msword' || $lower === 'application/x-msword') {
+                return $t; // keep — callers may stream .doc or .rtf
+            }
+            return $t;
+        }
+        $key = \strtolower(\preg_replace('/[^a-z0-9]+/i', '', $t) ?? $t);
+        return match ($key) {
+            'rtf', 'richtext' => 'application/rtf',
+            'doc', 'msword', 'word' => 'application/msword',
+            'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'pdf' => 'application/pdf',
+            'xls', 'excel' => 'application/vnd.ms-excel',
+            'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'csv' => 'text/csv; charset=utf-8',
+            'html', 'htm' => 'text/html; charset=utf-8',
+            'text', 'txt', 'plain' => 'text/plain; charset=utf-8',
+            'xml' => 'application/xml; charset=utf-8',
+            'json' => 'application/json; charset=utf-8',
+            'zip' => 'application/zip',
+            default => $t,
+        };
+    }
+
+    private static function mimeFromPath(string $path): string
+    {
+        $ext = \strtolower(\pathinfo($path, PATHINFO_EXTENSION));
+        return match ($ext) {
+            'rtf' => 'application/rtf',
+            'doc' => 'application/msword',
+            'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'pdf' => 'application/pdf',
+            'xls' => 'application/vnd.ms-excel',
+            'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'csv' => 'text/csv; charset=utf-8',
+            'html', 'htm' => 'text/html; charset=utf-8',
+            'txt' => 'text/plain; charset=utf-8',
+            'xml' => 'application/xml; charset=utf-8',
+            'json' => 'application/json; charset=utf-8',
+            'zip' => 'application/zip',
+            'png' => 'image/png',
+            'jpg', 'jpeg' => 'image/jpeg',
+            'gif' => 'image/gif',
+            default => 'application/octet-stream',
+        };
+    }
+}
