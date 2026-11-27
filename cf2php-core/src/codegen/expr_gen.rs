@@ -296,6 +296,21 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         Expression::FunctionCall { name, args, loc } => {
             // valueList(q.col[, delim]) / quotedValueList(q.col) — rewrite column ref.
             let upper_name = name.to_uppercase();
+
+            // Evaluate / DE: fold string-literal CF expressions → readable PHP.
+            if upper_name == "EVALUATE" {
+                return emit_evaluate_call(args, file, diag);
+            }
+            if upper_name == "DE" {
+                return emit_de_call(args, file, diag);
+            }
+            // IIF(c, DE("a"), DE("b")) → ternary with folded bodies
+            if upper_name == "IIF" {
+                if let Some(folded) = try_fold_iif_de(args, file, diag) {
+                    return folded;
+                }
+            }
+
             if matches!(upper_name.as_str(), "VALUELIST" | "QUOTEDVALUELIST") {
                 if let Some(Argument::Positional(col_expr)) = args.first() {
                     if let Some((q, col_name)) =
@@ -1180,6 +1195,113 @@ fn collect_free_vars_expr(expr: &Expression, bound: &[String], out: &mut Vec<Str
     }
 }
 
+/// Fold a CF string-literal expression to PHP via the expression parser.
+fn try_fold_cf_string_expr(
+    expr: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Option<String> {
+    match expr {
+        Expression::StringLiteral { value, .. } => {
+            let parsed = crate::parser::parse_expression_str(value, file)?;
+            Some(emit_expr(&parsed, file, diag))
+        }
+        _ => None,
+    }
+}
+
+fn positional_arg(args: &[Argument], i: usize) -> Option<&Expression> {
+    match args.get(i) {
+        Some(Argument::Positional(e)) => Some(e),
+        Some(Argument::Named { value, .. }) => Some(value),
+        None => None,
+    }
+}
+
+/// `Evaluate("…")` with string literals → folded PHP; else `\Cf\evaluate(...)`.
+fn emit_evaluate_call(
+    args: &[Argument],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    let mut folded: Vec<String> = Vec::new();
+    let mut all_ok = !args.is_empty();
+    for a in args {
+        let e = match a {
+            Argument::Positional(e) | Argument::Named { value: e, .. } => e,
+        };
+        if let Some(php) = try_fold_cf_string_expr(e, file, diag) {
+            folded.push(php);
+        } else {
+            all_ok = false;
+            break;
+        }
+    }
+    if all_ok && !folded.is_empty() {
+        if folded.len() == 1 {
+            return format!("({})", folded[0]);
+        }
+        // CF evaluates left→right; return rightmost (PHP comma operator).
+        return format!("({})", folded.join(", "));
+    }
+    let php_args: Vec<String> = args
+        .iter()
+        .map(|a| match a {
+            Argument::Positional(e) | Argument::Named { value: e, .. } => emit_expr(e, file, diag),
+        })
+        .collect();
+    format!("\\Cf\\evaluate({})", php_args.join(", "))
+}
+
+/// `DE("…")` → delayed wrapper (runtime); literals stay as strings for `\Cf\de`.
+fn emit_de_call(args: &[Argument], file: &str, diag: &mut DiagnosticCollector) -> String {
+    let php = match positional_arg(args, 0) {
+        Some(e) => emit_expr(e, file, diag),
+        None => "''".to_string(),
+    };
+    format!("\\Cf\\de({})", php)
+}
+
+/// Detect `DE("literal")` / `de('literal')` and return the inner string expr.
+fn de_string_literal(expr: &Expression) -> Option<&str> {
+    match expr {
+        Expression::FunctionCall { name, args, .. }
+            if name.eq_ignore_ascii_case("de") =>
+        {
+            match positional_arg(args, 0) {
+                Some(Expression::StringLiteral { value, .. }) => Some(value.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `IIF(c, DE("a"), DE("b"))` → `(cond ? folded_a : folded_b)`.
+fn try_fold_iif_de(
+    args: &[Argument],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Option<String> {
+    if args.len() < 3 {
+        return None;
+    }
+    let cond = positional_arg(args, 0)?;
+    let t_expr = positional_arg(args, 1)?;
+    let f_expr = positional_arg(args, 2)?;
+    let t_src = de_string_literal(t_expr)?;
+    let f_src = de_string_literal(f_expr)?;
+    let t_ast = crate::parser::parse_expression_str(t_src, file)?;
+    let f_ast = crate::parser::parse_expression_str(f_src, file)?;
+    let cond_php = emit_expr(cond, file, diag);
+    let t_php = emit_expr(&t_ast, file, diag);
+    let f_php = emit_expr(&f_ast, file, diag);
+    Some(format!(
+        "(\\Cf\\Value::asBool({}) ? ({}) : ({}))",
+        cond_php, t_php, f_php
+    ))
+}
+
 #[cfg(test)]
 mod fold_tests {
     use super::*;
@@ -1225,7 +1347,7 @@ mod fold_tests {
     fn unmapped_cf_builtin_emits_e003_comment() {
         let mut diag = DiagnosticCollector::new();
         let doc = crate::parser::parse(
-            "<cfset x = encodeForHTML(y)>",
+            "<cfset x = runAsync(y)>",
             "t.cfm",
             &mut diag,
         )
@@ -1237,7 +1359,7 @@ mod fold_tests {
             &mut diag,
         );
         assert!(
-            php.contains("UNMAPPED") && php.contains("encodeForHTML"),
+            php.contains("UNMAPPED") && php.contains("runAsync"),
             "expected E003 unmapped comment, got:\n{php}"
         );
         assert!(
@@ -1336,6 +1458,41 @@ mod fold_tests {
         assert!(
             php.contains("(($i) - 1)") || php.contains("(($i)-1)"),
             "dynamic CF position must convert with -1, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn evaluate_string_literal_folds_to_php() {
+        let php = gen_expr(r#"evaluate("1 + 2")"#);
+        assert!(
+            php.contains("1") && php.contains("2") && php.contains('+'),
+            "evaluate literal should fold to PHP arithmetic, got:\n{php}"
+        );
+        assert!(
+            !php.contains("\\Cf\\evaluate"),
+            "folded evaluate must not call runtime, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn evaluate_dynamic_uses_runtime() {
+        let php = gen_expr("evaluate(dyn)");
+        assert!(
+            php.contains("\\Cf\\evaluate"),
+            "dynamic evaluate should use runtime, got:\n{php}"
+        );
+    }
+
+    #[test]
+    fn iif_de_literals_fold_to_ternary() {
+        let php = gen_expr(r#"iif(x GT 0, de("y + 1"), de("y - 1"))"#);
+        assert!(
+            php.contains('?') && php.contains(':'),
+            "iif+de should become ternary, got:\n{php}"
+        );
+        assert!(
+            !php.contains("\\Cf\\iif") && !php.contains("\\Cf\\de"),
+            "folded iif+de must not call runtime iif/de, got:\n{php}"
         );
     }
 }

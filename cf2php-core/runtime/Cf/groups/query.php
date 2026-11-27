@@ -267,6 +267,25 @@ function query_map($q, $callback) {
     }
     return query_clone_schema($q, $out);
 }
+function query_reverse($q)
+{
+    $rows = \array_reverse(query_data_get($q));
+    return query_clone_schema($q, \array_values($rows));
+}
+
+/** 1-based offset + length (Adobe querySlice). */
+function query_slice($q, $offset, $length = null)
+{
+    $data = query_data_get($q);
+    $start = max(0, (int) $offset - 1);
+    if ($length === null || $length === '') {
+        $slice = \array_slice($data, $start);
+    } else {
+        $slice = \array_slice($data, $start, max(0, (int) $length));
+    }
+    return query_clone_schema($q, \array_values($slice));
+}
+
 function query_reduce($q, $callback, $initial = null) {
     $acc = $initial;
     $i = 1;

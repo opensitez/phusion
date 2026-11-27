@@ -680,6 +680,11 @@ function struct_filter($s, $cb) { $map = as_array($s); $n = cb_arity($cb); $out 
 function struct_reduce($s, $cb, $init = null) { $map = as_array($s); $n = cb_arity($cb); $hasInit = \func_num_args() >= 3; $keys = \array_keys($map); if (!$keys) return $hasInit ? $init : null; if ($hasInit) { $acc = $init; $start = 0; } else { $acc = $map[$keys[0]]; $start = 1; } for ($i = $start; $i < \count($keys); $i++) { $k = $keys[$i]; $v = $map[$k]; if ($n >= 4) $acc = $cb($acc, $k, $v, $s); elseif ($n === 3) $acc = $cb($acc, $k, $v); else $acc = $cb($acc, $k); } return $acc; }
 function struct_delete(&$s, $k) { $k = (string)$k; $cs = struct_is_case_sensitive($s); if ($s instanceof \ArrayObject) { foreach ($s->getArrayCopy() as $sk => $_) { $match = $cs ? ((string)$sk === $k) : ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || $sk === $k); if ($match) { $s->offsetUnset($sk); return true; } } return false; } foreach ($s as $sk => $_) { if ($cs ? ((string)$sk === $k) : (\is_string($sk) && \strcasecmp($sk, $k) === 0)) { $k = $sk; break; } } if (!\is_array($s) || !\array_key_exists($k, $s)) return false; unset($s[$k]); return true; }
 function get_application_settings() {
+    return get_application_metadata();
+}
+
+/** Adobe getApplicationMetadata() / getApplicationSettings() — app this.* bag. */
+function get_application_metadata() {
     if (\class_exists(__NAMESPACE__ . '\\Config', false)) {
         $bag = Config::all();
     } elseif (\function_exists(__NAMESPACE__ . '\\app_settings_bag')) {
@@ -697,7 +702,93 @@ function get_application_settings() {
     if (!empty($GLOBALS['datasources'])) {
         $out['datasources'] = $GLOBALS['datasources'];
     }
+    if (!isset($out['name']) && !empty($GLOBALS['app_name'])) {
+        $out['name'] = $GLOBALS['app_name'];
+    }
+    if (\defined('APP_NAME') && empty($out['name'])) {
+        $out['name'] = APP_NAME;
+    }
     return new Struct($out);
+}
+
+/**
+ * toScript(value [, JS var name [, outputFormat]]) — serialize CF value to JS.
+ * outputFormat: "javascript" (default) | "json".
+ */
+function to_script($value, $jsName = null, $outputFormat = 'javascript'): string
+{
+    $fmt = \strtolower((string) ($outputFormat ?? 'javascript'));
+    if ($fmt === 'json') {
+        $json = \json_encode(
+            to_script_normalize($value),
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+        );
+        return $json === false ? 'null' : $json;
+    }
+    $js = to_script_js($value);
+    $name = $jsName === null || $jsName === '' ? null : (string) $jsName;
+    if ($name === null) {
+        return $js;
+    }
+    return $name . ' = ' . $js . ';';
+}
+
+function to_script_normalize($v)
+{
+    if ($v instanceof Struct || $v instanceof \ArrayObject) {
+        $v = as_array($v);
+    }
+    if (\is_array($v)) {
+        $out = [];
+        foreach ($v as $k => $x) {
+            $out[$k] = to_script_normalize($x);
+        }
+        return $out;
+    }
+    if ($v instanceof \DateTimeInterface) {
+        return $v->format('c');
+    }
+    if (\is_object($v) && \method_exists($v, '__toString')) {
+        return (string) $v;
+    }
+    return $v;
+}
+
+function to_script_js($v): string
+{
+    if ($v === null) {
+        return 'null';
+    }
+    if (\is_bool($v)) {
+        return $v ? 'true' : 'false';
+    }
+    if (\is_int($v) || \is_float($v)) {
+        return \json_encode($v);
+    }
+    if (\is_string($v)) {
+        return \json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    }
+    if ($v instanceof \DateTimeInterface) {
+        return \json_encode($v->format('c'));
+    }
+    if ($v instanceof Struct || (\is_array($v) && !\array_is_list(as_array($v)))) {
+        $parts = [];
+        foreach (as_array($v) as $k => $x) {
+            $parts[] = \json_encode((string) $k) . ':' . to_script_js($x);
+        }
+        return '{' . \implode(',', $parts) . '}';
+    }
+    if (\is_array($v) || $v instanceof \ArrayObject) {
+        $parts = [];
+        foreach (as_array($v) as $x) {
+            $parts[] = to_script_js($x);
+        }
+        return '[' . \implode(',', $parts) . ']';
+    }
+    if (\is_object($v)) {
+        return \json_encode((string) $v);
+    }
+    return 'null';
 }
 
 /**

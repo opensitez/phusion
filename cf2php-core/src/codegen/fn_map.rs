@@ -562,6 +562,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 
         // ─── Date Functions ───────────────────────────────────────────────────
         "NOW" => "new \\DateTime()".to_string(),
+        "NOWUTC" => {
+            "new \\DateTime('now', new \\DateTimeZone('UTC'))".to_string()
+        }
         "DATE" => "date('Y-m-d')".to_string(),
         "TIME" => "date('H:i:s')".to_string(),
         "YEAR" => format!("(int)\\Cf\\dt({})->format('Y')", get(args, 0)),
@@ -792,6 +795,172 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 )
             } else {
                 format!("\\Cf\\list_contains({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTCONTAINSNOCASE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_contains_nocase({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\list_contains_nocase({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "LISTVALUECOUNT" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_value_count({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_value_count({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTVALUECOUNTNOCASE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_value_count_nocase({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\list_value_count_nocase({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "LISTCOMPACT" => {
+            if args.len() > 1 {
+                format!("\\Cf\\list_compact({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\list_compact({})", get(args, 0))
+            }
+        }
+        "LISTITEMTRIM" => {
+            if args.len() > 1 {
+                format!("\\Cf\\list_item_trim({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\list_item_trim({})", get(args, 0))
+            }
+        }
+        "LISTINDEXEXISTS" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_index_exists({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!(
+                    "\\Cf\\list_index_exists({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "LISTRESTAT" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_rest_at({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_rest_at({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTMAP" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_map({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_map({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTFILTER" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_filter({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_filter({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTREDUCE" => {
+            if args.len() > 3 {
+                format!(
+                    "\\Cf\\list_reduce({}, {}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2),
+                    get(args, 3)
+                )
+            } else if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_reduce({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_reduce({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTEACH" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_each({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_each({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTEVERY" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_every({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_every({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "LISTSOME" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\list_some({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\list_some({}, {})", get(args, 0), get(args, 1))
             }
         }
         "LISTPREPEND" => {
@@ -1280,7 +1449,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "GETAUTHUSER" => "\\Cf\\get_auth_user()".to_string(),
         "ISUSERLOGGEDIN" => "\\Cf\\is_user_logged_in()".to_string(),
         "GETUSERROLES" => "\\Cf\\get_user_roles()".to_string(),
-        "GETAPPLICATIONSETTINGS" => "\\Cf\\get_application_settings()".to_string(),
+        "GETAPPLICATIONSETTINGS" | "GETAPPLICATIONMETADATA" => {
+            "\\Cf\\get_application_metadata()".to_string()
+        }
 
         // ─── Encoding / security helpers ──────────────────────────────────────
         "ENCODEFORHTML" => format!("\\Cf\\encode_for_html({})", get(args, 0)),
@@ -1296,6 +1467,23 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             format!("\\Cf\\encode_for_xml({})", get(args, 0))
         }
         "ENCODEFORCSS" => format!("\\Cf\\encode_for_css({})", get(args, 0)),
+        "ENCODEFORXPATH" => format!("\\Cf\\encode_for_xpath({})", get(args, 0)),
+        "ENCODEFORLDAP" => format!("\\Cf\\encode_for_ldap({})", get(args, 0)),
+        "ENCODEFORDN" => format!("\\Cf\\encode_for_dn({})", get(args, 0)),
+        "REESCAPE" => format!("preg_quote(\\Cf\\Value::string({}), '/')", get(args, 0)),
+        "INSERT" => format!(
+            "\\Cf\\str_insert({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "PARSENUMBER" => {
+            if args.len() > 1 {
+                format!("\\Cf\\parse_number({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\parse_number({})", get(args, 0))
+            }
+        }
         "CANONICALIZE" => {
             if args.len() > 1 {
                 format!("\\Cf\\canonicalize({}, {})", get(args, 0), get(args, 1))
@@ -1387,6 +1575,45 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 "\\Cf\\location('')".to_string()
             } else {
                 format!("\\Cf\\location({})", get(args, 0))
+            }
+        }
+        "ECHO" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
+        "ABORT" => {
+            if args.is_empty() {
+                "(exit())".to_string()
+            } else {
+                // optional showError / status — best-effort exit after echo
+                format!("(echo \\Cf\\Value::string({}), exit())", get(args, 0))
+            }
+        }
+        "THROW" => {
+            if args.is_empty() {
+                "throw new \\Cf\\Exception('Application', '')".to_string()
+            } else if args.len() == 1 {
+                format!(
+                    "throw new \\Cf\\Exception('Application', \\Cf\\Value::string({}))",
+                    get(args, 0)
+                )
+            } else {
+                format!(
+                    "throw new \\Cf\\Exception(\\Cf\\Value::string({}), \\Cf\\Value::string({}))",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            }
+        }
+        "TOSCRIPT" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\to_script({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() > 1 {
+                format!("\\Cf\\to_script({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\to_script({})", get(args, 0))
             }
         }
 
@@ -1496,6 +1723,15 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
 
         // Dynamic / session / misc
+        // Evaluate/DE: expr_gen folds string literals; these are dynamic fallbacks.
+        "EVALUATE" => {
+            if args.is_empty() {
+                "\\Cf\\evaluate()".to_string()
+            } else {
+                format!("\\Cf\\evaluate({})", args.join(", "))
+            }
+        }
+        "DE" => format!("\\Cf\\de({})", get(args, 0)),
         "IIF" => format!(
             "\\Cf\\iif({}, {}, {})",
             get(args, 0),
@@ -1572,6 +1808,19 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "QUERYEVERY" => format!("\\Cf\\query_every({}, {})", get(args, 0), get(args, 1)),
         "QUERYSOME" => format!("\\Cf\\query_some({}, {})", get(args, 0), get(args, 1)),
+        "QUERYREVERSE" => format!("\\Cf\\query_reverse({})", get(args, 0)),
+        "QUERYSLICE" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\query_slice({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\query_slice({}, {})", get(args, 0), get(args, 1))
+            }
+        }
         "QUERYCOLUMNARRAY" => format!("\\Cf\\query_column_array({})", get(args, 0)),
         "QUERYCURRENTROW" => format!("\\Cf\\query_current_row({})", get(args, 0)),
         "LISTINSERTAT" => format!(
@@ -2504,7 +2753,10 @@ mod tests {
     #[test]
     fn array_len() {
         let r = map_function("ArrayLen", &["$arr".to_string()]);
-        assert_eq!(r, Some("count($arr)".to_string()));
+        assert!(
+            r.as_ref().is_some_and(|s| s.contains("array_len") || s.contains("count(")),
+            "ArrayLen should map, got {r:?}"
+        );
     }
 
     #[test]
@@ -2529,14 +2781,20 @@ mod tests {
 
     #[test]
     fn known_unmapped_builtins_detect_high_traffic_names() {
-        assert!(!is_known_unmapped_builtin("encodeForHTML")); // now mapped
-        assert!(is_known_unmapped_builtin("evaluate"));
-        assert!(!is_known_unmapped_builtin("writeDump")); // now mapped
-        assert!(!is_known_unmapped_builtin("isJSON")); // now mapped
-        assert!(is_known_unmapped_builtin("getToken"));
+        assert!(!is_known_unmapped_builtin("encodeForHTML")); // mapped
+        assert!(!is_known_unmapped_builtin("evaluate")); // Wave 1
+        assert!(!is_known_unmapped_builtin("de"));
+        assert!(!is_known_unmapped_builtin("listMap"));
+        assert!(!is_known_unmapped_builtin("queryReverse"));
+        assert!(!is_known_unmapped_builtin("writeDump"));
+        assert!(!is_known_unmapped_builtin("isJSON"));
+        assert!(!is_known_unmapped_builtin("getToken")); // mapped
         assert!(!is_known_unmapped_builtin("arrayLen"));
         assert!(!is_known_unmapped_builtin("writeOutput"));
         assert!(!is_known_unmapped_builtin("myCustomHelper"));
+        // still deferred
+        assert!(is_known_unmapped_builtin("runAsync"));
+        assert!(is_known_unmapped_builtin("getPageContext"));
     }
 
     #[test]

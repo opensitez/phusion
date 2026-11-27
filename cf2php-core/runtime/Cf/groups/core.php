@@ -2018,6 +2018,67 @@ function encode_for_css($v): string
     return $out;
 }
 
+function encode_for_xpath($v): string
+{
+    // Escape for use inside an XPath string literal
+    return \str_replace(['\'', '"'], ['&apos;', '&quot;'], Value::string($v));
+}
+
+function encode_for_ldap($v): string
+{
+    $s = Value::string($v);
+    return \str_replace(
+        ['\\', '*', '(', ')', "\x00", '/'],
+        ['\\5c', '\\2a', '\\28', '\\29', '\\00', '\\2f'],
+        $s
+    );
+}
+
+function encode_for_dn($v): string
+{
+    $s = Value::string($v);
+    // RFC 4514 special chars
+    if ($s !== '' && ($s[0] === ' ' || $s[0] === '#')) {
+        $s = '\\' . $s;
+    }
+    return \str_replace(
+        ['\\', ',', '+', '"', '<', '>', ';', '='],
+        ['\\\\', '\\,', '\\+', '\\"', '\\<', '\\>', '\\;', '\\='],
+        $s
+    );
+}
+
+/**
+ * CF Insert(substring, string, position) — insert before 1-based char index.
+ * Position 0 = before first character (same as 1 for leading insert).
+ */
+function str_insert($substring, $string, $position): string
+{
+    $sub = Value::string($substring);
+    $s = Value::string($string);
+    $pos = (int) $position;
+    if ($pos <= 0) {
+        return $sub . $s;
+    }
+    $i = $pos - 1;
+    if ($i >= \strlen($s)) {
+        return $s . $sub;
+    }
+    return \substr($s, 0, $i) . $sub . \substr($s, $i);
+}
+
+function re_escape($str): string
+{
+    return \preg_quote(Value::string($str), '/');
+}
+
+function parse_number($v, $locale = null)
+{
+    // Locale arg accepted for Adobe parity; numeric parse is locale-light.
+    unset($locale);
+    return to_numeric($v);
+}
+
 function canonicalize($input, $restrict = true): string
 {
     $s = Value::string($input);
@@ -2163,6 +2224,115 @@ function list_insert_at($list, $pos, $value, $delim = ',')
     return implode((string) $delim, $a);
 }
 
+function list_contains_nocase($list, $substr, $delim = ',')
+{
+    $needle = \strtolower((string) $substr);
+    foreach (list_items($list, $delim) as $p) {
+        if (\str_contains(\strtolower((string) $p), $needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function list_value_count($list, $value, $delim = ',')
+{
+    $want = (string) $value;
+    $n = 0;
+    foreach (list_items($list, $delim) as $p) {
+        if ((string) $p === $want) {
+            $n++;
+        }
+    }
+    return $n;
+}
+
+function list_value_count_nocase($list, $value, $delim = ',')
+{
+    $want = \strtolower((string) $value);
+    $n = 0;
+    foreach (list_items($list, $delim) as $p) {
+        if (\strtolower((string) $p) === $want) {
+            $n++;
+        }
+    }
+    return $n;
+}
+
+function list_compact($list, $delim = ',')
+{
+    return \implode((string) $delim, list_items($list, $delim));
+}
+
+function list_item_trim($list, $delim = ',')
+{
+    $a = \array_map(static fn($p) => \trim((string) $p), list_items($list, $delim));
+    return \implode((string) $delim, $a);
+}
+
+function list_index_exists($list, $index, $delim = ',')
+{
+    $i = (int) $index;
+    if ($i < 1) {
+        return false;
+    }
+    return $i <= \count(list_items($list, $delim));
+}
+
+/** Rest of list from 1-based position (inclusive). */
+function list_rest_at($list, $pos, $delim = ',')
+{
+    $a = list_items($list, $delim);
+    $i = max(0, (int) $pos - 1);
+    return \implode((string) $delim, \array_slice($a, $i));
+}
+
+function list_map($list, $cb, $delim = ',')
+{
+    $items = list_items($list, $delim);
+    $mapped = array_map($items, $cb);
+    $out = [];
+    foreach (as_array($mapped) as $v) {
+        $out[] = Value::string($v);
+    }
+    return \implode((string) $delim, $out);
+}
+
+function list_filter($list, $cb, $delim = ',')
+{
+    $items = list_items($list, $delim);
+    $filtered = array_filter($items, $cb);
+    $out = [];
+    foreach (as_array($filtered) as $v) {
+        $out[] = Value::string($v);
+    }
+    return \implode((string) $delim, $out);
+}
+
+function list_reduce($list, $cb, $init = null, $delim = ',')
+{
+    $items = list_items($list, $delim);
+    if (\func_num_args() >= 3) {
+        return array_reduce($items, $cb, $init);
+    }
+    return array_reduce($items, $cb);
+}
+
+function list_each($list, $cb, $delim = ',')
+{
+    return array_each(list_items($list, $delim), $cb);
+}
+
+function list_every($list, $cb, $delim = ',')
+{
+    return array_every(list_items($list, $delim), $cb);
+}
+
+function list_some($list, $cb, $delim = ',')
+{
+    return array_some(list_items($list, $delim), $cb);
+}
+
 function get_token($str, $index, $delims = ' ')
 {
     $parts = preg_split('/[' . preg_quote((string) $delims, '/') . ']+/', (string) $str, -1, PREG_SPLIT_NO_EMPTY) ?: [];
@@ -2193,9 +2363,155 @@ function remove_chars($str, $start, $count): string
     return substr($s, 0, $start - 1) . substr($s, $start - 1 + $count);
 }
 
+/**
+ * Delayed expression for DE() — IIF unwraps the chosen branch.
+ */
+final class DelayedEval
+{
+    /** @var string */
+    public $expr;
+
+    public function __construct(string $expr)
+    {
+        $this->expr = $expr;
+    }
+
+    public function run()
+    {
+        return evaluate($this->expr);
+    }
+
+    public function __toString(): string
+    {
+        return $this->expr;
+    }
+}
+
+/** DE(expression) — delay evaluation until IIF (or explicit run). */
+function de($expr): DelayedEval
+{
+    if ($expr instanceof DelayedEval) {
+        return $expr;
+    }
+    return new DelayedEval(Value::string($expr));
+}
+
+/**
+ * Evaluate one or more CF expression strings (left→right; return last).
+ * Prefer transpile-time fold for string literals; this is the dynamic fallback.
+ */
+function evaluate(...$exprs)
+{
+    if ($exprs === []) {
+        return null;
+    }
+    $last = null;
+    foreach ($exprs as $e) {
+        if ($e instanceof DelayedEval) {
+            $last = $e->run();
+            continue;
+        }
+        if (\is_bool($e) || \is_int($e) || \is_float($e) || $e === null) {
+            $last = $e;
+            continue;
+        }
+        $last = evaluate_one(Value::string($e));
+    }
+    return $last;
+}
+
+/** Best-effort CF expression → PHP subset, then eval. */
+function evaluate_one(string $expr)
+{
+    $expr = \trim($expr);
+    if ($expr === '') {
+        return '';
+    }
+    $php = cf_expr_string_to_php($expr);
+    try {
+        return eval('return (' . $php . ');');
+    } catch (\Throwable $e) {
+        throw new ExpressionException('evaluate: ' . $e->getMessage(), 0, $e);
+    }
+}
+
+/**
+ * Translate a small CF expression string into PHP (dynamic Evaluate fallback).
+ * Not a full CF parser — literals are folded at transpile time instead.
+ */
+function cf_expr_string_to_php(string $expr): string
+{
+    $s = \trim($expr);
+    // Strip wrapping quotes if the whole thing is a string literal
+    if (\preg_match('/^([\'"])(.*)\\1$/s', $s, $m) && !\preg_match('/(?<!\\\\)' . $m[1] . '/', $m[2])) {
+        return var_export($m[2], true);
+    }
+    // Replace CF operators (word boundaries) before touching identifiers
+    $ops = [
+        '/\bEQ\b/i' => '==',
+        '/\bIS\b/i' => '==',
+        '/\bNEQ\b/i' => '!=',
+        '/\bLT\b/i' => '<',
+        '/\bLTE\b/i' => '<=',
+        '/\bLE\b/i' => '<=',
+        '/\bGT\b/i' => '>',
+        '/\bGTE\b/i' => '>=',
+        '/\bGE\b/i' => '>=',
+        '/\bAND\b/i' => '&&',
+        '/\bOR\b/i' => '||',
+        '/\bNOT\b/i' => '!',
+        '/\bMOD\b/i' => '%',
+        '/\bXOR\b/i' => 'xor',
+        '/\bYES\b/i' => 'true',
+        '/\bNO\b/i' => 'false',
+        '/\bNULL\b/i' => 'null',
+    ];
+    // Protect string literals
+    $strings = [];
+    $s = \preg_replace_callback(
+        '/([\'"])(?:\\\\.|(?!\\1).)*\\1/s',
+        static function ($m) use (&$strings) {
+            $k = '__CF_STR_' . \count($strings) . '__';
+            $strings[$k] = $m[0];
+            return $k;
+        },
+        $s
+    ) ?? $s;
+    foreach ($ops as $pat => $repl) {
+        $s = \preg_replace($pat, $repl, $s) ?? $s;
+    }
+    // Bare identifiers → get_variable (skip PHP keywords / placeholders)
+    $s = \preg_replace_callback(
+        '/\b([A-Za-z_][A-Za-z0-9_]*)\b/',
+        static function ($m) {
+            $id = $m[1];
+            $upper = \strtoupper($id);
+            if (\in_array($upper, ['TRUE', 'FALSE', 'NULL', 'AND', 'OR', 'XOR', 'MOD'], true)) {
+                return $id;
+            }
+            if (\str_starts_with($id, '__CF_STR_')) {
+                return $id;
+            }
+            if (\preg_match('/^__CF_STR_\d+__$/', $id)) {
+                return $id;
+            }
+            return '\\Cf\\get_variable(' . \var_export($id, true) . ')';
+        },
+        $s
+    ) ?? $s;
+    foreach ($strings as $k => $v) {
+        $s = \str_replace($k, $v, $s);
+    }
+    return $s;
+}
+
 function iif($cond, $trueVal, $falseVal)
 {
-    return to_bool($cond) ? $trueVal : $falseVal;
+    $v = to_bool($cond) ? $trueVal : $falseVal;
+    if ($v instanceof DelayedEval) {
+        return $v->run();
+    }
+    return $v;
 }
 
 function set_variable($name, $value)
