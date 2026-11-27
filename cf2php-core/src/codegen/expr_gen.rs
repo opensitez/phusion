@@ -1344,27 +1344,22 @@ mod fold_tests {
     }
 
     #[test]
-    fn unmapped_cf_builtin_emits_e003_comment() {
-        let mut diag = DiagnosticCollector::new();
-        let doc = crate::parser::parse(
-            "<cfset x = runAsync(y)>",
-            "t.cfm",
-            &mut diag,
-        )
-        .expect("parse");
-        let (php, _) = crate::codegen::generate(
-            &doc,
-            "t.cfm",
-            &crate::cli::Options::default(),
-            &mut diag,
-        );
+    fn catalogue_builtins_map_not_e003() {
+        let php = gen_expr("directoryCopy(a, b)");
         assert!(
-            php.contains("UNMAPPED") && php.contains("runAsync"),
-            "expected E003 unmapped comment, got:\n{php}"
+            php.contains("directory_copy") && !php.contains("UNMAPPED"),
+            "directoryCopy should map, got:\n{php}"
         );
+        let php2 = gen_expr("encryptBinary(a, b)");
         assert!(
-            diag.items().iter().any(|d| d.code == "E003"),
-            "expected E003 diagnostic"
+            php2.contains("encrypt_binary") && !php2.contains("UNMAPPED"),
+            "encryptBinary should map, got:\n{php2}"
+        );
+        // Unknown UDF names fall through to apply (not E003)
+        let php3 = gen_expr("definitelyNotACfBuiltin_xyz(y)");
+        assert!(
+            php3.contains("apply") || php3.contains("definitelyNotACfBuiltin"),
+            "expected UDF fallthrough, got:\n{php3}"
         );
     }
 

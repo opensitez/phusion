@@ -129,3 +129,20 @@ function generate_secret_key($algorithm = 'AES', $keysize = 128): string
 {
     return Crypto::generateSecretKey((string) $algorithm, (int) $keysize);
 }
+
+/** encryptBinary(bytes, key [, algorithm]) → Binary */
+function encrypt_binary($bytes, $key, $algorithm = 'AES'): Binary
+{
+    $plain = $bytes instanceof Binary ? $bytes->bytes : (string) $bytes;
+    $encoded = Crypto::encrypt($plain, $key, (string) $algorithm, 'Base64');
+    return new Binary((string) \base64_decode($encoded, true));
+}
+
+/** decryptBinary(binary, key [, algorithm]) → Binary */
+function decrypt_binary($bytes, $key, $algorithm = 'AES'): Binary
+{
+    $raw = $bytes instanceof Binary ? $bytes->bytes : (string) $bytes;
+    $encoded = \base64_encode($raw);
+    $plain = Crypto::decrypt($encoded, $key, (string) $algorithm, 'Base64');
+    return new Binary($plain);
+}

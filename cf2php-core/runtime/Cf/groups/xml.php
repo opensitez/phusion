@@ -270,3 +270,116 @@ function xml_transform($xml, $xsl)
     }
     return $out;
 }
+
+/** Adobe XmlNew([caseSensitive]) — empty DOMDocument. */
+function xml_new($caseSensitive = false): \DOMDocument
+{
+    $doc = new \DOMDocument('1.0', 'UTF-8');
+    $doc->formatOutput = false;
+    // caseSensitive retained for Adobe parity (DOM is case-sensitive; CF often lowercases)
+    $doc->xmlStandalone = true;
+    if ($caseSensitive) {
+        // marker for tooling; PHP DOM keeps case as created
+        $doc->documentURI = 'cf:casesensitive';
+    }
+    return $doc;
+}
+
+/**
+ * Adobe XmlElemNew(xmlDoc, childName [, namespaceURI]) — create element (not appended).
+ */
+function xml_elem_new($xml, $name, $namespace = null): \DOMElement
+{
+    $doc = $xml instanceof \DOMDocument ? $xml : as_dom($xml)->ownerDocument ?? as_dom($xml);
+    if (!$doc instanceof \DOMDocument) {
+        $doc = $doc->ownerDocument;
+    }
+    $name = (string) $name;
+    $ns = $namespace !== null && $namespace !== '' ? (string) $namespace : null;
+    if ($ns !== null) {
+        $el = $doc->createElementNS($ns, $name);
+    } else {
+        $el = $doc->createElement($name);
+    }
+    if ($el === false) {
+        throw new ExpressionException('xmlElemNew: invalid element name');
+    }
+    return $el;
+}
+
+/**
+ * Adobe XmlChildNew(parent [, childName [, namespaceURI]]) — create + append child.
+ */
+function xml_child_new($parent, $name = null, $namespace = null): \DOMElement
+{
+    $node = as_dom($parent);
+    $doc = $node instanceof \DOMDocument ? $node : $node->ownerDocument;
+    if ($name === null || $name === '') {
+        $name = 'NewNode';
+    }
+    $el = xml_elem_new($doc, $name, $namespace);
+    if ($node instanceof \DOMDocument) {
+        if ($node->documentElement) {
+            $node->documentElement->appendChild($el);
+        } else {
+            $node->appendChild($el);
+        }
+    } else {
+        $node->appendChild($el);
+    }
+    return $el;
+}
+
+/**
+ * Adobe XmlValidate(xml [, validator]) — XSD file/URL or DTD; empty = well-formed check.
+ */
+function xml_validate($xml, $validator = null): bool
+{
+    $doc = $xml instanceof \DOMDocument ? $xml : dom_load_xml($xml);
+    $prev = \libxml_use_internal_errors(true);
+    \libxml_clear_errors();
+    $ok = true;
+    $v = $validator === null || $validator === '' ? null : (string) $validator;
+    if ($v === null) {
+        // already parsed = well-formed
+        $ok = $doc->documentElement !== null;
+    } elseif (\preg_match('/\\.xsd$/i', $v) || \str_contains(\strtolower($v), 'schema')) {
+        if (\method_exists($doc, 'schemaValidate')) {
+            $ok = @$doc->schemaValidate($v);
+        }
+    } elseif (\preg_match('/\\.dtd$/i', $v)) {
+        // best-effort: validate against embedded/system DTD
+        $ok = @$doc->validate();
+    } else {
+        // treat as XSD path/URL first
+        if (\is_file($v) || \preg_match('#^https?://#i', $v)) {
+            $ok = @$doc->schemaValidate($v);
+        } else {
+            $ok = @$doc->schemaValidateSource($v);
+        }
+    }
+    \libxml_clear_errors();
+    \libxml_use_internal_errors($prev);
+    return (bool) $ok;
+}
+
+/** Adobe XmlGetNodeType(xmlNode) — DOM node type name string. */
+function xml_get_node_type($node): string
+{
+    $n = as_dom($node);
+    return match ($n->nodeType) {
+        XML_ELEMENT_NODE => 'ELEMENT',
+        XML_ATTRIBUTE_NODE => 'ATTRIBUTE',
+        XML_TEXT_NODE => 'TEXT',
+        XML_CDATA_SECTION_NODE => 'CDATA',
+        XML_ENTITY_REF_NODE => 'ENTITY_REFERENCE',
+        XML_ENTITY_NODE => 'ENTITY',
+        XML_PI_NODE => 'PROCESSING_INSTRUCTION',
+        XML_COMMENT_NODE => 'COMMENT',
+        XML_DOCUMENT_NODE => 'DOCUMENT',
+        XML_DOCUMENT_TYPE_NODE => 'DOCUMENT_TYPE',
+        XML_DOCUMENT_FRAG_NODE => 'DOCUMENT_FRAGMENT',
+        XML_NOTATION_NODE => 'NOTATION',
+        default => 'UNKNOWN',
+    };
+}

@@ -445,6 +445,137 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("\\Cf\\directory_delete({})", get(args, 0))
             }
         }
+        "DIRECTORYRENAME" => format!("\\Cf\\directory_rename({}, {})", get(args, 0), get(args, 1)),
+        "DIRECTORYCOPY" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\directory_copy({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\directory_copy({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "FILESETACCESSMODE" => {
+            format!("\\Cf\\file_set_access_mode({}, {})", get(args, 0), get(args, 1))
+        }
+        "FILESETATTRIBUTE" => {
+            format!("\\Cf\\file_set_attribute({}, {})", get(args, 0), get(args, 1))
+        }
+        "FILESETLASTMODIFIED" => {
+            format!(
+                "\\Cf\\file_set_last_modified({}, {})",
+                get(args, 0),
+                get(args, 1)
+            )
+        }
+        "GETLOCALHOSTIP" => "\\Cf\\get_local_host_ip()".to_string(),
+        "GETCONTEXTROOT" => "\\Cf\\get_context_root()".to_string(),
+        "SERIALIZE" => format!("\\Cf\\cf_serialize({})", get(args, 0)),
+        "DESERIALIZE" => format!("\\Cf\\cf_deserialize({})", get(args, 0)),
+        "TOJSON" => format!("\\Cf\\to_json({})", get(args, 0)),
+        "OBJECTSAVE" => format!("\\Cf\\object_save({}, {})", get(args, 0), get(args, 1)),
+        "OBJECTLOAD" => format!("\\Cf\\object_load({})", get(args, 0)),
+        "OBJECTEQUALS" => format!("\\Cf\\object_equals({}, {})", get(args, 0), get(args, 1)),
+        "ENCRYPTBINARY" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\encrypt_binary({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\encrypt_binary({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "DECRYPTBINARY" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\decrypt_binary({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\decrypt_binary({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "ASTYPE" => format!("\\Cf\\as_type({}, {})", get(args, 0), get(args, 1)),
+        "ISTIMESPAN" => format!("\\Cf\\is_timespan({})", get(args, 0)),
+        "ISXMLROOT" => format!("\\Cf\\is_xml_root({})", get(args, 0)),
+        "RETHROW" => {
+            if args.is_empty() {
+                "\\Cf\\rethrow()".to_string()
+            } else {
+                format!("\\Cf\\rethrow({})", get(args, 0))
+            }
+        }
+        "SESSIONSTARTSESSION" => "\\Cf\\session_start_session()".to_string(),
+        "GETPROFILESTRING" => format!(
+            "\\Cf\\get_profile_string({}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2)
+        ),
+        "SETPROFILESTRING" => format!(
+            "\\Cf\\set_profile_string({}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3)
+        ),
+        "GETPROFILESECTIONS" => format!("\\Cf\\get_profile_sections({})", get(args, 0)),
+        "GETVFSMETADATA" => {
+            if args.is_empty() {
+                "\\Cf\\get_vfs_metadata()".to_string()
+            } else {
+                format!("\\Cf\\get_vfs_metadata({})", get(args, 0))
+            }
+        }
+        "GETBUILTINFUNCTION" => format!("\\Cf\\get_builtin_function({})", get(args, 0)),
+        "GETFUNCTIONCALLEDBY" => "\\Cf\\get_function_called_by()".to_string(),
+        "RANGRANGE" | "RANDRANGE" => {
+            format!("\\Cf\\rand_range({}, {})", get(args, 0), get(args, 1))
+        }
+        "APPLICATIONSTART" => "\\Cf\\application_start()".to_string(),
+        "APPLICATIONSTOP" => "\\Cf\\application_stop()".to_string(),
+        "ARRAYNEWNEXT" => "\\Cf\\array_new_next()".to_string(),
+        "STRUCTISCASESENSITIVE" => format!("\\Cf\\struct_is_case_sensitive({})", get(args, 0)),
+        "CACHEGETMETADATA" => format!("\\Cf\\cache_get_metadata({})", get(args, 0)),
+        "CACHEGETPROPERTIES" => {
+            if args.is_empty() {
+                "\\Cf\\cache_get_properties()".to_string()
+            } else {
+                format!("\\Cf\\cache_get_properties({})", get(args, 0))
+            }
+        }
+        "CACHESETPROPERTIES" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\cache_set_properties({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\cache_set_properties({})", get(args, 0))
+            }
+        }
+        "ENTITYNAMEARRAY" => "\\Cf\\entity_name_array()".to_string(),
+        "ENTITYNAMEARRAYBYID" => "\\Cf\\entity_name_array_by_id()".to_string(),
+        "CFTHREAD" => {
+            // Function form rare — start named empty thread scope
+            if args.is_empty() {
+                "\\Cf\\Thread::run('cfthread', function(){})".to_string()
+            } else {
+                format!(
+                    "\\Cf\\Thread::run({}, function(){{}})",
+                    get(args, 0)
+                )
+            }
+        }
         "DIRECTORYLIST" => {
             match args.len() {
                 0 => "\\Cf\\directory_list('')".to_string(),
@@ -1570,6 +1701,14 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "THREADTERMINATE" => format!("\\Cf\\thread_terminate({})", get(args, 0)),
         "ISTHREADALIVE" => format!("\\Cf\\is_thread_alive({})", get(args, 0)),
+        "RUNASYNC" => {
+            if args.len() > 1 {
+                format!("\\Cf\\run_async({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\run_async({})", get(args, 0))
+            }
+        }
+        "GETPAGECONTEXT" => "\\Cf\\get_page_context()".to_string(),
         "LOCATION" => {
             if args.is_empty() {
                 "\\Cf\\location('')".to_string()
@@ -1651,6 +1790,47 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "DESERIALIZEJSON" => format!("\\Cf\\deserialize_json({})", get(args, 0)),
         // DOMDocument::loadXML is instance+bool; thin wrap returns the document.
         "XMLPARSE" => format!("\\Cf\\dom_load_xml({})", get(args, 0)),
+        "XMLNEW" => {
+            if args.is_empty() {
+                "\\Cf\\xml_new()".to_string()
+            } else {
+                format!("\\Cf\\xml_new({})", get(args, 0))
+            }
+        }
+        "XMLELEMNEW" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\xml_elem_new({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else {
+                format!("\\Cf\\xml_elem_new({}, {})", get(args, 0), get(args, 1))
+            }
+        }
+        "XMLCHILDNEW" => {
+            if args.len() > 2 {
+                format!(
+                    "\\Cf\\xml_child_new({}, {}, {})",
+                    get(args, 0),
+                    get(args, 1),
+                    get(args, 2)
+                )
+            } else if args.len() > 1 {
+                format!("\\Cf\\xml_child_new({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\xml_child_new({})", get(args, 0))
+            }
+        }
+        "XMLVALIDATE" => {
+            if args.len() > 1 {
+                format!("\\Cf\\xml_validate({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\xml_validate({})", get(args, 0))
+            }
+        }
+        "XMLGETNODETYPE" => format!("\\Cf\\xml_get_node_type({})", get(args, 0)),
         "XMLFORMAT" => format!("\\Cf\\xml_format({})", get(args, 0)),
         "XMLSEARCH" => format!(
             "\\Cf\\xml_search({}, {})",
@@ -1908,6 +2088,30 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "IMAGEINFO" => format!("\\Cf\\image_info({})", get(args, 0)),
         "IMAGEGETWIDTH" => format!("\\Cf\\image_get_width({})", get(args, 0)),
         "IMAGEGETHEIGHT" => format!("\\Cf\\image_get_height({})", get(args, 0)),
+        "IMAGEGRAYSCALE" => format!("\\Cf\\image_grayscale({})", get(args, 0)),
+        "IMAGEBLUR" => {
+            if args.len() > 1 {
+                format!("\\Cf\\image_blur({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\image_blur({})", get(args, 0))
+            }
+        }
+        "IMAGESHARPEN" => format!("\\Cf\\image_sharpen({})", get(args, 0)),
+        "IMAGECROP" => format!(
+            "\\Cf\\image_crop({}, {}, {}, {}, {})",
+            get(args, 0),
+            get(args, 1),
+            get(args, 2),
+            get(args, 3),
+            get(args, 4)
+        ),
+        "IMAGEROTATE" => {
+            if args.len() > 1 {
+                format!("\\Cf\\image_rotate({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\image_rotate({})", get(args, 0))
+            }
+        }
         "IMAGENEW" => {
             if args.len() > 2 {
                 format!(
@@ -2792,9 +2996,15 @@ mod tests {
         assert!(!is_known_unmapped_builtin("arrayLen"));
         assert!(!is_known_unmapped_builtin("writeOutput"));
         assert!(!is_known_unmapped_builtin("myCustomHelper"));
-        // still deferred
-        assert!(is_known_unmapped_builtin("runAsync"));
-        assert!(is_known_unmapped_builtin("getPageContext"));
+        assert!(!is_known_unmapped_builtin("runAsync"));
+        assert!(!is_known_unmapped_builtin("getPageContext"));
+        assert!(!is_known_unmapped_builtin("xmlNew"));
+        assert!(!is_known_unmapped_builtin("imageBlur"));
+        assert!(!is_known_unmapped_builtin("encryptBinary"));
+        assert!(!is_known_unmapped_builtin("directoryCopy"));
+        assert!(!is_known_unmapped_builtin("serialize"));
+        // unknown UDF name is not a "known unmapped" CF builtin
+        assert!(!is_known_unmapped_builtin("definitelyNotACfBuiltin_xyz"));
     }
 
     #[test]

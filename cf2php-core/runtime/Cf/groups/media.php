@@ -25,6 +25,8 @@ final class Image
             'convert' => self::convert($attrs),
             'border' => self::border($attrs),
             'grayscale', 'greyscale' => self::grayscale($attrs),
+            'blur' => self::blur($attrs),
+            'sharpen' => self::sharpen($attrs),
             'captcha' => self::captcha($attrs),
             default => throw new ExpressionException('cfimage: unsupported action ' . $action),
         };
@@ -59,13 +61,20 @@ final class Image
         if ($path === '') {
             throw new ExpressionException('cfimage: source required');
         }
-        $data = @\file_get_contents($path);
-        if ($data === false && \preg_match('#^https?://#i', $path)) {
+        // Prefer binary blob (PNG/JPEG magic) over path — avoids null-byte path errors
+        if (\str_starts_with($path, "\x89PNG") || \str_starts_with($path, "\xff\xd8\xff")
+            || \str_starts_with($path, 'GIF8') || \str_starts_with($path, 'RIFF')) {
+            $img = @\imagecreatefromstring($path);
+            if ($img !== false) {
+                return $img;
+            }
+        }
+        $data = false;
+        if (!\str_contains($path, "\0") && (\is_file($path) || \preg_match('#^https?://#i', $path))) {
             $data = @\file_get_contents($path);
         }
         if ($data === false) {
-            // maybe raw binary already
-            $data = $path;
+            $data = $path; // treat as raw binary
         }
         $img = @\imagecreatefromstring($data);
         if ($img === false) {
@@ -255,6 +264,53 @@ final class Image
         $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
         \imagedestroy($img);
         return $ok;
+    }
+
+    /** @param array<string,mixed> $attrs */
+    public static function blur(array $attrs): bool
+    {
+        $src = self::atr($attrs, 'source', '');
+        $dest = (string) self::atr($attrs, 'destination', (string) $src);
+        $blur = \max(1, (int) self::atr($attrs, 'blurRadius', self::atr($attrs, 'radius', 1)));
+        $img = self::load($src);
+        if (\function_exists('imagefilter')) {
+            for ($i = 0; $i < $blur; $i++) {
+                \imagefilter($img, IMG_FILTER_GAUSSIAN_BLUR);
+            }
+        }
+        $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
+        \imagedestroy($img);
+        return $ok;
+    }
+
+    /** @param array<string,mixed> $attrs */
+    public static function sharpen(array $attrs): bool
+    {
+        $src = self::atr($attrs, 'source', '');
+        $dest = (string) self::atr($attrs, 'destination', (string) $src);
+        $img = self::load($src);
+        if (\function_exists('imagefilter') && \defined('IMG_FILTER_SMOOTH')) {
+            // negative smooth ≈ sharpen
+            \imagefilter($img, IMG_FILTER_SMOOTH, -8);
+        }
+        $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
+        \imagedestroy($img);
+        return $ok;
+    }
+
+    /**
+     * Apply an in-memory transform and return PNG binary (CF image* builtins).
+     * @param callable(resource|\GdImage):void $fn
+     */
+    public static function transformBinary($source, callable $fn): string
+    {
+        $img = self::load($source);
+        $fn($img);
+        \ob_start();
+        \imagepng($img);
+        $bin = \ob_get_clean();
+        \imagedestroy($img);
+        return $bin === false ? '' : $bin;
     }
 
     /** @param array<string,mixed> $attrs @return string captcha text */
@@ -603,4 +659,97 @@ function image_new($width, $height, $canvasColor = 'white')
     $bin = \ob_get_clean();
     \imagedestroy($img);
     return $bin === false ? '' : $bin;
+}
+
+function image_grayscale($source): string
+{
+    return Image::transformBinary($source, static function ($img) {
+        if (\function_exists('imagefilter')) {
+            \imagefilter($img, IMG_FILTER_GRAYSCALE);
+        }
+    });
+}
+
+function image_blur($source, $blurRadius = 3): string
+{
+    $n = \max(1, (int) $blurRadius);
+    return Image::transformBinary($source, static function ($img) use ($n) {
+        if (\function_exists('imagefilter')) {
+            for ($i = 0; $i < $n; $i++) {
+                \imagefilter($img, IMG_FILTER_GAUSSIAN_BLUR);
+            }
+        }
+    });
+}
+
+function image_sharpen($source): string
+{
+    return Image::transformBinary($source, static function ($img) {
+        if (\function_exists('imagefilter') && \defined('IMG_FILTER_SMOOTH')) {
+            \imagefilter($img, IMG_FILTER_SMOOTH, -8);
+        }
+    });
+}
+
+/** Load image from path or binary blob. @return resource|\GdImage */
+function image_load_gd($source)
+{
+    if (!\function_exists('imagecreatefromstring')) {
+        throw new ExpressionException('image* requires the PHP GD extension');
+    }
+    if (\is_string($source) && \is_file($source)) {
+        $data = \file_get_contents($source);
+        $gd = $data !== false ? @\imagecreatefromstring($data) : false;
+    } else {
+        $gd = @\imagecreatefromstring((string) $source);
+    }
+    if ($gd === false) {
+        throw new ExpressionException('Unable to read image');
+    }
+    return $gd;
+}
+
+/** @param resource|\GdImage $gd */
+function image_gd_to_png($gd): string
+{
+    \ob_start();
+    \imagepng($gd);
+    $bin = \ob_get_clean();
+    return $bin === false ? '' : $bin;
+}
+
+function image_crop($source, $x, $y, $width, $height): string
+{
+    $gd = image_load_gd($source);
+    $x = (int) $x;
+    $y = (int) $y;
+    $w = \max(1, (int) $width);
+    $h = \max(1, (int) $height);
+    if (\function_exists('imagecrop')) {
+        $out = \imagecrop($gd, ['x' => $x, 'y' => $y, 'width' => $w, 'height' => $h]);
+    } else {
+        $out = \imagecreatetruecolor($w, $h);
+        \imagecopy($out, $gd, 0, 0, $x, $y, $w, $h);
+    }
+    \imagedestroy($gd);
+    if ($out === false) {
+        throw new ExpressionException('imageCrop failed');
+    }
+    $bin = image_gd_to_png($out);
+    \imagedestroy($out);
+    return $bin;
+}
+
+function image_rotate($source, $angle = 90): string
+{
+    $gd = image_load_gd($source);
+    $bg = \imagecolorallocatealpha($gd, 0, 0, 0, 127);
+    $out = \imagerotate($gd, 0 - (float) $angle, $bg); // CF clockwise
+    \imagedestroy($gd);
+    if ($out === false) {
+        throw new ExpressionException('imageRotate failed');
+    }
+    $bin = image_gd_to_png($out);
+    \imagedestroy($out);
+    return $bin;
 }

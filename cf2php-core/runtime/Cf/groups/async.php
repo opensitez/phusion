@@ -224,3 +224,123 @@ function is_thread_alive(string $name): bool
 {
     return Thread::isAlive($name);
 }
+
+/**
+ * Adobe/Lucee Future for runAsync — then / error / get.
+ * Runs via pcntl fork when available; otherwise resolves lazily on get().
+ */
+final class Future
+{
+    /** @var callable|null */
+    private $starter;
+    /** @var list<callable> */
+    private array $thens = [];
+    /** @var callable|null */
+    private $onError = null;
+    /** @var mixed */
+    private $value = null;
+    private ?\Throwable $error = null;
+    private bool $resolved = false;
+    private string $threadName = '';
+    private int $timeoutMs;
+
+    /** @param callable():mixed $callback */
+    public static function start(callable $callback, int $timeoutMs = 1000): self
+    {
+        $f = new self();
+        $f->timeoutMs = \max(0, $timeoutMs);
+        $f->starter = $callback;
+        if (Thread::canFork()) {
+            $f->threadName = 'async_' . \bin2hex(\random_bytes(4));
+            Thread::run($f->threadName, static function () use ($callback, $f) {
+                try {
+                    $GLOBALS['cfthread']['result'] = $callback();
+                } catch (\Throwable $e) {
+                    $GLOBALS['cfthread']['error'] = $e->getMessage();
+                    $GLOBALS['cfthread']['result'] = null;
+                }
+            });
+        }
+        return $f;
+    }
+
+    public function then(callable $cb): self
+    {
+        $this->thens[] = $cb;
+        return $this;
+    }
+
+    public function error(callable $cb): self
+    {
+        $this->onError = $cb;
+        return $this;
+    }
+
+    /** @param int|null $timeoutMs override */
+    public function get($timeoutMs = null)
+    {
+        $this->resolve($timeoutMs);
+        if ($this->error !== null) {
+            if ($this->onError !== null) {
+                return ($this->onError)($this->error);
+            }
+            throw $this->error;
+        }
+        $v = $this->value;
+        foreach ($this->thens as $t) {
+            $v = $t($v);
+        }
+        return $v;
+    }
+
+    public function isDone(): bool
+    {
+        if ($this->resolved) {
+            return true;
+        }
+        if ($this->threadName !== '' && !Thread::isAlive($this->threadName)) {
+            $this->resolve(0);
+            return true;
+        }
+        return false;
+    }
+
+    private function resolve($timeoutMs): void
+    {
+        if ($this->resolved) {
+            return;
+        }
+        $ms = $timeoutMs !== null ? (int) $timeoutMs : $this->timeoutMs;
+        if ($this->threadName !== '') {
+            $sec = $ms > 0 ? $ms / 1000.0 : null;
+            Thread::join($this->threadName, $sec);
+            $bag = Thread::scope($this->threadName);
+            if (!empty($bag['error'])) {
+                $this->error = new ExpressionException((string) $bag['error']);
+            } else {
+                $this->value = $bag['result'] ?? null;
+            }
+            $this->resolved = true;
+            return;
+        }
+        // Sync fallback
+        try {
+            $this->value = ($this->starter)();
+        } catch (\Throwable $e) {
+            $this->error = $e;
+        }
+        $this->resolved = true;
+    }
+}
+
+/**
+ * runAsync(callback [, timeoutMs]) → Future
+ * @param callable|mixed $callback
+ */
+function run_async($callback, $timeoutMs = 1000): Future
+{
+    if (!\is_callable($callback)) {
+        throw new ExpressionException('runAsync: callback required');
+    }
+    return Future::start($callback, (int) $timeoutMs);
+}

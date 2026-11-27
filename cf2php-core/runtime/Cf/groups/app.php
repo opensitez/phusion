@@ -2006,5 +2006,187 @@ final class ErrorPage
 }
 
 
+/**
+ * PHP stand-in for Adobe getPageContext() (Java servlet PageContext).
+ * Common CF usage: request/response, headers, cookies, attributes, forward.
+ */
+final class PageContext
+{
+    /** @var array<string,mixed> */
+    private array $attrs = [];
+    private ?PageRequest $request = null;
+    private ?PageResponse $response = null;
+
+    public function getRequest(): PageRequest
+    {
+        if ($this->request === null) {
+            $this->request = new PageRequest();
+        }
+        return $this->request;
+    }
+
+    public function getResponse(): PageResponse
+    {
+        if ($this->response === null) {
+            $this->response = new PageResponse();
+        }
+        return $this->response;
+    }
+
+    public function getCFOutput(): PageResponse
+    {
+        return $this->getResponse();
+    }
+
+    public function getServletContext(): Struct
+    {
+        return new Struct([
+            'serverInfo' => 'cf2php/' . PHP_VERSION,
+            'contextPath' => (string) ($_SERVER['CONTEXT_PREFIX'] ?? ''),
+        ]);
+    }
+
+    public function setAttribute(string $name, $value): void
+    {
+        $this->attrs[$name] = $value;
+        Request::set($name, $value);
+    }
+
+    public function getAttribute(string $name, $default = null)
+    {
+        if (\array_key_exists($name, $this->attrs)) {
+            return $this->attrs[$name];
+        }
+        return Request::get($name, $default);
+    }
+
+    public function removeAttribute(string $name): void
+    {
+        unset($this->attrs[$name]);
+    }
+
+    /** Forward to another template (include + stop). */
+    public function forward(string $path): void
+    {
+        $file = resolve_include_php($path);
+        include $file;
+        exit;
+    }
+
+    public function include(string $path): void
+    {
+        include resolve_include_php($path);
+    }
+
+    public function getFusionContext(): self
+    {
+        return $this;
+    }
+}
+
+/** Minimal request facade used by PageContext. */
+final class PageRequest
+{
+    public function getHeader(string $name): string
+    {
+        $key = 'HTTP_' . \strtoupper(\str_replace('-', '_', $name));
+        return (string) ($_SERVER[$key] ?? '');
+    }
+
+    public function getRemoteAddr(): string
+    {
+        return (string) ($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1');
+    }
+
+    public function getMethod(): string
+    {
+        return (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
+    }
+
+    public function getRequestURI(): string
+    {
+        return (string) ($_SERVER['REQUEST_URI'] ?? '');
+    }
+
+    public function getAttribute(string $name, $default = null)
+    {
+        return Request::get($name, $default);
+    }
+
+    public function setAttribute(string $name, $value): void
+    {
+        Request::set($name, $value);
+    }
+
+    public function getCookies(): array
+    {
+        return $_COOKIE ?? [];
+    }
+
+    public function getParameter(string $name, $default = null)
+    {
+        return $_REQUEST[$name] ?? $default;
+    }
+}
+
+/** Minimal response facade used by PageContext. */
+final class PageResponse
+{
+    public function setHeader(string $name, string $value): void
+    {
+        if (!\headers_sent()) {
+            \header($name . ': ' . $value, true);
+        }
+    }
+
+    public function addHeader(string $name, string $value): void
+    {
+        if (!\headers_sent()) {
+            \header($name . ': ' . $value, false);
+        }
+    }
+
+    public function setStatus(int $code): void
+    {
+        if (!\headers_sent()) {
+            \http_response_code($code);
+        }
+    }
+
+    public function setContentType(string $type): void
+    {
+        $this->setHeader('Content-Type', $type);
+    }
+
+    public function clear(): void
+    {
+        while (\ob_get_level() > 0) {
+            @\ob_end_clean();
+        }
+        if (!\headers_sent()) {
+            \header_remove();
+        }
+    }
+
+    public function getOutput(): string
+    {
+        return \ob_get_contents() ?: '';
+    }
+
+    public function write($data): void
+    {
+        echo Value::string($data);
+    }
+}
+
+function get_page_context(): PageContext
+{
+    static $ctx = null;
+    if ($ctx === null) {
+        $ctx = new PageContext();
+    }
+    return $ctx;
+}
+
 // Register App\ autoload as soon as the app group loads (supports idiomatic `new \App\…`).
 ensure_component_autoload();

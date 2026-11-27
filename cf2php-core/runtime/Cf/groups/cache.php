@@ -322,3 +322,34 @@ function cache_clear(): bool
 {
     return Cache::clear();
 }
+
+function cache_get_metadata($id): Struct
+{
+    $ids = Cache::getAllIds();
+    $hit = \in_array((string) $id, $ids, true) || Cache::get($id, '__cf_miss__') !== '__cf_miss__';
+    return new Struct([
+        'id' => (string) $id,
+        'hitcount' => $hit ? 1 : 0,
+        'misscount' => $hit ? 0 : 1,
+        'createdtime' => null,
+        'lasthit' => null,
+        'size' => 0,
+        'cache_type' => 'cf2php',
+    ]);
+}
+
+function cache_get_properties($region = null): Struct
+{
+    return new Struct([
+        'name' => (string) ($region ?? 'default'),
+        'type' => 'cf2php',
+        'ids' => Cache::getAllIds(),
+    ]);
+}
+
+function cache_set_properties($props, $region = null): bool
+{
+    // Accepted for Adobe parity; local cache has no durable region config.
+    unset($props, $region);
+    return true;
+}

@@ -1572,6 +1572,318 @@ function directory_delete($path, $recurse = false): bool
     return @\rmdir($path);
 }
 
+function directory_rename($old, $new): bool
+{
+    return @\rename((string) $old, (string) $new);
+}
+
+function directory_copy($source, $destination, $recurse = true): bool
+{
+    $src = \rtrim((string) $source, '/\\');
+    $dst = \rtrim((string) $destination, '/\\');
+    if (!\is_dir($src)) {
+        return false;
+    }
+    if (!\is_dir($dst)) {
+        directory_create($dst, true);
+    }
+    $items = @\scandir($src) ?: [];
+    foreach ($items as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $from = $src . DIRECTORY_SEPARATOR . $item;
+        $to = $dst . DIRECTORY_SEPARATOR . $item;
+        if (\is_dir($from)) {
+            if (to_bool($recurse)) {
+                directory_copy($from, $to, true);
+            }
+        } else {
+            @\copy($from, $to);
+        }
+    }
+    return true;
+}
+
+function file_set_access_mode($path, $mode): bool
+{
+    $mode = \is_string($mode) ? \octdec($mode) : (int) $mode;
+    return @\chmod((string) $path, $mode);
+}
+
+function file_set_attribute($path, $attribute): bool
+{
+    // Adobe: readonly|hidden|normal — best-effort on Unix
+    $a = \strtolower((string) $attribute);
+    $path = (string) $path;
+    if ($a === 'readonly') {
+        return @\chmod($path, 0444);
+    }
+    if ($a === 'normal') {
+        return @\chmod($path, 0644);
+    }
+    return true; // hidden/system N/A on Unix
+}
+
+function file_set_last_modified($path, $date): bool
+{
+    $ts = $date instanceof \DateTimeInterface ? $date->getTimestamp() : (\is_numeric($date) ? (int) $date : \strtotime((string) $date));
+    if ($ts === false) {
+        return false;
+    }
+    return @\touch((string) $path, $ts);
+}
+
+function get_local_host_ip(): string
+{
+    $host = \gethostname() ?: 'localhost';
+    $ip = \gethostbyname($host);
+    return \is_string($ip) && $ip !== '' ? $ip : '127.0.0.1';
+}
+
+function get_context_root(): string
+{
+    return (string) ($_SERVER['CONTEXT_PREFIX'] ?? $_SERVER['SCRIPT_NAME'] ?? '/');
+}
+
+/** Adobe serialize() — PHP serialize (not WDDX). */
+function cf_serialize($v): string
+{
+    if (\function_exists(__NAMESPACE__ . '\\to_script_normalize')) {
+        $v = to_script_normalize($v);
+    }
+    return \serialize($v);
+}
+
+function cf_deserialize($data)
+{
+    $data = (string) $data;
+    if ($data === '') {
+        return null;
+    }
+    // JSON convenience
+    if (($data[0] ?? '') === '{' || ($data[0] ?? '') === '[') {
+        $j = \json_decode($data, true);
+        if (\json_last_error() === \JSON_ERROR_NONE) {
+            return $j;
+        }
+    }
+    $v = @\unserialize($data, ['allowed_classes' => true]);
+    return $v === false && $data !== \serialize(false) ? null : $v;
+}
+
+function to_json($v): string
+{
+    return serialize_json($v);
+}
+
+function object_save($object, $filepath): bool
+{
+    return @\file_put_contents((string) $filepath, \serialize($object)) !== false;
+}
+
+function object_load($filepath)
+{
+    $raw = @\file_get_contents((string) $filepath);
+    if ($raw === false) {
+        throw new ExpressionException('objectLoad: cannot read file');
+    }
+    return \unserialize($raw, ['allowed_classes' => true]);
+}
+
+function object_equals($a, $b): bool
+{
+    if (\function_exists(__NAMESPACE__ . '\\struct_equals') && is_structish($a) && is_structish($b)) {
+        return struct_equals($a, $b);
+    }
+    return equals($a, $b);
+}
+
+function as_type($value, $type)
+{
+    $t = \strtolower((string) $type);
+    return match ($t) {
+        'string', 'varchar' => Value::string($value),
+        'numeric', 'number', 'float', 'double' => to_numeric($value),
+        'integer', 'int' => (int) to_numeric($value),
+        'boolean', 'bool' => to_bool($value),
+        'array' => as_array($value),
+        'struct' => is_structish($value) ? $value : new Struct(as_array($value)),
+        'binary' => $value instanceof Binary ? $value : new Binary((string) $value),
+        'date', 'datetime', 'timestamp' => $value instanceof \DateTimeInterface ? $value : new \DateTime(Value::string($value)),
+        default => $value,
+    };
+}
+
+function is_timespan($v): bool
+{
+    // createTimeSpan often stored as seconds float/int or DateInterval
+    if ($v instanceof \DateInterval) {
+        return true;
+    }
+    if (\is_int($v) || \is_float($v)) {
+        return true;
+    }
+    if (\is_array($v) || $v instanceof Struct) {
+        $a = as_array($v);
+        return isset($a['days'], $a['hours']) || isset($a['span']);
+    }
+    return false;
+}
+
+function is_xml_root($v): bool
+{
+    if ($v instanceof \DOMDocument) {
+        return $v->documentElement !== null;
+    }
+    if ($v instanceof \DOMElement) {
+        $doc = $v->ownerDocument;
+        return $doc && $doc->documentElement === $v;
+    }
+    return false;
+}
+
+function rethrow($e = null): void
+{
+    if ($e instanceof \Throwable) {
+        throw $e;
+    }
+    if (isset($GLOBALS['cfcatch']) && $GLOBALS['cfcatch'] instanceof \Throwable) {
+        throw $GLOBALS['cfcatch'];
+    }
+    throw new Exception('Application', 'rethrow: no active exception');
+}
+
+function session_start_session(): bool
+{
+    if (\session_status() === \PHP_SESSION_ACTIVE) {
+        return true;
+    }
+    return @\session_start();
+}
+
+function get_profile_string($iniPath, $section, $entry): string
+{
+    $all = @\parse_ini_file((string) $iniPath, true, INI_SCANNER_RAW);
+    if (!\is_array($all)) {
+        return '';
+    }
+    $sec = (string) $section;
+    $ent = (string) $entry;
+    foreach ($all as $sk => $vals) {
+        if (\strcasecmp((string) $sk, $sec) === 0 && \is_array($vals)) {
+            foreach ($vals as $ek => $v) {
+                if (\strcasecmp((string) $ek, $ent) === 0) {
+                    return (string) $v;
+                }
+            }
+        }
+    }
+    return '';
+}
+
+function set_profile_string($iniPath, $section, $entry, $value): bool
+{
+    $path = (string) $iniPath;
+    $all = \is_file($path) ? (@\parse_ini_file($path, true, INI_SCANNER_RAW) ?: []) : [];
+    $sec = (string) $section;
+    $found = null;
+    foreach (\array_keys($all) as $sk) {
+        if (\strcasecmp((string) $sk, $sec) === 0) {
+            $found = $sk;
+            break;
+        }
+    }
+    if ($found === null) {
+        $found = $sec;
+        $all[$found] = [];
+    }
+    $all[$found][(string) $entry] = (string) $value;
+    $out = '';
+    foreach ($all as $sk => $vals) {
+        $out .= '[' . $sk . "]\n";
+        if (\is_array($vals)) {
+            foreach ($vals as $ek => $v) {
+                $out .= $ek . '=' . $v . "\n";
+            }
+        }
+        $out .= "\n";
+    }
+    return @\file_put_contents($path, $out) !== false;
+}
+
+function get_profile_sections($iniPath): Struct
+{
+    $all = @\parse_ini_file((string) $iniPath, true, INI_SCANNER_RAW);
+    $out = [];
+    if (\is_array($all)) {
+        foreach ($all as $sk => $vals) {
+            $keys = \is_array($vals) ? \array_keys($vals) : [];
+            $out[$sk] = \implode(',', $keys);
+        }
+    }
+    return new Struct($out);
+}
+
+function get_vfs_metadata($path = null): Struct
+{
+    // No real VFS — report local temp/app roots
+    return new Struct([
+        'memory' => false,
+        'path' => (string) ($path ?? (\sys_get_temp_dir())),
+        'appRoot' => (string) ($GLOBALS['app_root'] ?? ''),
+    ]);
+}
+
+function get_builtin_function($name)
+{
+    $n = \strtolower((string) $name);
+    // Return a callable name in Cf namespace when present
+    $fn = __NAMESPACE__ . '\\' . $n;
+    if (\function_exists($fn)) {
+        return $fn;
+    }
+    $alt = __NAMESPACE__ . '\\' . \preg_replace('/([a-z])([A-Z])/', '$1_$2', (string) $name);
+    $alt = \strtolower($alt ?? '');
+    if ($alt && \function_exists($alt)) {
+        return $alt;
+    }
+    return null;
+}
+
+function get_function_called_by(): string
+{
+    $bt = \debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS, 3);
+    return (string) ($bt[2]['function'] ?? '');
+}
+
+function rand_range($min, $max): int
+{
+    return \random_int((int) $min, (int) $max);
+}
+
+function application_start(): bool
+{
+    if (\class_exists(__NAMESPACE__ . '\\Kernel', false) && \method_exists(Kernel::class, 'fireApplicationStart')) {
+        Kernel::fireApplicationStart();
+        return true;
+    }
+    return true;
+}
+
+function application_stop(): bool
+{
+    if (\session_status() === \PHP_SESSION_ACTIVE) {
+        @\session_write_close();
+    }
+    return true;
+}
+
+function array_new_next()
+{
+    return new \ArrayObject([]);
+}
+
 /**
  * directoryList(path [, recurse [, listInfo [, filter [, sort]]]])
  * listInfo: "name" | "path" | "query"

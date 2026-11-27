@@ -65,6 +65,19 @@ final class Orm
         self::maybeRegisterFlush();
     }
 
+    /** @return list<string> distinct CF entity short names */
+    public static function entityNameList(): array
+    {
+        $out = [];
+        foreach (self::$aliases as $alias => $class) {
+            if (!\is_string($alias) || \str_contains($alias, '\\')) {
+                continue;
+            }
+            $out[\strtolower($alias)] = $alias;
+        }
+        return \array_values($out);
+    }
+
     /** @param class-string $class */
     public static function registerEntity(string $class, ?string $alias = null): void
     {
@@ -1774,6 +1787,18 @@ function entityReload($entity)
 function entityName($entity)
 {
     return Orm::entityName($entity);
+}
+
+/** Adobe entityNameArray() — registered entity short names. */
+function entity_name_array(): \ArrayObject
+{
+    return new \ArrayObject(Orm::entityNameList());
+}
+
+/** entityNameArrayById — same list without a separate id index. */
+function entity_name_array_by_id(): \ArrayObject
+{
+    return entity_name_array();
 }
 function entityToQuery($entityOrArray)
 {
