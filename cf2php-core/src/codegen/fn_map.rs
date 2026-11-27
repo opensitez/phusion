@@ -1672,6 +1672,169 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             }
         }
 
+        // ORM (Doctrine façade)
+        "ENTITYNEW" => {
+            if args.len() > 1 {
+                format!("\\Cf\\entityNew({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\entityNew({})", get(args, 0))
+            }
+        }
+        "ENTITYLOAD" => {
+            let n = args.len().min(3);
+            if n == 0 {
+                "\\Cf\\entityLoad('')".to_string()
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\entityLoad({})", parts.join(", "))
+            }
+        }
+        "ENTITYLOADBYPK" => format!(
+            "\\Cf\\entityLoadByPK({}, {})",
+            get(args, 0),
+            get(args, 1)
+        ),
+        "ENTITYLOADBYEXAMPLE" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\entityLoadByExample({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\entityLoadByExample({})", get(args, 0))
+            }
+        }
+        "ENTITYLOADALL" => format!("\\Cf\\entityLoadAll({})", get(args, 0)),
+        "ENTITYSAVE" => {
+            let n = args.len().min(3);
+            if n <= 1 {
+                format!("\\Cf\\entitySave({})", get(args, 0))
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\entitySave({})", parts.join(", "))
+            }
+        }
+        "ENTITYDELETE" => {
+            if args.len() > 1 {
+                format!("\\Cf\\entityDelete({}, {})", get(args, 0), get(args, 1))
+            } else {
+                format!("\\Cf\\entityDelete({})", get(args, 0))
+            }
+        }
+        "ENTITYMERGE" => format!("\\Cf\\entityMerge({})", get(args, 0)),
+        "ENTITYRELOAD" => format!("\\Cf\\entityReload({})", get(args, 0)),
+        "ENTITYNAME" => format!("\\Cf\\entityName({})", get(args, 0)),
+        "ENTITYTOQUERY" => format!("\\Cf\\entityToQuery({})", get(args, 0)),
+        "ORMEXECUTEQUERY" => {
+            let n = args.len().min(4);
+            if n == 0 {
+                "\\Cf\\ormExecuteQuery('')".to_string()
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\ormExecuteQuery({})", parts.join(", "))
+            }
+        }
+        "ORMFLUSH" => {
+            if args.is_empty() {
+                "\\Cf\\ormFlush()".to_string()
+            } else {
+                format!("\\Cf\\ormFlush({})", get(args, 0))
+            }
+        }
+        "ORMFLUSHALL" => "\\Cf\\ormFlushAll()".to_string(),
+        "ORMCLEARSESSION" => {
+            if args.is_empty() {
+                "\\Cf\\ormClearSession()".to_string()
+            } else {
+                format!("\\Cf\\ormClearSession({})", get(args, 0))
+            }
+        }
+        "ORMCLOSESESSION" => {
+            if args.is_empty() {
+                "\\Cf\\ormCloseSession()".to_string()
+            } else {
+                format!("\\Cf\\ormCloseSession({})", get(args, 0))
+            }
+        }
+        "ORMCLOSEALLSESSIONS" => "\\Cf\\ormCloseAllSessions()".to_string(),
+        "ORMRELOAD" => "\\Cf\\ormReload()".to_string(),
+        "ORMGETSESSION" => {
+            if args.is_empty() {
+                "\\Cf\\ormGetSession()".to_string()
+            } else {
+                format!("\\Cf\\ormGetSession({})", get(args, 0))
+            }
+        }
+        "ORMGETSESSIONFACTORY" => {
+            if args.is_empty() {
+                "\\Cf\\ormGetSessionFactory()".to_string()
+            } else {
+                format!("\\Cf\\ormGetSessionFactory({})", get(args, 0))
+            }
+        }
+        "ORMEVICTENTITY" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\ormEvictEntity({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\ormEvictEntity({})", get(args, 0))
+            }
+        }
+        "ORMEVICTCOLLECTION" => {
+            let n = args.len().min(3);
+            if n == 0 {
+                "\\Cf\\ormEvictCollection('', '')".to_string()
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\ormEvictCollection({})", parts.join(", "))
+            }
+        }
+        "ORMEVICTQUERIES" => {
+            let n = args.len().min(2);
+            if n == 0 {
+                "\\Cf\\ormEvictQueries()".to_string()
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\ormEvictQueries({})", parts.join(", "))
+            }
+        }
+        "ORMINDEX" => {
+            if args.is_empty() {
+                "\\Cf\\ormIndex()".to_string()
+            } else {
+                format!("\\Cf\\ormIndex({})", get(args, 0))
+            }
+        }
+        "ORMINDEXPURGE" => {
+            if args.is_empty() {
+                "\\Cf\\ormIndexPurge()".to_string()
+            } else {
+                format!("\\Cf\\ormIndexPurge({})", get(args, 0))
+            }
+        }
+        "ORMSEARCH" => {
+            let n = args.len().min(4);
+            if n == 0 {
+                "\\Cf\\ormSearch('')".to_string()
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\ormSearch({})", parts.join(", "))
+            }
+        }
+        "ORMSEARCHOFFLINE" => {
+            let n = args.len().min(4);
+            if n == 0 {
+                "\\Cf\\ormSearchOffline('')".to_string()
+            } else {
+                let parts: Vec<_> = (0..n).map(|i| get(args, i)).collect();
+                format!("\\Cf\\ormSearchOffline({})", parts.join(", "))
+            }
+        }
+
         // Spreadsheet
         "SPREADSHEETNEW" => {
             if args.is_empty() {

@@ -34,6 +34,8 @@ pub const GROUP_ORDER: &[&str] = &[
     "spreadsheet",
     "report",
     "schedule",
+    "search",
+    "orm",
     "ui",
     "app",
     "meta",
@@ -90,6 +92,16 @@ pub fn inline_groups(groups: &[&str]) -> String {
         "<?php\n// Cf runtime (embedded groups, inline mode) — load at most once per request\nnamespace Cf {\nif (!\\defined('CF_RUNTIME_LOADED')) {\n\\define('CF_RUNTIME_LOADED', 1);\n// Optional Composer libs (dompdf, phpspreadsheet, …)\nforeach ([\\dirname(__DIR__) . '/vendor/autoload.php', __DIR__ . '/vendor/autoload.php', __DIR__ . '/Cf/vendor/autoload.php'] as $__cfAutoload) {\n    if (\\is_file($__cfAutoload)) { require_once $__cfAutoload; break; }\n}\nunset($__cfAutoload);\n",
     );
     for g in resolved {
+        // ORM HQL translator companion (tokenizer/rewrite) before orm façade
+        if g == "orm" {
+            if let Some(file) = CF_RUNTIME.get_file("groups/orm_hql.php") {
+                if let Some(src) = file.contents_utf8() {
+                    out.push_str("\n// ---- Cf group: orm_hql ----\n");
+                    out.push_str(&strip_group_header(src));
+                    out.push('\n');
+                }
+            }
+        }
         let Some(file) = group_file(g) else { continue };
         let Some(src) = file.contents_utf8() else { continue };
         out.push_str("\n// ---- Cf group: ");

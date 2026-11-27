@@ -515,6 +515,7 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             functions,
             accessors,
             loc,
+            extra: comp_extra,
             ..
         } => {
             // CF component type name is the .cfc file stem; packages → App\{path}.
@@ -538,7 +539,19 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                     .collect();
                 format!(" implements {}", list.join(", "))
             };
+            let is_persistent = comp_extra
+                .iter()
+                .any(|(k, v)| {
+                    k.eq_ignore_ascii_case("persistent")
+                        && matches!(v.to_lowercase().as_str(), "true" | "yes" | "1")
+                })
+                || comp_extra
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("entityname"));
             w.writeln("#[\\AllowDynamicProperties]", None);
+            if is_persistent {
+                emit_orm_entity_attrs(w, &class_name, comp_extra);
+            }
             w.writeln(
                 &format!("class {}{}{} {{", class_name, ext, imp),
                 Some(loc),
@@ -557,6 +570,9 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
                 None,
             );
             for p in properties {
+                if is_persistent {
+                    emit_orm_property_attrs(w, p, file);
+                }
                 let type_str = p
                     .type_hint
                     .as_deref()
@@ -619,6 +635,31 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
             });
             w.dedent();
             w.writeln("}", None);
+            if is_persistent {
+                let fqcn = emit_ctx::app_type_fqcn(&class_name, file);
+                let ename = comp_extra
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("entityname"))
+                    .map(|(_, v)| v.as_str())
+                    .filter(|s| !s.is_empty());
+                match ename {
+                    Some(en) => w.writeln(
+                        &format!(
+                            "if (\\class_exists('\\\\Cf\\\\Orm', false)) {{ \\Cf\\Orm::registerEntity({}::class, '{}'); }}",
+                            fqcn,
+                            en.replace('\'', "\\'")
+                        ),
+                        None,
+                    ),
+                    None => w.writeln(
+                        &format!(
+                            "if (\\class_exists('\\\\Cf\\\\Orm', false)) {{ \\Cf\\Orm::registerEntity({}::class); }}",
+                            fqcn
+                        ),
+                        None,
+                    ),
+                }
+            }
         }
 
         Statement::InterfaceDecl { name, extends, functions, loc, .. } => {
@@ -3007,6 +3048,56 @@ fn emit_cf_service(
                 w.writeln(&format!("{};", call), Some(loc));
             }
         }
+        "Search" => {
+            // cfindex query="qName" is a variable reference, not a string.
+            let query_lit = attrs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("query"))
+                .and_then(|(_, e)| match e {
+                    Expression::StringLiteral { value, .. } => Some(value.to_lowercase()),
+                    _ => None,
+                });
+            let search_attrs = if act.eq_ignore_ascii_case("index") {
+                if let Some(qname) = query_lit {
+                    let rewritten: Vec<(String, Expression)> = attrs
+                        .iter()
+                        .map(|(k, v)| {
+                            if k.eq_ignore_ascii_case("query")
+                                && matches!(v, Expression::StringLiteral { .. })
+                            {
+                                (
+                                    k.clone(),
+                                    Expression::Variable {
+                                        scope: None,
+                                        name: qname.clone(),
+                                        path: vec![],
+                                        loc: loc.clone(),
+                                    },
+                                )
+                            } else {
+                                (k.clone(), v.clone())
+                            }
+                        })
+                        .collect();
+                    emit_ui_attrs_array(&rewritten, file, diag)
+                } else {
+                    attrs_php.clone()
+                }
+            } else {
+                attrs_php.clone()
+            };
+            let kind = if act.is_empty() {
+                "search"
+            } else {
+                act.as_str()
+            };
+            let call = format!("\\Cf\\Search::run('{}', {})", kind, search_attrs);
+            if let Some(v) = result_var {
+                w.writeln(&format!("${} = {};", v, call), Some(loc));
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
         "Report" => {
             // CF: query="qName" is a variable reference, not a string.
             let query_lit = attrs
@@ -3529,6 +3620,202 @@ fn component_meta_json(
     Value::Object(root).to_string()
 }
 
+/// Doctrine Mapping attributes for `persistent` CFCs.
+fn emit_orm_entity_attrs(
+    w: &mut PhpWriter,
+    class_name: &str,
+    extra: &std::collections::BTreeMap<String, String>,
+) {
+    // Logical CF entityName is registered via Orm::registerEntity alias (not a Doctrine attr).
+    w.writeln("#[\\Doctrine\\ORM\\Mapping\\Entity]", None);
+    let table = extra
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("table") || k.eq_ignore_ascii_case("tablename"))
+        .map(|(_, v)| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(class_name);
+    w.writeln(
+        &format!(
+            "#[\\Doctrine\\ORM\\Mapping\\Table(name: '{}')]",
+            table.replace('\'', "\\'")
+        ),
+        None,
+    );
+}
+
+fn emit_orm_property_attrs(w: &mut PhpWriter, p: &PropertyDecl, file: &str) {
+    let extra = &p.extra;
+    let fieldtype = extra
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("fieldtype"))
+        .map(|(_, v)| v.to_lowercase())
+        .unwrap_or_default();
+    let ormtype = extra
+        .iter()
+        .find(|(k, _)| {
+            k.eq_ignore_ascii_case("ormtype")
+                || k.eq_ignore_ascii_case("sqltype")
+                || k.eq_ignore_ascii_case("dbtype")
+        })
+        .map(|(_, v)| v.as_str())
+        .or(p.type_hint.as_deref())
+        .unwrap_or("string");
+    let dtype = doctrine_type(ormtype);
+
+    let is_assoc = matches!(
+        fieldtype.as_str(),
+        "many-to-one"
+            | "manytoone"
+            | "one-to-many"
+            | "onetomany"
+            | "one-to-one"
+            | "onetoone"
+            | "many-to-many"
+            | "manytomany"
+    );
+
+    if fieldtype == "id" || fieldtype == "rowid" {
+        w.writeln("#[\\Doctrine\\ORM\\Mapping\\Id]", Some(&p.loc));
+        let gen = extra
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("generator"))
+            .map(|(_, v)| v.to_lowercase())
+            .unwrap_or_else(|| "identity".into());
+        let strategy = match gen.as_str() {
+            "assigned" | "assignedgenerator" => "NONE",
+            "uuid" | "guid" | "uuidgenerator" => "CUSTOM",
+            "sequence" | "sequencegenerator" => "SEQUENCE",
+            _ => "IDENTITY",
+        };
+        if strategy != "CUSTOM" {
+            w.writeln(
+                &format!(
+                    "#[\\Doctrine\\ORM\\Mapping\\GeneratedValue(strategy: '{}')]",
+                    strategy
+                ),
+                None,
+            );
+        }
+    }
+
+    if is_assoc {
+        let target = extra
+            .iter()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case("cfc")
+                    || k.eq_ignore_ascii_case("entityname")
+                    || k.eq_ignore_ascii_case("targetentity")
+            })
+            .map(|(_, v)| emit_ctx::app_type_fqcn(v, file))
+            .unwrap_or_else(|| "\\stdClass".into());
+        let mapped_by = extra
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("mappedby"))
+            .map(|(_, v)| v.as_str());
+        let inversed_by = extra
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("inversedby"))
+            .map(|(_, v)| v.as_str());
+        let attr = match fieldtype.as_str() {
+            "many-to-one" | "manytoone" => "ManyToOne",
+            "one-to-many" | "onetomany" => "OneToMany",
+            "one-to-one" | "onetoone" => "OneToOne",
+            _ => "ManyToMany",
+        };
+        let mut args = format!("targetEntity: {}", target);
+        if let Some(m) = mapped_by {
+            args.push_str(&format!(", mappedBy: '{}'", m.replace('\'', "\\'")));
+        }
+        if let Some(m) = inversed_by {
+            args.push_str(&format!(", inversedBy: '{}'", m.replace('\'', "\\'")));
+        }
+        w.writeln(
+            &format!("#[\\Doctrine\\ORM\\Mapping\\{}({})]", attr, args),
+            Some(&p.loc),
+        );
+        if let Some(jc) = extra
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("joincolumn") || k.eq_ignore_ascii_case("fkcolumn"))
+            .map(|(_, v)| v.as_str())
+        {
+            w.writeln(
+                &format!(
+                    "#[\\Doctrine\\ORM\\Mapping\\JoinColumn(name: '{}')]",
+                    jc.replace('\'', "\\'")
+                ),
+                None,
+            );
+        }
+        return;
+    }
+
+    // Skip non-persistent helper props
+    if fieldtype == "none" {
+        return;
+    }
+
+    let mut col_args = format!("type: '{}'", dtype.replace('\'', "\\'"));
+    if let Some(col) = extra
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("column") || k.eq_ignore_ascii_case("columnname"))
+        .map(|(_, v)| v.as_str())
+    {
+        col_args = format!("name: '{}', {}", col.replace('\'', "\\'"), col_args);
+    }
+    if let Some(len) = extra
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("length"))
+        .map(|(_, v)| v.as_str())
+    {
+        if len.chars().all(|c| c.is_ascii_digit()) {
+            col_args.push_str(&format!(", length: {}", len));
+        }
+    }
+    if let Some(nn) = extra
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("notnull") || k.eq_ignore_ascii_case("nullable"))
+    {
+        let null_false = matches!(nn.1.to_lowercase().as_str(), "true" | "yes" | "1")
+            && nn.0.eq_ignore_ascii_case("notnull")
+            || matches!(nn.1.to_lowercase().as_str(), "false" | "no" | "0")
+                && nn.0.eq_ignore_ascii_case("nullable");
+        if null_false {
+            col_args.push_str(", nullable: false");
+        } else if nn.0.eq_ignore_ascii_case("nullable")
+            && matches!(nn.1.to_lowercase().as_str(), "true" | "yes" | "1")
+        {
+            col_args.push_str(", nullable: true");
+        }
+    }
+    if extra.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("unique") && matches!(v.to_lowercase().as_str(), "true" | "yes" | "1")
+    }) {
+        col_args.push_str(", unique: true");
+    }
+    w.writeln(
+        &format!("#[\\Doctrine\\ORM\\Mapping\\Column({})]", col_args),
+        Some(&p.loc),
+    );
+}
+
+fn doctrine_type(cf: &str) -> &'static str {
+    match cf.to_lowercase().as_str() {
+        "int" | "integer" | "numeric" | "long" => "integer",
+        "short" | "smallint" => "smallint",
+        "bigint" => "bigint",
+        "double" | "float" | "decimal" | "big_decimal" => "float",
+        "boolean" | "bool" | "yes_no" | "true_false" => "boolean",
+        "date" => "date",
+        "timestamp" | "datetime" | "calendar" => "datetime",
+        "time" => "time",
+        "binary" | "blob" | "clob" => "text",
+        "text" | "longtext" => "text",
+        "uuid" | "guid" => "guid",
+        "json" | "struct" => "json",
+        _ => "string",
+    }
+}
+
 /// Auto `getX()` / `setX($value)` for `accessors="true"` components and per-property
 /// `getter`/`setter` flags. Skipped when the CFC already defines a same-named method.
 fn emit_property_accessors(
@@ -3915,12 +4202,32 @@ fn emit_cf_query(
             Some(loc),
         );
     } else if dbtype == Some("hql") {
+        let rt = return_type
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| "query".into());
+        // Turn CF queryparam placeholders into JDBC-style ? and collect values.
+        w.writeln(
+            &format!("$__cf_hql_binds = {};", binds_expr),
+            Some(loc),
+        );
+        w.writeln(
+            "$__cf_hql_params = []; foreach ($__cf_hql_binds as $__b) { $__cf_hql_params[] = $__b['v'] ?? null; }",
+            None,
+        );
         w.writeln(
             &format!(
-                "/* UNSUPPORTED dbtype=hql */ ${} = \\Cf\\query_from_rows([]); $meta = [];",
-                result_var
+                "$__cf_hql_sql = str_replace('__CF_PARAM__', '?', {});",
+                sql_expr
             ),
-            Some(loc),
+            None,
+        );
+        w.writeln(
+            &format!(
+                "${} = \\Cf\\Orm::queryHql($__cf_hql_sql, $__cf_hql_params, '{}'); $meta = ['cached'=>false,'sql'=>$__cf_hql_sql];",
+                result_var,
+                rt.replace('\'', "\\'")
+            ),
+            None,
         );
     } else {
         let ds = match datasource {
@@ -3937,30 +4244,32 @@ fn emit_cf_query(
         );
     }
 
-    if let Some(rt) = return_type {
-        let rt_l = rt.to_lowercase();
-        match rt_l.as_str() {
-            "query" | "" => {}
-            "array" => {
-                w.writeln(
-                    &format!("${} = \\Cf\\query_to_array(${});", result_var, result_var),
-                    Some(loc),
-                );
-            }
-            "struct" | "structure" => {
-                w.writeln(
-                    &format!("${} = \\Cf\\query_to_struct(${});", result_var, result_var),
-                    Some(loc),
-                );
-            }
-            other => {
-                w.writeln(
-                    &format!(
-                        "/* cfquery returntype='{}' not coerced */",
-                        other.replace('\'', "\\'")
-                    ),
-                    Some(loc),
-                );
+    if dbtype != Some("hql") {
+        if let Some(rt) = return_type {
+            let rt_l = rt.to_lowercase();
+            match rt_l.as_str() {
+                "query" | "" => {}
+                "array" => {
+                    w.writeln(
+                        &format!("${} = \\Cf\\query_to_array(${});", result_var, result_var),
+                        Some(loc),
+                    );
+                }
+                "struct" | "structure" => {
+                    w.writeln(
+                        &format!("${} = \\Cf\\query_to_struct(${});", result_var, result_var),
+                        Some(loc),
+                    );
+                }
+                other => {
+                    w.writeln(
+                        &format!(
+                            "/* cfquery returntype='{}' not coerced */",
+                            other.replace('\'', "\\'")
+                        ),
+                        Some(loc),
+                    );
+                }
             }
         }
     }

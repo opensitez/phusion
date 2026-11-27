@@ -133,10 +133,9 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_spreadsheet => lower_cf_spreadsheet(inner, file, l),
         Rule::cf_report => lower_cf_report(inner, file, l),
         Rule::cf_schedule => lower_cf_schedule(inner, file, l),
-        // Deferred: Verity-style search
-        Rule::cf_collection | Rule::cf_index | Rule::cf_search => {
-            unsupported_tag_stmt(inner, file, diag, l)
-        }
+        Rule::cf_collection => lower_cf_search_service(inner, file, "collection", l),
+        Rule::cf_index => lower_cf_search_service(inner, file, "index", l),
+        Rule::cf_search => lower_cf_search_service(inner, file, "search", l),
         _ => Statement::ErrorNode {
             message: format!("Unexpected rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -2349,6 +2348,36 @@ fn lower_cf_schedule(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Stateme
         attrs: attrs_to_expr_pairs(raw, &l),
         body: vec![],
         result: None,
+        loc: l,
+    }
+}
+
+/// `<cfcollection>` / `<cfindex>` / `<cfsearch>` → `\Cf\Search::run`
+fn lower_cf_search_service(
+    pair: Pair<Rule>,
+    file: &str,
+    kind: &str,
+    l: SourceLocation,
+) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let result = match kind {
+        "search" => get_attr(&raw, "name"),
+        "collection" => {
+            let action = get_attr(&raw, "action").unwrap_or_else(|| "list".to_string());
+            if action.eq_ignore_ascii_case("list") || action.eq_ignore_ascii_case("categorylist") {
+                get_attr(&raw, "name")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    Statement::Service {
+        class: "Search".into(),
+        action: kind.into(),
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body: vec![],
+        result,
         loc: l,
     }
 }

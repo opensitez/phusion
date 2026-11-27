@@ -768,6 +768,40 @@ fn lower_stmt_script_tag(
             body: vec![],
             loc: l,
         },
+        "collection" => {
+            let action = get_attr(&attrs, "action").unwrap_or_else(|| "list".to_string());
+            let result = if action.eq_ignore_ascii_case("list")
+                || action.eq_ignore_ascii_case("categorylist")
+            {
+                get_attr(&attrs, "name")
+            } else {
+                None
+            };
+            Statement::Service {
+                class: "Search".into(),
+                action: "collection".into(),
+                result,
+                attrs: attrs_to_service_pairs(attrs, &l),
+                body: vec![],
+                loc: l,
+            }
+        }
+        "index" => Statement::Service {
+            class: "Search".into(),
+            action: "index".into(),
+            result: None,
+            attrs: attrs_to_service_pairs(attrs, &l),
+            body: vec![],
+            loc: l,
+        },
+        "search" => Statement::Service {
+            class: "Search".into(),
+            action: "search".into(),
+            result: get_attr(&attrs, "name"),
+            attrs: attrs_to_service_pairs(attrs, &l),
+            body: vec![],
+            loc: l,
+        },
         "mail" => Statement::Mail {
             to: get_attr_expr(&attrs, "to").unwrap_or(Expression::StringLiteral {
                 value: String::new(),

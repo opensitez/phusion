@@ -159,3 +159,23 @@ fn unsupported_tag_emits_comment() {
     assert!(php.contains("UNSUPPORTED") || php.contains("ERROR"),
         "expected unsupported/error comment in:\n{}", php);
 }
+
+#[test]
+fn persistent_cfc_emits_doctrine_attrs() {
+    let php = transpile_fixture(
+        r#"<cfcomponent persistent="true" table="products" entityName="Product">
+  <cfproperty name="id" fieldtype="id" generator="identity" ormtype="integer">
+  <cfproperty name="name" ormtype="string" length="100">
+</cfcomponent>"#,
+    );
+    assert!(
+        php.contains("Doctrine\\ORM\\Mapping\\Entity"),
+        "missing Entity attr:\n{php}"
+    );
+    assert!(php.contains("registerEntity"), "missing registerEntity:\n{php}");
+    assert!(
+        php.contains("Mapping\\Column") || php.contains("Mapping\\Id"),
+        "missing column/id:\n{php}"
+    );
+}
+

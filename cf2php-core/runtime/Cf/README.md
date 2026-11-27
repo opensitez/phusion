@@ -32,9 +32,11 @@ Hand-written PHP compatibility layer for cf2php. Think **small Symfony-like comp
 | cache | cfcache + cflock |
 | async | cfthread |
 | schedule | cfschedule + `cron.php` runner |
+| search | cfcollection / cfindex / cfsearch (SQLite FTS; Office/PDF extract) |
 | net | cfhttp / cfmail (SMTP) / cfpop / cfimap |
 | crypto | encrypt / decrypt / hmac |
 | pdf | cfpdf / cfdocument / cfhtmltopdf via Composer `dompdf/dompdf` |
+| orm | CF ORM (`entity*`, `ormExecuteQuery`, `cfquery dbtype=hql`) via Doctrine; HQL→DQL in `orm_hql.php` (+ `symfony/cache`, `symfony/var-exporter`) |
 
 ### Optional Composer deps
 
@@ -46,7 +48,7 @@ Hand-written PHP compatibility layer for cf2php. Think **small Symfony-like comp
 | `runtime/composer.json` / `.lock` | Local only (gitignored) — cargo build syncs json; `composer install -d runtime` makes lock/vendor for smoke |
 | Converted app / `Cf/composer.json` | Written at transpile from the same catalog; app owner runs `composer install` (their lock) |
 
-Enabled today: **dompdf** (`pdf`), **phpoffice/phpspreadsheet** (`spreadsheet`), **phpoffice/phpword** (`word` → RTF/DOCX). **`cfreport`** / migration-friendly **`cfdocument format=rtf|docx|html`** → `\Cf\Report`. Declarative **`.report.json`** specs (`fields`, `bands`, nested `groupby`, aggregates incl. `count_distinct`, charts, crosstabs, running totals / percent-of-total, calc columns, row `filter`, group header/footer templates, page breaks + PDF page numbers, themes/rowstyles, `format=xml`, CSS file `style=`, `$P{}`/`$V{}`/`$F{}`, …) are the target for a future CFR migrator — see `groups/report.php` header. Tag attrs still work without a JSON file. **`cfcontent`** → `\Cf\Content`. Not Adobe `.cfr` / Crystal `.rpt` at runtime. To add another lib: enable a row in `composer.libs.json`, implement the group, rebuild.
+Enabled today: **dompdf** (`pdf`), **phpoffice/phpspreadsheet** (`spreadsheet`), **phpoffice/phpword** (`word` → RTF/DOCX), **smalot/pdfparser** (`pdf-parse` → cfindex PDF text), **doctrine/orm** (`orm` + cache/lazy helpers). **`cfreport`** / migration-friendly **`cfdocument format=rtf|docx|html`** → `\Cf\Report`. Declarative **`.report.json`** specs (`fields`, `bands`, nested `groupby`, aggregates incl. `count_distinct`, charts, crosstabs, running totals / percent-of-total, calc columns, row `filter`, group header/footer templates, page breaks + PDF page numbers, themes/rowstyles, `format=xml`, CSS file `style=`, `$P{}`/`$V{}`/`$F{}`, …) are the target for a future CFR migrator — see `groups/report.php` header. Tag attrs still work without a JSON file. **`cfcontent`** → `\Cf\Content`. Not Adobe `.cfr` / Crystal `.rpt` at runtime. **ORM:** set `this.ormEnabled` / `this.ormsettings` in Application; persistent CFCs emit Doctrine attributes; see `groups/orm.php` and `specs/orm.md`. To add another lib: enable a row in `composer.libs.json`, implement the group, rebuild.
 
 ### PDF passwords (Dompdf)
 

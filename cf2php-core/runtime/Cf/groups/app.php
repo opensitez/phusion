@@ -95,6 +95,10 @@ final class Config
                 self::$data['mappings'] = $v;
             } elseif ($lk === 'customtagpaths') {
                 self::$data['customTagPaths'] = $v;
+            } elseif ($lk === 'ormenabled') {
+                self::$data['ormEnabled'] = to_bool($v);
+            } elseif ($lk === 'ormsettings') {
+                self::$data['ormSettings'] = $v;
             } else {
                 self::$data[(string) $k] = $v;
             }
@@ -159,6 +163,18 @@ final class Config
                     ));
                 }
             }
+        }
+
+        // ORM bootstrap (optional Doctrine)
+        $ormOn = !empty(self::$data['ormEnabled'])
+            || isset(self::$data['ormSettings'])
+            || isset(self::$data['ormsettings']);
+        if ($ormOn && \class_exists(Orm::class, false)) {
+            $ormCfg = as_array(self::$data['ormSettings'] ?? self::$data['ormsettings'] ?? []);
+            if (!isset($ormCfg['datasource']) && isset(self::$data['datasource'])) {
+                $ormCfg['datasource'] = self::$data['datasource'];
+            }
+            Orm::configure($ormCfg);
         }
 
         // Keep legacy bag in sync for get_application_settings during migration.

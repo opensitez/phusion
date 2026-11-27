@@ -24,6 +24,38 @@
       "group": "report",
       "description": "cfreport format=rtf|docx (PHPWord)",
       "enabled": true
+    },
+    {
+      "id": "pdf-parse",
+      "package": "smalot/pdfparser",
+      "version": "^2.0",
+      "group": "search",
+      "description": "cfindex PDF text extraction (Dompdf is write-only)",
+      "enabled": true
+    },
+    {
+      "id": "orm",
+      "package": "doctrine/orm",
+      "version": "^3.0",
+      "group": "orm",
+      "description": "CF ORM (entity*, ormExecuteQuery) via Doctrine",
+      "enabled": true
+    },
+    {
+      "id": "orm-cache",
+      "package": "symfony/cache",
+      "version": "^7.0",
+      "group": "orm",
+      "description": "Required by Doctrine ORMSetup metadata cache",
+      "enabled": true
+    },
+    {
+      "id": "orm-lazy",
+      "package": "symfony/var-exporter",
+      "version": "^7.0",
+      "group": "orm",
+      "description": "Required by Doctrine ORM lazy ghosts / proxies",
+      "enabled": true
     }
   ]
 }

@@ -30,12 +30,19 @@ $dir = __DIR__ . '/groups';
 $all = [
     'core', 'struct', 'array', 'date', 'query', 'sql', 'xml',
     'io', 'media', 'cache', 'async', 'net', 'auth', 'crypto', 'pdf', 'spreadsheet', 'report',
-    'schedule', 'ui', 'app', 'meta', 'rest',
+    'schedule', 'search', 'orm', 'ui', 'app', 'meta', 'rest',
 ];
 $want = $cfGroups === null ? $all : $cfGroups;
 foreach ($all as $g) {
     if (!\in_array($g, $want, true)) {
         continue;
+    }
+    // ORM HQL translator ships beside orm.php (not a separate GROUP_ORDER entry)
+    if ($g === 'orm') {
+        $hql = $dir . '/orm_hql.php';
+        if (\is_file($hql)) {
+            require_once $hql;
+        }
     }
     $path = $dir . '/' . $g . '.php';
     if (\is_file($path)) {
