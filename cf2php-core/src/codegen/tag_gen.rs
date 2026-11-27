@@ -983,11 +983,14 @@ fn emit_statement_ctx(stmt: &Statement, w: &mut PhpWriter, file: &str, diag: &mu
         }
 
         Statement::Abort { status_code, message: _, loc } => {
-            if let Some(sc) = status_code {
-                let code = expr_gen::emit_expr(sc, file, diag);
-                w.writeln(&format!("http_response_code({});", code), Some(loc));
-            }
-            w.writeln("exit();", Some(loc));
+            let status = status_code
+                .as_ref()
+                .map(|sc| expr_gen::emit_expr(sc, file, diag))
+                .unwrap_or_else(|| "null".to_string());
+            w.writeln(
+                &format!("\\Cf\\cf_abort({}, 'abort');", status),
+                Some(loc),
+            );
         }
 
         Statement::Location { url, loc, .. } => {

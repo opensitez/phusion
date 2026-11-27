@@ -2097,14 +2097,122 @@ function json_ready($v)
     return $v;
 }
 
-function serialize_json($v): string
+/**
+ * CF SerializeJSON(data [, queryFormat]).
+ * queryFormat: true|"column", false|"row", or "struct". Default from
+ * this.serialization.serializeQueryAs (else "row").
+ */
+function serialize_json($v, $queryFormat = null): string
 {
+    if ($queryFormat === null && \class_exists(__NAMESPACE__.'\\Config', false)) {
+        $ser = Config::get('serialization');
+        if (\is_array($ser) || $ser instanceof \ArrayAccess) {
+            $ser = as_array($ser);
+            foreach ($ser as $sk => $sv) {
+                if (\strcasecmp((string) $sk, 'serializeQueryAs') === 0
+                    || \strcasecmp((string) $sk, 'serializequeryas') === 0) {
+                    $queryFormat = $sv;
+                    break;
+                }
+            }
+        }
+    }
+    if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($v)) {
+        $ready = query_json_shape($v, $queryFormat);
+    } else {
+        $ready = json_ready($v);
+    }
     $flags = JSON_UNESCAPED_UNICODE;
     if (\defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
         $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
     }
-    $json = \json_encode(json_ready($v), $flags);
+    $json = \json_encode($ready, $flags);
     return $json === false ? 'null' : $json;
+}
+
+/** cfabort / abort() — fires Application.onAbort then exits. */
+function cf_abort($statusCode = null, $reason = 'abort'): void
+{
+    if (\class_exists(__NAMESPACE__.'\\Kernel', false)) {
+        $app = Kernel::hooks();
+        if ($app && \method_exists($app, 'onAbort')) {
+            try {
+                $app->onAbort($reason);
+            } catch (\Throwable $e) { /* ignore abort-hook errors */ }
+        }
+    }
+    if ($statusCode !== null && $statusCode !== '') {
+        if (!\headers_sent()) {
+            \http_response_code((int) $statusCode);
+        }
+    }
+    exit();
+}
+
+/**
+ * Apply this.scriptProtect to url/form/cgi (and cookie when listed).
+ * Values: true/"all", false, or "form,url,cgi".
+ */
+function script_protect_apply($setting): void
+{
+    if ($setting === null || $setting === false || $setting === '' || $setting === 0) {
+        return;
+    }
+    $scopes = [];
+    if ($setting === true || $setting === 1
+        || (\is_string($setting) && \strcasecmp($setting, 'all') === 0)
+        || (\is_string($setting) && \strcasecmp($setting, 'true') === 0)
+        || (\is_string($setting) && \strcasecmp($setting, 'yes') === 0)) {
+        $scopes = ['form', 'url', 'cgi', 'cookie'];
+    } elseif (\is_string($setting)) {
+        foreach (\preg_split('/\s*,\s*/', $setting) ?: [] as $p) {
+            $p = \strtolower(\trim($p));
+            if ($p !== '') {
+                $scopes[] = $p;
+            }
+        }
+    } elseif (\is_array($setting) || $setting instanceof \ArrayAccess) {
+        foreach (as_array($setting) as $p) {
+            $scopes[] = \strtolower(\trim((string) $p));
+        }
+    }
+    foreach ($scopes as $scope) {
+        if ($scope === 'url' || $scope === 'get') {
+            script_protect_scrub_array($_GET);
+        } elseif ($scope === 'form' || $scope === 'post') {
+            script_protect_scrub_array($_POST);
+        } elseif ($scope === 'cookie') {
+            script_protect_scrub_array($_COOKIE);
+        } elseif ($scope === 'cgi') {
+            // Only scrub common request-derived CGI fields (not SERVER_SOFTWARE etc.).
+            foreach (['QUERY_STRING', 'HTTP_REFERER', 'HTTP_USER_AGENT', 'PATH_INFO', 'REQUEST_URI'] as $k) {
+                if (isset($_SERVER[$k]) && \is_string($_SERVER[$k])) {
+                    $_SERVER[$k] = script_protect_scrub_string($_SERVER[$k]);
+                }
+            }
+        }
+    }
+}
+
+function script_protect_scrub_array(array &$bag): void
+{
+    foreach ($bag as $k => $v) {
+        if (\is_array($v)) {
+            script_protect_scrub_array($bag[$k]);
+        } elseif (\is_string($v)) {
+            $bag[$k] = script_protect_scrub_string($v);
+        }
+    }
+}
+
+function script_protect_scrub_string(string $s): string
+{
+    // CF-ish: strip script/object/embed/applet tags and javascript: URLs.
+    $s = \preg_replace('#<\s*(script|object|embed|applet|iframe)[^>]*>.*?<\s*/\s*\1\s*>#is', '', $s) ?? $s;
+    $s = \preg_replace('#<\s*(script|object|embed|applet|iframe)[^>]*/?\s*>#is', '', $s) ?? $s;
+    $s = \preg_replace('#javascript\s*:#i', '', $s) ?? $s;
+    $s = \preg_replace('#\bon\w+\s*=#i', '', $s) ?? $s;
+    return $s;
 }
 
 function json_hydrate($v)
@@ -2881,7 +2989,11 @@ function session_invalidate(): bool
     if (session_status() === PHP_SESSION_NONE) {
         @session_start();
     }
-    $_SESSION = [];
+    if (\function_exists(__NAMESPACE__.'\\session_fire_end') && \class_exists(__NAMESPACE__.'\\Kernel', false)) {
+        session_fire_end(Kernel::hooks());
+    } else {
+        $_SESSION = [];
+    }
     if (ini_get('session.use_cookies')) {
         $p = session_get_cookie_params();
         setcookie(session_name(), '', [
@@ -2893,7 +3005,7 @@ function session_invalidate(): bool
             'samesite' => $p['samesite'] ?? 'Lax',
         ]);
     }
-    return session_destroy();
+    return @session_destroy();
 }
 
 function session_rotate(): bool

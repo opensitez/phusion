@@ -310,6 +310,12 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                     return folded;
                 }
             }
+            // createObject("component", "pkg.Foo") with static names → `new \App\…`
+            if upper_name == "CREATEOBJECT" {
+                if let Some(folded) = try_fold_create_object(args, file, diag) {
+                    return folded;
+                }
+            }
 
             if matches!(upper_name.as_str(), "VALUELIST" | "QUOTEDVALUELIST") {
                 if let Some(Argument::Positional(col_expr)) = args.first() {
@@ -1210,6 +1216,59 @@ fn try_fold_cf_string_expr(
     }
 }
 
+fn string_literal_value(expr: &Expression) -> Option<&str> {
+    match expr {
+        Expression::StringLiteral { value, .. } => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+/// Static `createObject("component", "pkg.Foo")` / `createObject("Foo")` → `new \App\…`.
+/// Dynamic names and non-component types fall through to `\Cf\create_object`.
+fn try_fold_create_object(
+    args: &[Argument],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Option<String> {
+    let lit = |i: usize| positional_arg(args, i).and_then(string_literal_value);
+    let (comp_path, ctor_start) = match args.len() {
+        0 => return None,
+        1 => {
+            // createObject("pkg.Foo") — CF defaults type to component
+            (lit(0)?, 1)
+        }
+        _ => {
+            let type_s = lit(0)?;
+            if !type_s.eq_ignore_ascii_case("component") {
+                return None;
+            }
+            (lit(1)?, 2)
+        }
+    };
+    // Same static-name guard as Expression::New
+    if comp_path.is_empty()
+        || !comp_path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '\\' || c == '/')
+    {
+        return None;
+    }
+    let fqcn = emit_ctx::app_type_fqcn(comp_path, file);
+    emit_ctx::cf_use("app");
+    let mut ctor: Vec<String> = Vec::new();
+    for i in ctor_start..args.len() {
+        let e = positional_arg(args, i)?;
+        ctor.push(emit_expr(e, file, diag));
+    }
+    // Silence unused if somehow empty path — already guarded
+    let _ = comp_path;
+    if ctor.is_empty() {
+        Some(format!("new {}()", fqcn))
+    } else {
+        Some(format!("new {}({})", fqcn, ctor.join(", ")))
+    }
+}
+
 fn positional_arg(args: &[Argument], i: usize) -> Option<&Expression> {
     match args.get(i) {
         Some(Argument::Positional(e)) => Some(e),
@@ -1360,6 +1419,25 @@ mod fold_tests {
         assert!(
             php3.contains("apply") || php3.contains("definitelyNotACfBuiltin"),
             "expected UDF fallthrough, got:\n{php3}"
+        );
+    }
+
+    #[test]
+    fn create_object_static_component_folds_to_new() {
+        let php = gen_expr(r#"createObject("component", "pkg.Greeter")"#);
+        assert!(
+            php.contains("$x = new \\App\\pkg\\Greeter();"),
+            "static createObject should fold to new, got:\n{php}"
+        );
+        let php2 = gen_expr(r#"createObject("Counter")"#);
+        assert!(
+            php2.contains("$x = new ") && php2.contains("Counter();"),
+            "single-arg createObject should fold to new, got:\n{php2}"
+        );
+        let php3 = gen_expr(r#"createObject("java", "java.lang.String")"#);
+        assert!(
+            php3.contains("$x = \\Cf\\create_object("),
+            "java createObject should stay as factory, got:\n{php3}"
         );
     }
 

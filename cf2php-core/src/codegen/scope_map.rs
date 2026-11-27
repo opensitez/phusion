@@ -74,8 +74,9 @@ pub fn map_scope(
         "local" => format!("$local['{}']", name.to_lowercase()),
         "arguments" => format!("$arguments['{}']", name.to_lowercase()),
 
-        "url" => format!("$_GET['{}']", name),
-        "form" => format!("$_POST['{}']", name),
+        // CF url/form/cookie are case-insensitive — SuperBag wraps $_GET/$_POST/$_COOKIE.
+        "url" => format!("\\Cf\\SuperBag::bag('get')['{}']", name.to_lowercase()),
+        "form" => format!("\\Cf\\SuperBag::bag('post')['{}']", name.to_lowercase()),
         "session" => format!("$_SESSION['{}']", name),
         // CF application / request scopes are case-insensitive like variables.
         "application" => format!(
@@ -83,7 +84,7 @@ pub fn map_scope(
             name.to_lowercase()
         ),
         "request" => format!("\\Cf\\Request::bag()['{}']", name.to_lowercase()),
-        "cookie" => format!("$_COOKIE['{}']", name),
+        "cookie" => format!("\\Cf\\SuperBag::bag('cookie')['{}']", name.to_lowercase()),
         // `this.foo` → real PHP property (lowercased; AllowDynamicProperties for undeclared).
         "this" => format!("$this->{}", name.to_lowercase()),
 
@@ -155,7 +156,7 @@ mod tests {
 
     #[test]
     fn bare_variable() {
-        assert_eq!(map("", "myVar"), "$myVar");
+        assert_eq!(map("", "myVar"), "$myvar");
     }
 
     #[test]
@@ -165,12 +166,21 @@ mod tests {
 
     #[test]
     fn url_scope() {
-        assert_eq!(map("url", "id"), "$_GET['id']");
+        assert_eq!(map("url", "id"), "\\Cf\\SuperBag::bag('get')['id']");
+        assert_eq!(map("url", "Foo"), "\\Cf\\SuperBag::bag('get')['foo']");
     }
 
     #[test]
     fn form_scope() {
-        assert_eq!(map("form", "email"), "$_POST['email']");
+        assert_eq!(map("form", "email"), "\\Cf\\SuperBag::bag('post')['email']");
+    }
+
+    #[test]
+    fn cookie_scope() {
+        assert_eq!(
+            map("cookie", "CFID"),
+            "\\Cf\\SuperBag::bag('cookie')['cfid']"
+        );
     }
 
     #[test]

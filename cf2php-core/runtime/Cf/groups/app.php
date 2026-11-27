@@ -99,9 +99,16 @@ final class Config
                 self::$data['ormEnabled'] = to_bool($v);
             } elseif ($lk === 'ormsettings') {
                 self::$data['ormSettings'] = $v;
+            } elseif ($lk === 'serialization') {
+                self::$data['serialization'] = $v;
             } else {
                 self::$data[(string) $k] = $v;
             }
+        }
+
+        // Apply scriptProtect scrubbing once settings are in.
+        if (\array_key_exists('scriptProtect', self::$data) || \array_key_exists('scriptprotect', self::$data)) {
+            script_protect_apply(self::$data['scriptProtect'] ?? self::$data['scriptprotect'] ?? null);
         }
 
         $name = (string) (self::$data['name'] ?? '');
@@ -519,6 +526,105 @@ final class Request implements \ArrayAccess, \IteratorAggregate, \Countable
     }
 }
 
+/* ─── SuperBag (case-insensitive url / form / cookie over $_GET/$_POST/$_COOKIE) ─ */
+
+final class SuperBag implements \ArrayAccess, \IteratorAggregate, \Countable
+{
+    /** @var array<string,self> */
+    private static array $bags = [];
+    private string $kind;
+
+    private function __construct(string $kind)
+    {
+        $this->kind = $kind;
+    }
+
+    /** @param string $kind get|post|cookie */
+    public static function bag(string $kind): self
+    {
+        $k = \strtolower($kind);
+        if ($k === 'url') {
+            $k = 'get';
+        }
+        if ($k === 'form') {
+            $k = 'post';
+        }
+        if (!isset(self::$bags[$k])) {
+            self::$bags[$k] = new self($k);
+        }
+        return self::$bags[$k];
+    }
+
+    /** @return array<string|int,mixed> */
+    private function &store(): array
+    {
+        if ($this->kind === 'get') {
+            return $_GET;
+        }
+        if ($this->kind === 'post') {
+            return $_POST;
+        }
+        return $_COOKIE;
+    }
+
+    private function resolveKey($offset): string
+    {
+        $want = (string) $offset;
+        $store = &$this->store();
+        if (\array_key_exists($want, $store)) {
+            return $want;
+        }
+        foreach ($store as $k => $_) {
+            if (\is_string($k) && \strcasecmp($k, $want) === 0) {
+                return $k;
+            }
+        }
+        return \strtolower($want);
+    }
+
+    public function offsetExists($offset): bool
+    {
+        $store = &$this->store();
+        $key = $this->resolveKey($offset);
+        return \array_key_exists($key, $store);
+    }
+
+    #[\ReturnTypeWillChange]
+    public function &offsetGet($offset)
+    {
+        $store = &$this->store();
+        $key = $this->resolveKey($offset);
+        if (!\array_key_exists($key, $store)) {
+            $store[$key] = null;
+        }
+        return $store[$key];
+    }
+
+    public function offsetSet($offset, $value): void
+    {
+        $store = &$this->store();
+        $key = $this->resolveKey($offset);
+        $store[$key] = $value;
+    }
+
+    public function offsetUnset($offset): void
+    {
+        $store = &$this->store();
+        $key = $this->resolveKey($offset);
+        unset($store[$key]);
+    }
+
+    public function getIterator(): \Traversable
+    {
+        return new \ArrayIterator($this->store());
+    }
+
+    public function count(): int
+    {
+        return \count($this->store());
+    }
+}
+
 /* ─── Kernel (boot / run / find Application) ──────────────────────────────── */
 
 final class Kernel
@@ -604,6 +710,13 @@ final class Kernel
         ensure_component_autoload();
         $appName = (string) (self::$appName ?: ($GLOBALS['app_name'] ?? 'default'));
         try {
+            // Expired application → onApplicationEnd then clear start flag.
+            if ($app && \method_exists($app, 'onApplicationEnd') && app_has_started($appRoot, $appName) && app_is_expired($appRoot, $appName)) {
+                try {
+                    $app->onApplicationEnd(ApplicationScope::bag());
+                } catch (\Throwable $e) { /* ignore end-hook errors */ }
+                app_clear_started($appRoot, $appName);
+            }
             if ($app && \method_exists($app, 'onApplicationStart') && !app_has_started($appRoot, $appName)) {
                 $ok = $app->onApplicationStart();
                 if (app_is_falsey($ok)) {
@@ -611,13 +724,23 @@ final class Kernel
                 }
                 app_mark_started($appRoot, $appName);
             }
+            if (\session_status() !== \PHP_SESSION_ACTIVE && !empty(Config::get('sessionManagement'))) {
+                \session_start();
+            }
+            // Expired / invalidated session → onSessionEnd before a fresh onSessionStart.
             if ($app && \method_exists($app, 'onSessionStart')) {
                 if (\session_status() !== \PHP_SESSION_ACTIVE) {
                     \session_start();
                 }
+                if (session_is_expired()) {
+                    session_fire_end($app);
+                }
                 if (empty($_SESSION['onSessionStart'])) {
                     $_SESSION['onSessionStart'] = true;
+                    $_SESSION['__cf_session_started'] = \time();
                     $app->onSessionStart();
+                } else {
+                    $_SESSION['__cf_session_started'] = $_SESSION['__cf_session_started'] ?? \time();
                 }
             }
             if ($app && \method_exists($app, 'onRequestStart')) {
@@ -1839,6 +1962,10 @@ function app_apply_settings($app)
             $opts[$k] = $v;
         }
     }
+    $ser = prop_get($app, 'serialization');
+    if ($ser !== null) {
+        $opts['serialization'] = $ser;
+    }
     return Config::apply($opts);
 }
 
@@ -1876,6 +2003,88 @@ function app_mark_started($appRoot, $appName)
 {
     ApplicationScope::set('onApplicationStart', true);
     @\file_put_contents(app_start_flag_path($appRoot, $appName), (string) \time());
+}
+
+function app_clear_started($appRoot, $appName): void
+{
+    ApplicationScope::set('onApplicationStart', null);
+    $path = app_start_flag_path($appRoot, $appName);
+    if (\is_file($path)) {
+        @\unlink($path);
+    }
+}
+
+/** True when applicationTimeout elapsed since app_mark_started. */
+function app_is_expired($appRoot, $appName): bool
+{
+    $timeout = Config::get('applicationTimeout');
+    $seconds = timespan_to_seconds($timeout);
+    if ($seconds === null || $seconds <= 0) {
+        return false;
+    }
+    $path = app_start_flag_path($appRoot, $appName);
+    if (!\is_file($path)) {
+        return false;
+    }
+    $started = (int) @\file_get_contents($path);
+    if ($started <= 0) {
+        $started = (int) @\filemtime($path);
+    }
+    return $started > 0 && (\time() - $started) >= $seconds;
+}
+
+/** Coerce CF createTimeSpan / seconds / DateInterval-ish values to seconds. */
+function timespan_to_seconds($v): ?int
+{
+    if ($v === null || $v === '' || $v === false) {
+        return null;
+    }
+    if (\is_numeric($v)) {
+        return (int) $v;
+    }
+    if ($v instanceof \DateInterval) {
+        return ($v->d * 86400) + ($v->h * 3600) + ($v->i * 60) + $v->s;
+    }
+    if (\is_object($v) && isset($v->seconds)) {
+        return (int) $v->seconds;
+    }
+    if (\is_array($v) || $v instanceof \ArrayAccess) {
+        $a = as_array($v);
+        if (isset($a['seconds'])) {
+            return (int) $a['seconds'];
+        }
+        $d = (int) ($a['days'] ?? $a['day'] ?? 0);
+        $h = (int) ($a['hours'] ?? $a['hour'] ?? 0);
+        $m = (int) ($a['minutes'] ?? $a['minute'] ?? 0);
+        $s = (int) ($a['seconds'] ?? $a['second'] ?? 0);
+        return $d * 86400 + $h * 3600 + $m * 60 + $s;
+    }
+    return null;
+}
+
+function session_is_expired(): bool
+{
+    if (\session_status() !== \PHP_SESSION_ACTIVE) {
+        return false;
+    }
+    $timeout = Config::get('sessionTimeout');
+    $seconds = timespan_to_seconds($timeout);
+    if ($seconds === null || $seconds <= 0) {
+        return false;
+    }
+    $started = (int) ($_SESSION['__cf_session_started'] ?? 0);
+    return $started > 0 && (\time() - $started) >= $seconds;
+}
+
+function session_fire_end($app): void
+{
+    $sessionCopy = $_SESSION;
+    if ($app && \method_exists($app, 'onSessionEnd')) {
+        try {
+            $app->onSessionEnd($sessionCopy, ApplicationScope::bag());
+        } catch (\Throwable $e) { /* ignore */ }
+    }
+    $_SESSION = [];
 }
 
 function app_include_target($app, $appRoot, $target, $targetPath)

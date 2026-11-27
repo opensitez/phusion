@@ -1719,10 +1719,14 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ECHO" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
         "ABORT" => {
             if args.is_empty() {
-                "(exit())".to_string()
+                "\\Cf\\cf_abort()".to_string()
             } else {
-                // optional showError / status — best-effort exit after echo
-                format!("(echo \\Cf\\Value::string({}), exit())", get(args, 0))
+                // optional showError message — echo then onAbort + exit
+                format!(
+                    "(echo \\Cf\\Value::string({}), \\Cf\\cf_abort(null, {}))",
+                    get(args, 0),
+                    get(args, 0)
+                )
             }
         }
         "THROW" => {
@@ -1786,7 +1790,17 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "WRITELOG" => format!("error_log({})", get(args, 0)),
         // CF writeOutput → echo (Value::string so true→"true", not PHP's "1").
         "WRITEOUTPUT" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
-        "SERIALIZEJSON" => format!("\\Cf\\serialize_json({})", get(args, 0)),
+        "SERIALIZEJSON" => {
+            if args.len() > 1 {
+                format!(
+                    "\\Cf\\serialize_json({}, {})",
+                    get(args, 0),
+                    get(args, 1)
+                )
+            } else {
+                format!("\\Cf\\serialize_json({})", get(args, 0))
+            }
+        }
         "DESERIALIZEJSON" => format!("\\Cf\\deserialize_json({})", get(args, 0)),
         // DOMDocument::loadXML is instance+bool; thin wrap returns the document.
         "XMLPARSE" => format!("\\Cf\\dom_load_xml({})", get(args, 0)),

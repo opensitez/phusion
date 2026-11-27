@@ -342,6 +342,77 @@ function query_from_rows($rows, $columns = null) {
     foreach ($rows as $src) { $row = []; foreach ($columns as $c) { $row[\strtolower($c)] = $src[$c] ?? null; } $data[] = $row; }
     return query_wrap(['query'=>true,'columns'=>$columns,'types'=>[],'data'=>$data,'currentrow'=>1]);
 }
+/**
+ * Shape a CF query for SerializeJSON.
+ * @param mixed $queryFormat true/column, false/row (default), or struct
+ * @return array|object
+ */
+function query_json_shape($q, $queryFormat = null)
+{
+    $fmt = 'row';
+    if ($queryFormat === true || $queryFormat === 1) {
+        $fmt = 'column';
+    } elseif ($queryFormat === false || $queryFormat === 0 || $queryFormat === null || $queryFormat === '') {
+        $fmt = 'row';
+    } else {
+        $s = \strtolower(\trim((string) $queryFormat));
+        if ($s === 'column' || $s === 'columns' || $s === 'true' || $s === 'yes') {
+            $fmt = 'column';
+        } elseif ($s === 'struct' || $s === 'array' || $s === 'row-struct') {
+            $fmt = 'struct';
+        } else {
+            $fmt = 'row';
+        }
+    }
+    $cols = [];
+    foreach (($q['columns'] ?? []) as $c) {
+        $cols[] = \strtoupper((string) $c);
+    }
+    $rows = query_data_get($q);
+    if ($fmt === 'struct') {
+        $out = [];
+        foreach ($rows as $row) {
+            $obj = [];
+            foreach (($q['columns'] ?? []) as $c) {
+                $ck = \strtolower((string) $c);
+                $obj[\strtoupper((string) $c)] = json_ready(query_row_get(as_array($row), $c) ?? ($row[$ck] ?? null));
+            }
+            $out[] = (object) $obj;
+        }
+        return $out;
+    }
+    if ($fmt === 'column') {
+        $data = [];
+        foreach (($q['columns'] ?? []) as $c) {
+            $ck = \strtolower((string) $c);
+            $vals = [];
+            foreach ($rows as $row) {
+                $vals[] = json_ready(query_row_get(as_array($row), $c) ?? ($row[$ck] ?? null));
+            }
+            $data[\strtoupper((string) $c)] = $vals;
+        }
+        return [
+            'ROWCOUNT' => \count($rows),
+            'COLUMNS' => $cols,
+            'DATA' => (object) $data,
+        ];
+    }
+    // row (default)
+    $data = [];
+    foreach ($rows as $row) {
+        $line = [];
+        foreach (($q['columns'] ?? []) as $c) {
+            $ck = \strtolower((string) $c);
+            $line[] = json_ready(query_row_get(as_array($row), $c) ?? ($row[$ck] ?? null));
+        }
+        $data[] = $line;
+    }
+    return [
+        'COLUMNS' => $cols,
+        'DATA' => $data,
+    ];
+}
+
 /** CF `returntype="array"` — list of row structs (associative arrays). */
 function query_to_array($q): array
 {
