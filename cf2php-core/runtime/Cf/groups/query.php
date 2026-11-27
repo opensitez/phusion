@@ -323,6 +323,42 @@ function query_from_rows($rows, $columns = null) {
     foreach ($rows as $src) { $row = []; foreach ($columns as $c) { $row[\strtolower($c)] = $src[$c] ?? null; } $data[] = $row; }
     return query_wrap(['query'=>true,'columns'=>$columns,'types'=>[],'data'=>$data,'currentrow'=>1]);
 }
+/** CF `returntype="array"` — list of row structs (associative arrays). */
+function query_to_array($q): array
+{
+    if (!is_query($q)) {
+        return \array_values(as_array($q));
+    }
+    $out = [];
+    foreach (query_data_get($q) as $row) {
+        $out[] = as_array($row);
+    }
+    return $out;
+}
+
+/**
+ * CF `returntype="struct"` — map keyed by first column (or $keyColumn).
+ * @return Struct
+ */
+function query_to_struct($q, $keyColumn = null)
+{
+    $out = [];
+    if (!is_query($q)) {
+        return new Struct(as_array($q));
+    }
+    $cols = $q['columns'] ?? [];
+    $key = $keyColumn !== null && $keyColumn !== ''
+        ? (string) $keyColumn
+        : (string) ($cols[0] ?? '');
+    $ck = \strtolower($key);
+    foreach (query_data_get($q) as $row) {
+        $row = as_array($row);
+        $k = (string) ($row[$ck] ?? $row[$key] ?? '');
+        $out[$k] = $row;
+    }
+    return new Struct($out);
+}
+
 function query_from_pdo_stmt($stmt, array $rows) {
     if ($rows) return query_from_rows($rows);
     $cols = [];

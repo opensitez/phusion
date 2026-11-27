@@ -2334,6 +2334,29 @@ final class Report
     // ── Charts ──────────────────────────────────────────────────────────
 
     /**
+     * Public SVG chart helper for `<cfchart>` and callers.
+     *
+     * @param list<array{label:string,value:float}> $points
+     * @param array<string,mixed> $opts title, width, height
+     */
+    public static function renderChartSvg(string $type, array $points, array $opts = []): string
+    {
+        if ($points === []) {
+            return '';
+        }
+        $type = \strtolower(\trim($type));
+        $title = (string) ($opts['title'] ?? '');
+        $w = \max(200, (int) ($opts['width'] ?? 560));
+        $h = \max(120, (int) ($opts['height'] ?? 280));
+        return match (true) {
+            \in_array($type, ['pie', 'piechart'], true) => self::svgPie($points, $w, $h, $title, false),
+            \in_array($type, ['doughnut', 'donut'], true) => self::svgPie($points, $w, $h, $title, true),
+            \in_array($type, ['line', 'linechart'], true) => self::svgBarLine($points, $w, $h, $title, true),
+            default => self::svgBarLine($points, $w, $h, $title, false),
+        };
+    }
+
+    /**
      * SVG chart for html/pdf/word. Empty when chart attr unset or data missing.
      *
      * @param mixed $query
@@ -2356,15 +2379,12 @@ final class Report
         $title = (string) self::atr($attrs, 'charttitle', self::atr($attrs, 'chartTitle', ''));
         $w = (int) self::atr($attrs, 'chartwidth', self::atr($attrs, 'chartWidth', 560));
         $h = (int) self::atr($attrs, 'chartheight', self::atr($attrs, 'chartHeight', 280));
-        $w = \max(200, $w);
-        $h = \max(120, $h);
-        $svg = match (true) {
-            \in_array($type, ['pie', 'piechart'], true) => self::svgPie($series, $w, $h, $title, false),
-            \in_array($type, ['doughnut', 'donut'], true) => self::svgPie($series, $w, $h, $title, true),
-            \in_array($type, ['line', 'linechart'], true) => self::svgBarLine($series, $w, $h, $title, true),
-            default => self::svgBarLine($series, $w, $h, $title, false),
-        };
-        return '<div class="cf-report-chart">' . $svg . '</div>';
+        $svg = self::renderChartSvg($type, $series, [
+            'title' => $title,
+            'width' => $w,
+            'height' => $h,
+        ]);
+        return $svg !== '' ? '<div class="cf-report-chart">' . $svg . '</div>' : '';
     }
 
     /**

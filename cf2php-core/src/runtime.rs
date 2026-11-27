@@ -33,6 +33,7 @@ pub const GROUP_ORDER: &[&str] = &[
     "pdf",
     "spreadsheet",
     "report",
+    "schedule",
     "ui",
     "app",
     "meta",

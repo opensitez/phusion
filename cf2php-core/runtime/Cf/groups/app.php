@@ -290,6 +290,151 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
     }
 }
 
+/* ─── ClientScope (CF client scope — cookie id + file/APCu store) ─────────── */
+
+final class ClientScope implements \ArrayAccess, \IteratorAggregate, \Countable
+{
+    private static ?self $instance = null;
+    /** @var array<string,mixed> */
+    private static array $data = [];
+    private static string $id = '';
+    private static bool $booted = false;
+    private static bool $dirty = false;
+
+    public static function bag(): self
+    {
+        self::boot();
+        if (self::$instance === null) {
+            self::$instance = new self();
+        }
+        return self::$instance;
+    }
+
+    public static function boot(): void
+    {
+        if (self::$booted) {
+            return;
+        }
+        self::$booted = true;
+        self::$id = self::resolveId();
+        self::$data = self::load(self::$id);
+        \register_shutdown_function(static function (): void {
+            self::persist();
+        });
+    }
+
+    private static function resolveId(): string
+    {
+        $cookie = $_COOKIE['cfid'] ?? $_COOKIE['CFID'] ?? $_COOKIE['cfclientid'] ?? '';
+        if (\is_string($cookie) && \preg_match('/^[A-Za-z0-9_-]{8,64}$/', $cookie)) {
+            return $cookie;
+        }
+        $id = \bin2hex(\random_bytes(16));
+        if (!\headers_sent()) {
+            $secure = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
+            \setcookie('cfid', $id, [
+                'expires' => \time() + 86400 * 90,
+                'path' => '/',
+                'secure' => $secure,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+        }
+        $_COOKIE['cfid'] = $id;
+        return $id;
+    }
+
+    /** @return array<string,mixed> */
+    private static function load(string $id): array
+    {
+        if (\function_exists('apcu_fetch')) {
+            $ok = false;
+            $v = \apcu_fetch('cf_client_' . $id, $ok);
+            if ($ok && \is_array($v)) {
+                return $v;
+            }
+        }
+        $path = self::storagePath($id);
+        if (\is_file($path)) {
+            $raw = @\file_get_contents($path);
+            $data = $raw !== false ? \json_decode($raw, true) : null;
+            if (\is_array($data)) {
+                return $data;
+            }
+        }
+        return [];
+    }
+
+    public static function persist(): void
+    {
+        if (!self::$booted || !self::$dirty) {
+            return;
+        }
+        $id = self::$id;
+        $data = self::$data;
+        if (\function_exists('apcu_store')) {
+            \apcu_store('cf_client_' . $id, $data, 86400 * 90);
+        }
+        $path = self::storagePath($id);
+        @\file_put_contents($path, \json_encode($data), LOCK_EX);
+        self::$dirty = false;
+    }
+
+    private static function storagePath(string $id): string
+    {
+        $root = Kernel::appRoot() ?: ($GLOBALS['app_root'] ?? \sys_get_temp_dir());
+        $dir = \rtrim((string) $root, "/\\") . DIRECTORY_SEPARATOR . '.cf2php'
+            . DIRECTORY_SEPARATOR . 'client';
+        if (!\is_dir($dir)) {
+            @\mkdir($dir, 0775, true);
+        }
+        return $dir . DIRECTORY_SEPARATOR . $id . '.json';
+    }
+
+    public function offsetExists($offset): bool
+    {
+        self::boot();
+        return \array_key_exists(\strtolower((string) $offset), self::$data);
+    }
+
+    #[\ReturnTypeWillChange]
+    public function &offsetGet($offset)
+    {
+        self::boot();
+        $key = \strtolower((string) $offset);
+        if (!\array_key_exists($key, self::$data)) {
+            self::$data[$key] = null;
+        }
+        return self::$data[$key];
+    }
+
+    public function offsetSet($offset, $value): void
+    {
+        self::boot();
+        self::$data[\strtolower((string) $offset)] = $value;
+        self::$dirty = true;
+    }
+
+    public function offsetUnset($offset): void
+    {
+        self::boot();
+        unset(self::$data[\strtolower((string) $offset)]);
+        self::$dirty = true;
+    }
+
+    public function getIterator(): \Traversable
+    {
+        self::boot();
+        return new \ArrayIterator(self::$data);
+    }
+
+    public function count(): int
+    {
+        self::boot();
+        return \count(self::$data);
+    }
+}
+
 /* ─── Request (CF request scope — per-request stash, not HTTP) ────────────── */
 
 final class Request implements \ArrayAccess, \IteratorAggregate, \Countable

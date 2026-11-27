@@ -31,7 +31,8 @@ Hand-written PHP compatibility layer for cf2php. Think **small Symfony-like comp
 | auth | cflogin / roles / getAuthUser |
 | cache | cfcache + cflock |
 | async | cfthread |
-| net | cfhttp / cfmail / cfpop / cfimap |
+| schedule | cfschedule + `cron.php` runner |
+| net | cfhttp / cfmail (SMTP) / cfpop / cfimap |
 | crypto | encrypt / decrypt / hmac |
 | pdf | cfpdf / cfdocument / cfhtmltopdf via Composer `dompdf/dompdf` |
 

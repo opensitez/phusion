@@ -2995,6 +2995,18 @@ fn emit_cf_service(
                 w.writeln(&format!("{};", call), Some(loc));
             }
         }
+        "Schedule" => {
+            let call = format!(
+                "\\Cf\\Schedule::run('{}', {})",
+                if act.is_empty() { "update" } else { act.as_str() },
+                attrs_php
+            );
+            if let Some(v) = result_var {
+                w.writeln(&format!("${} = {};", v, call), Some(loc));
+            } else {
+                w.writeln(&format!("{};", call), Some(loc));
+            }
+        }
         "Report" => {
             // CF: query="qName" is a variable reference, not a string.
             let query_lit = attrs
@@ -3878,18 +3890,6 @@ fn emit_cf_query(
         .map(|e| expr_gen::emit_expr(e, file, diag))
         .unwrap_or_else(|| "-1".to_string());
 
-    if let Some(rt) = return_type {
-        if rt != "query" {
-            w.writeln(
-                &format!(
-                    "/* cfquery returntype='{}': result left as query object */",
-                    rt.replace('\'', "\\'")
-                ),
-                Some(loc),
-            );
-        }
-    }
-
     // Options for \\Cf\\sql_run: timeout + query cache (cachedWithin / cachedAfter).
     let mut opt_parts: Vec<String> = Vec::new();
     if let Some(t) = timeout {
@@ -3935,6 +3935,34 @@ fn emit_cf_query(
             ),
             None,
         );
+    }
+
+    if let Some(rt) = return_type {
+        let rt_l = rt.to_lowercase();
+        match rt_l.as_str() {
+            "query" | "" => {}
+            "array" => {
+                w.writeln(
+                    &format!("${} = \\Cf\\query_to_array(${});", result_var, result_var),
+                    Some(loc),
+                );
+            }
+            "struct" | "structure" => {
+                w.writeln(
+                    &format!("${} = \\Cf\\query_to_struct(${});", result_var, result_var),
+                    Some(loc),
+                );
+            }
+            other => {
+                w.writeln(
+                    &format!(
+                        "/* cfquery returntype='{}' not coerced */",
+                        other.replace('\'', "\\'")
+                    ),
+                    Some(loc),
+                );
+            }
+        }
     }
 
     if let Some(rs) = result_struct {

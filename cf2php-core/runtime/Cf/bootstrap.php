@@ -30,7 +30,7 @@ $dir = __DIR__ . '/groups';
 $all = [
     'core', 'struct', 'array', 'date', 'query', 'sql', 'xml',
     'io', 'media', 'cache', 'async', 'net', 'auth', 'crypto', 'pdf', 'spreadsheet', 'report',
-    'ui', 'app', 'meta', 'rest',
+    'schedule', 'ui', 'app', 'meta', 'rest',
 ];
 $want = $cfGroups === null ? $all : $cfGroups;
 foreach ($all as $g) {

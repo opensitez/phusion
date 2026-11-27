@@ -982,21 +982,110 @@ final class Calendar
     }
 }
 
+/**
+ * `<cfchart>` — SVG bar/line/pie (reuses `\Cf\Report` chart renderer when available).
+ * Nested `<cfchartseries>` / `<cfchartdata item= value=>` feed the series.
+ */
 final class Chart
 {
     use UiAttrs;
 
+    /** @var list<array{attrs:array<string,mixed>,series:list<array{attrs:array<string,mixed>,data:list<array{item:string,value:float}>}>}> */
+    private static array $stack = [];
+
     /** @param array<string,mixed> $attrs */
     public static function open(array $attrs = []): string
     {
-        $title = self::h($attrs, 'title', 'Chart');
-        return '<figure class="cf-chart"' . self::htmlAttrs($attrs, ['title'])
-            . '><figcaption>' . $title . '</figcaption><ul class="cf-chart-series">';
+        self::$stack[] = ['attrs' => $attrs, 'series' => []];
+        return '';
     }
 
     public static function close(): string
     {
-        return '</ul></figure>';
+        if (self::$stack === []) {
+            return '';
+        }
+        $chart = \array_pop(self::$stack);
+        return self::render($chart['attrs'], $chart['series']);
+    }
+
+    /** @internal @return array{attrs:array<string,mixed>,series:list<array{attrs:array<string,mixed>,data:list<array{item:string,value:float}>}>}|null */
+    public static function &currentRef(): array
+    {
+        if (self::$stack === []) {
+            self::$stack[] = ['attrs' => [], 'series' => []];
+        }
+        $i = \count(self::$stack) - 1;
+        return self::$stack[$i];
+    }
+
+    /** @internal */
+    public static function hasOpen(): bool
+    {
+        return self::$stack !== [];
+    }
+
+    /**
+     * @param array<string,mixed> $attrs
+     * @param list<array{attrs:array<string,mixed>,data:list<array{item:string,value:float}>}> $series
+     */
+    private static function render(array $attrs, array $series): string
+    {
+        $type = \strtolower((string) self::atr(
+            $attrs,
+            'type',
+            self::atr($series[0]['attrs'] ?? [], 'type', 'bar')
+        ));
+        $title = (string) self::atr($attrs, 'title', '');
+        $w = (int) self::atr($attrs, 'chartwidth', self::atr($attrs, 'width', 560));
+        $h = (int) self::atr($attrs, 'chartheight', self::atr($attrs, 'height', 280));
+        $points = [];
+        foreach ($series as $s) {
+            foreach ($s['data'] as $d) {
+                $points[] = ['label' => $d['item'], 'value' => $d['value']];
+            }
+        }
+        // query= style: category + value columns
+        $query = self::atr($attrs, 'query', null);
+        if ($points === [] && $query !== null && $query !== '') {
+            $cat = (string) self::atr($attrs, 'categorycolumn', self::atr($attrs, 'itemcolumn', ''));
+            $val = (string) self::atr($attrs, 'valuecolumn', '');
+            if (\function_exists(__NAMESPACE__ . '\\is_query') && is_query($query)) {
+                foreach (query_data_get($query) as $row) {
+                    $row = as_array($row);
+                    $points[] = [
+                        'label' => (string) ($row[\strtolower($cat)] ?? $row[$cat] ?? ''),
+                        'value' => (float) ($row[\strtolower($val)] ?? $row[$val] ?? 0),
+                    ];
+                }
+            } elseif (\is_array($query) || $query instanceof \ArrayObject) {
+                foreach (as_array($query) as $row) {
+                    $row = as_array($row);
+                    $points[] = [
+                        'label' => (string) ($row[\strtolower($cat)] ?? $row[$cat] ?? ''),
+                        'value' => (float) ($row[\strtolower($val)] ?? $row[$val] ?? 0),
+                    ];
+                }
+            }
+        }
+        if ($points === []) {
+            return '<div class="cf-chart cf-chart-empty">No chart data</div>';
+        }
+        if (\class_exists(__NAMESPACE__ . '\\Report', false) && \method_exists(Report::class, 'renderChartSvg')) {
+            return '<div class="cf-chart">' . Report::renderChartSvg($type, $points, [
+                'title' => $title,
+                'width' => $w,
+                'height' => $h,
+            ]) . '</div>';
+        }
+        // Fallback: simple HTML table
+        $out = '<div class="cf-chart"><table class="cf-chart-fallback"><caption>'
+            . \htmlspecialchars($title, ENT_QUOTES, 'UTF-8') . '</caption>';
+        foreach ($points as $p) {
+            $out .= '<tr><td>' . \htmlspecialchars($p['label'], ENT_QUOTES, 'UTF-8')
+                . '</td><td>' . \htmlspecialchars((string) $p['value'], ENT_QUOTES, 'UTF-8') . '</td></tr>';
+        }
+        return $out . '</table></div>';
     }
 }
 
@@ -1007,15 +1096,17 @@ final class ChartSeries
     /** @param array<string,mixed> $attrs */
     public static function open(array $attrs = []): string
     {
-        $type = self::h($attrs, 'type', 'bar');
-        $label = self::h($attrs, 'serieslabel', $type);
-        return '<li class="cf-chart-series-item" data-type="' . $type . '"><strong>'
-            . $label . '</strong><ul>';
+        if (!Chart::hasOpen()) {
+            Chart::open([]);
+        }
+        $cur = &Chart::currentRef();
+        $cur['series'][] = ['attrs' => $attrs, 'data' => []];
+        return '';
     }
 
     public static function close(): string
     {
-        return '</ul></li>';
+        return '';
     }
 }
 
@@ -1026,9 +1117,19 @@ final class ChartData
     /** @param array<string,mixed> $attrs */
     public static function create(array $attrs = []): string
     {
-        $item = self::h($attrs, 'item', '');
-        $value = self::h($attrs, 'value', '0');
-        return '<li data-item="' . $item . '">' . $item . ': ' . $value . '</li>';
+        if (!Chart::hasOpen()) {
+            return '';
+        }
+        $cur = &Chart::currentRef();
+        if ($cur['series'] === []) {
+            $cur['series'][] = ['attrs' => [], 'data' => []];
+        }
+        $i = \count($cur['series']) - 1;
+        $cur['series'][$i]['data'][] = [
+            'item' => (string) self::atr($attrs, 'item', ''),
+            'value' => (float) self::atr($attrs, 'value', 0),
+        ];
+        return '';
     }
 }
 

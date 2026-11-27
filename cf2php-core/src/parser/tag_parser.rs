@@ -132,11 +132,11 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         | Rule::cf_ntauthenticate => lower_cf_ui_widget(inner, file, diag, l),
         Rule::cf_spreadsheet => lower_cf_spreadsheet(inner, file, l),
         Rule::cf_report => lower_cf_report(inner, file, l),
-        // Deferred: schedule / search
-        Rule::cf_collection
-        | Rule::cf_index
-        | Rule::cf_search
-        | Rule::cf_schedule => unsupported_tag_stmt(inner, file, diag, l),
+        Rule::cf_schedule => lower_cf_schedule(inner, file, l),
+        // Deferred: Verity-style search
+        Rule::cf_collection | Rule::cf_index | Rule::cf_search => {
+            unsupported_tag_stmt(inner, file, diag, l)
+        }
         _ => Statement::ErrorNode {
             message: format!("Unexpected rule: {:?}", inner.as_rule()),
             raw: inner.as_str().to_string(),
@@ -2335,6 +2335,20 @@ fn lower_cf_spreadsheet(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Stat
     Statement::Spreadsheet {
         action,
         attrs: attrs_to_expr_pairs(raw, &l),
+        loc: l,
+    }
+}
+
+/// `<cfschedule>` → `\Cf\Schedule` (cron.php ticks due tasks).
+fn lower_cf_schedule(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    let raw = attrs_of(&pair, file);
+    let action = get_attr(&raw, "action").unwrap_or_else(|| "update".into());
+    Statement::Service {
+        class: "Schedule".into(),
+        action,
+        attrs: attrs_to_expr_pairs(raw, &l),
+        body: vec![],
+        result: None,
         loc: l,
     }
 }

@@ -315,25 +315,123 @@ final class Mail
         }
 
         $server = (string) self::atr($attrs, 'server', '');
-        $oldHost = \ini_get('SMTP');
-        $oldPort = \ini_get('smtp_port');
+        $port = (int) self::atr($attrs, 'port', $server !== '' ? 25 : 0);
+        $user = (string) self::atr($attrs, 'username', self::atr($attrs, 'user', ''));
+        $pass = (string) self::atr($attrs, 'password', '');
+        $useSsl = self::truthy(self::atr($attrs, 'usessl', self::atr($attrs, 'ssl', false)), false)
+            || $port === 465;
+        $useTls = self::truthy(self::atr($attrs, 'usetls', self::atr($attrs, 'starttls', true)), true);
+        $timeout = (int) self::atr($attrs, 'timeout', 30);
+
+        // Real SMTP when server= is set (mail() SMTP ini only works on Windows).
         if ($server !== '') {
-            @\ini_set('SMTP', $server);
+            return self::smtpSend(
+                $server,
+                $port > 0 ? $port : ($useSsl ? 465 : 25),
+                $from,
+                $to,
+                $subject,
+                $message,
+                $h,
+                $user,
+                $pass,
+                $useSsl,
+                $useTls,
+                $timeout
+            );
         }
-        $port = (string) self::atr($attrs, 'port', '');
-        if ($port !== '') {
-            @\ini_set('smtp_port', $port);
+
+        return @\mail($to, $subject, $message, \implode("\r\n", $h));
+    }
+
+    /**
+     * Minimal SMTP client (AUTH LOGIN, optional SSL/STARTTLS).
+     *
+     * @param list<string> $headers
+     */
+    private static function smtpSend(
+        string $host,
+        int $port,
+        string $from,
+        string $to,
+        string $subject,
+        string $body,
+        array $headers,
+        string $user,
+        string $pass,
+        bool $ssl,
+        bool $tls,
+        int $timeout
+    ): bool {
+        $remote = ($ssl ? 'ssl://' : '') . $host . ':' . $port;
+        $fp = @\stream_socket_client($remote, $errno, $errstr, \max(1, $timeout), STREAM_CLIENT_CONNECT);
+        if ($fp === false) {
+            throw new ExpressionException("cfmail: SMTP connect failed ({$errno}): {$errstr}");
         }
-        try {
-            return @\mail($to, $subject, $message, \implode("\r\n", $h));
-        } finally {
-            if ($server !== '' && $oldHost !== false) {
-                @\ini_set('SMTP', $oldHost);
+        \stream_set_timeout($fp, \max(1, $timeout));
+        $read = static function () use ($fp): string {
+            $data = '';
+            while (($line = \fgets($fp, 515)) !== false) {
+                $data .= $line;
+                if (isset($line[3]) && $line[3] === ' ') {
+                    break;
+                }
             }
-            if ($port !== '' && $oldPort !== false) {
-                @\ini_set('smtp_port', $oldPort);
+            return $data;
+        };
+        $cmd = static function (string $c) use ($fp, $read): string {
+            \fwrite($fp, $c . "\r\n");
+            return $read();
+        };
+        $expect = static function (string $resp, string $want, string $what) {
+            if (!\str_starts_with($resp, $want)) {
+                throw new ExpressionException('cfmail: SMTP ' . $what . ' failed: ' . \trim($resp));
             }
+        };
+
+        $expect($read(), '220', 'banner');
+        $ehloHost = $_SERVER['SERVER_NAME'] ?? 'localhost';
+        $r = $cmd('EHLO ' . $ehloHost);
+        if (!\str_starts_with($r, '250')) {
+            $r = $cmd('HELO ' . $ehloHost);
+            $expect($r, '250', 'HELO');
         }
+        if ($tls && !$ssl && \stripos($r, 'STARTTLS') !== false) {
+            $expect($cmd('STARTTLS'), '220', 'STARTTLS');
+            if (!\stream_socket_enable_crypto($fp, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
+                throw new ExpressionException('cfmail: STARTTLS negotiation failed');
+            }
+            $r = $cmd('EHLO ' . $ehloHost);
+            $expect($r, '250', 'EHLO after TLS');
+        }
+        if ($user !== '') {
+            $expect($cmd('AUTH LOGIN'), '334', 'AUTH');
+            $expect($cmd(\base64_encode($user)), '334', 'AUTH user');
+            $expect($cmd(\base64_encode($pass)), '235', 'AUTH pass');
+        }
+        $fromAddr = $from;
+        if (\preg_match('/<([^>]+)>/', $from, $m)) {
+            $fromAddr = $m[1];
+        }
+        $expect($cmd('MAIL FROM:<' . $fromAddr . '>'), '250', 'MAIL FROM');
+        foreach (\preg_split('/\s*,\s*/', $to) ?: [] as $rcpt) {
+            $rcpt = \trim($rcpt);
+            if ($rcpt === '') {
+                continue;
+            }
+            if (\preg_match('/<([^>]+)>/', $rcpt, $m)) {
+                $rcpt = $m[1];
+            }
+            $expect($cmd('RCPT TO:<' . $rcpt . '>'), '250', 'RCPT TO');
+        }
+        $expect($cmd('DATA'), '354', 'DATA');
+        $payload = 'Subject: ' . $subject . "\r\n" . \implode("\r\n", $headers) . "\r\n\r\n" . $body;
+        $payload = \preg_replace('/^\\./m', '..', $payload) ?? $payload;
+        \fwrite($fp, $payload . "\r\n.\r\n");
+        $expect($read(), '250', 'message');
+        $cmd('QUIT');
+        \fclose($fp);
+        return true;
     }
 
     private static function clean(string $s): string

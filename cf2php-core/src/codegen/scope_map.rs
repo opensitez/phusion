@@ -125,16 +125,10 @@ pub fn map_scope(
             }
         }
 
-        "client" => {
-            diag.warning(
-                codes::W004,
-                file,
-                line,
-                col,
-                &format!("client scope has no direct PHP equivalent: client.{}", name),
-            );
-            format!("/* client scope: {} — no direct PHP equivalent */ null", name)
-        }
+        "client" => format!(
+            "\\Cf\\ClientScope::bag()['{}']",
+            name.to_lowercase()
+        ),
 
         unknown => {
             diag.warning(
@@ -195,6 +189,11 @@ mod tests {
     #[test]
     fn request_scope_uses_cf_object() {
         assert_eq!(map("request", "flag"), "\\Cf\\Request::bag()['flag']");
+    }
+
+    #[test]
+    fn client_scope_uses_cf_object() {
+        assert_eq!(map("client", "hitCount"), "\\Cf\\ClientScope::bag()['hitcount']");
     }
 
     #[test]
