@@ -1,11 +1,33 @@
 use crate::codegen::emit_ctx;
 use crate::diagnostics::{codes, DiagnosticCollector};
 
+/// Bare identifier that is a CF scope root (`url`, `form`, …) → PHP bag expression.
+fn bare_scope_root(name: &str) -> Option<&'static str> {
+    match name.to_lowercase().as_str() {
+        "url" => Some("$_GET"),
+        "form" => Some("$_POST"),
+        "cookie" => Some("$_COOKIE"),
+        "session" => Some("$_SESSION"),
+        "application" => Some("$application"),
+        "request" => Some("$request"),
+        "cgi" => Some("$_SERVER"),
+        "arguments" => Some("$arguments"),
+        "local" => Some("$local"),
+        "attributes" => Some("$attributes"),
+        "caller" => Some("$caller"),
+        "thistag" => Some("$thisTag"),
+        "client" => Some("\\Cf\\ClientScope::bag()"),
+        _ => None,
+    }
+}
+
 /// Known CGI/server variable names that map directly to `$_SERVER`.
 const KNOWN_SERVER_VARS: &[(&str, &str)] = &[
     ("server_name", "SERVER_NAME"),
     ("server_port", "SERVER_PORT"),
+    ("server_port_secure", "SERVER_PORT_SECURE"),
     ("server_software", "SERVER_SOFTWARE"),
+    ("https", "HTTPS"),
     ("http_host", "HTTP_HOST"),
     ("http_user_agent", "HTTP_USER_AGENT"),
     ("http_accept", "HTTP_ACCEPT"),
@@ -22,6 +44,16 @@ const KNOWN_SERVER_VARS: &[(&str, &str)] = &[
     ("auth_type", "AUTH_TYPE"),
     ("remote_user", "REMOTE_USER"),
 ];
+
+/// CF `server.coldfusion` / `server.lucee` product bags (not $_SERVER keys).
+fn map_server_product(name: &str) -> Option<&'static str> {
+    match name.to_lowercase().as_str() {
+        "coldfusion" => Some("\\Cf\\server_coldfusion()"),
+        "lucee" => Some("\\Cf\\server_lucee()"),
+        "os" => Some("['name' => \\PHP_OS, 'arch' => \\php_uname('m')]"),
+        _ => None,
+    }
+}
 
 fn lookup_server_var(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
@@ -50,46 +82,55 @@ pub fn map_scope(
         // Bare `this` / `super` in a CFC are the instance / parent.
         "" if emit_ctx::in_class() && name.eq_ignore_ascii_case("this") => "$this".to_string(),
         "" if emit_ctx::in_class() && name.eq_ignore_ascii_case("super") => "$this".to_string(),
-        // CFC methods: local → arguments → $this->property.
+        // Bare CF scope root (`structKeyExists(url, …)`, `isDefined("form")`, scan(url)) —
+        // never `$this->url` / `$this->form`.
+        "" if bare_scope_root(name).is_some() => bare_scope_root(name).unwrap().to_string(),
+        // CFC methods: formals / `var` locals → `$name`; else `$this->name`.
         "" if emit_ctx::in_class() && emit_ctx::in_function() => {
-            format!(
-                "\\Cf\\component_var($this, $local, $arguments, '{}')",
-                name.to_lowercase()
-            )
+            if let Some(sp) = emit_ctx::formal_spelling(name) {
+                format!("${}", sp)
+            } else if let Some(sp) = emit_ctx::local_spelling(name) {
+                format!("${}", sp)
+            } else if name.eq_ignore_ascii_case("local") {
+                "$local".to_string()
+            } else {
+                format!("$this->{}", emit_ctx::php_ident(name))
+            }
         }
-        // CFC constructor / init body: instance properties.
+        // CFC constructor / init body: real instance properties.
         "" if emit_ctx::in_class() => {
-            format!(
-                "\\Cf\\component_var($this, null, null, '{}')",
-                name.to_lowercase()
-            )
+            format!("$this->{}", emit_ctx::php_ident(name))
         }
         // Page: plain PHP variables — never $GLOBALS.
-        "" => format!("${}", name.to_lowercase()),
+        "" => format!("${}", emit_ctx::php_ident(name)),
         // CFC `variables.x` / page `variables.x` → real property / plain var.
         "variables" if emit_ctx::in_class() => {
-            format!("$this->{}", name.to_lowercase())
+            format!("$this->{}", emit_ctx::php_ident(name))
         }
-        "variables" => format!("${}", name.to_lowercase()),
-        "local" => format!("$local['{}']", name.to_lowercase()),
-        "arguments" => format!("$arguments['{}']", name.to_lowercase()),
+        "variables" => format!("${}", emit_ctx::php_ident(name)),
+        // `local.foo` / `var foo` → plain `$foo` (PHP function scope is already local).
+        "local" => format!("${}", emit_ctx::php_ident(name)),
+        // Declared formals → real PHP `$configBean` (not `$arguments['configBean']`).
+        "arguments" => {
+            if let Some(sp) = emit_ctx::formal_spelling(name) {
+                format!("${}", sp)
+            } else {
+                format!("$arguments['{}']", name.to_lowercase())
+            }
+        }
 
-        // CF url/form/cookie are case-insensitive — SuperBag wraps $_GET/$_POST/$_COOKIE.
-        "url" => format!("\\Cf\\SuperBag::bag('get')['{}']", name.to_lowercase()),
-        "form" => format!("\\Cf\\SuperBag::bag('post')['{}']", name.to_lowercase()),
-        "session" => format!("$_SESSION['{}']", name),
-        // CF application / request scopes are case-insensitive like variables.
-        "application" => format!(
-            "\\Cf\\ApplicationScope::bag()['{}']",
-            name.to_lowercase()
-        ),
-        "request" => format!("\\Cf\\Request::bag()['{}']", name.to_lowercase()),
-        "cookie" => format!("\\Cf\\SuperBag::bag('cookie')['{}']", name.to_lowercase()),
-        // `this.foo` → real PHP property (lowercased; AllowDynamicProperties for undeclared).
-        "this" => format!("$this->{}", name.to_lowercase()),
+        "session" => format!("$_SESSION['{}']", name.to_lowercase()),
+        // Scope bags stay lowercase keys (CF case-insensitive).
+        "application" => format!("$application['{}']", name.to_lowercase()),
+        "request" => format!("$request['{}']", name.to_lowercase()),
+        "url" => format!("$_GET['{}']", name.to_lowercase()),
+        "form" => format!("$_POST['{}']", name.to_lowercase()),
+        "cookie" => format!("$_COOKIE['{}']", name.to_lowercase()),
+        // `this.foo` → real PHP property (source spelling).
+        "this" => format!("$this->{}", emit_ctx::php_ident(name)),
 
         // Lucee/Adobe `static.foo` → native PHP static property.
-        "static" => format!("self::${}", name.to_lowercase()),
+        "static" => format!("self::${}", emit_ctx::php_ident(name)),
 
         // Custom tag / cfmodule scopes
         "attributes" => format!("$attributes['{}']", name.to_lowercase()),
@@ -97,7 +138,9 @@ pub fn map_scope(
         "thistag" => format!("$thisTag['{}']", name.to_lowercase()),
 
         "server" => {
-            if let Some(sv) = lookup_server_var(name) {
+            if let Some(php) = map_server_product(name) {
+                php.to_string()
+            } else if let Some(sv) = lookup_server_var(name) {
                 format!("$_SERVER['{}']", sv)
             } else {
                 diag.warning(
@@ -112,8 +155,10 @@ pub fn map_scope(
         }
 
         "cgi" => {
+            // Boot already normalizes .cfm→.php on SCRIPT_NAME / PATH_INFO.
+            // Missing CGI keys are empty strings in CF — never warn/notice on unset.
             if let Some(sv) = lookup_server_var(name) {
-                format!("$_SERVER['{}']", sv)
+                format!("($_SERVER['{}'] ?? '')", sv)
             } else {
                 diag.warning(
                     codes::W004,
@@ -122,7 +167,7 @@ pub fn map_scope(
                     col,
                     &format!("Unknown CGI variable: cgi.{}", name),
                 );
-                format!("/* CGI var: {} — no PHP equivalent */ null", name)
+                format!("($_SERVER['{}'] ?? '')", name.to_uppercase())
             }
         }
 
@@ -132,6 +177,8 @@ pub fn map_scope(
         ),
 
         unknown => {
+            // Not a CF scope — a normal struct/object (e.g. sessionData.mura.x).
+            // Never emit `$foo.bar` (invalid PHP).
             diag.warning(
                 codes::W004,
                 file,
@@ -139,7 +186,17 @@ pub fn map_scope(
                 col,
                 &format!("Unknown scope '{}' for variable '{}'", unknown, name),
             );
-            format!("/* unknown scope: {}.{} */ ${}", unknown, name, name)
+            let base = if emit_ctx::in_class() {
+                format!("$this->{}", emit_ctx::php_ident(unknown))
+            } else {
+                format!("${}", emit_ctx::php_ident(unknown))
+            };
+            let keys: String = name
+                .split('.')
+                .filter(|p| !p.is_empty())
+                .map(|p| format!("['{}']", p.to_lowercase()))
+                .collect();
+            format!("{}{}", base, keys)
         }
     }
 }
@@ -198,7 +255,7 @@ mod tests {
 
     #[test]
     fn request_scope_uses_cf_object() {
-        assert_eq!(map("request", "flag"), "\\Cf\\Request::bag()['flag']");
+        assert_eq!(map("request", "flag"), "$request['flag']");
     }
 
     #[test]

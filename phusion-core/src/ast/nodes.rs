@@ -927,10 +927,11 @@ pub enum Statement {
         body: Vec<TemplateNode>,
         loc: SourceLocation,
     },
-    /// `<cfprocessingdirective …>` — mostly advisory
+    /// `<cfprocessingdirective …>` — mostly advisory; may wrap a body (Masa layouts).
     ProcessingDirective {
         page_encoding: Option<String>,
         suppress_whitespace: Option<bool>,
+        body: Vec<TemplateNode>,
         loc: SourceLocation,
     },
     /// `<cfwddx action="…" input="…" output="…">`

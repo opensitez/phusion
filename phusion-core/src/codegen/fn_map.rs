@@ -166,8 +166,8 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "TRIM" => format!("trim({})", get(args, 0)),
         "LTRIM" => format!("ltrim({})", get(args, 0)),
         "RTRIM" => format!("rtrim({})", get(args, 0)),
-        "UCASE" => format!("strtoupper(\\Cf\\Value::string({}))", get(args, 0)),
-        "LCASE" => format!("strtolower(\\Cf\\Value::string({}))", get(args, 0)),
+        "UCASE" => format!("strtoupper({})", get(args, 0)),
+        "LCASE" => format!("strtolower({})", get(args, 0)),
         "FIND" => {
             if args.len() > 2 {
                 format!(
@@ -337,6 +337,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("\\Cf\\number_format({})", get(args, 0))
             }
         }
+        "YESNOFORMAT" => format!("\\Cf\\yes_no_format({})", get(args, 0)),
+        "TRUEFALSEFORMAT" => format!("\\Cf\\true_false_format({})", get(args, 0)),
+        "DECIMALFORMAT" => format!("\\Cf\\number_format({}, '_.__')", get(args, 0)),
         "PRECISIONEVALUATE" => format!("\\Cf\\precision_evaluate({})", get(args, 0)),
         "ISVALID" => format!("\\Cf\\is_valid({}, {})", get(args, 0), get(args, 1)),
         "CREATEUUID" => "strtoupper(sprintf('%04X%04X-%04X-%04X-%04X-%04X%04X%04X', random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0x0fff) | 0x4000, random_int(0, 0x3fff) | 0x8000, random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff)))".to_string(),
@@ -888,33 +891,32 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             // CF is 1-based
             format!("explode({}, {})[{} - 1]", delim, get(args, 0), get(args, 1))
         }
+        // Returns bool (truthy like CF's non-zero find) — plain in_array, not a Cf helper.
         "LISTFIND" => {
-            if args.len() > 2 {
-                format!(
-                    "\\Cf\\list_find({}, {}, {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2)
-                )
+            let delim = if args.len() > 2 {
+                get(args, 2)
             } else {
-                format!("\\Cf\\list_find({}, {})", get(args, 0), get(args, 1))
-            }
+                "\",\"".to_string()
+            };
+            format!(
+                "in_array({}, explode({}, {}), true)",
+                get(args, 1),
+                delim,
+                get(args, 0)
+            )
         }
         "LISTFINDNOCASE" => {
-            if args.len() > 2 {
-                format!(
-                    "\\Cf\\list_find({}, {}, {}, true)",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2)
-                )
+            let delim = if args.len() > 2 {
+                get(args, 2)
             } else {
-                format!(
-                    "\\Cf\\list_find({}, {}, ',', true)",
-                    get(args, 0),
-                    get(args, 1)
-                )
-            }
+                "\",\"".to_string()
+            };
+            format!(
+                "in_array(strtolower({}), array_map('strtolower', explode({}, {})), true)",
+                get(args, 1),
+                delim,
+                get(args, 0)
+            )
         }
         "LISTCONTAINS" => {
             if args.len() > 2 {
@@ -1184,7 +1186,12 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "LISTLAST" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
-            format!("end(explode({}, {}))", delim, get(args, 0))
+            // listLast(path, ".") → pathinfo extension (common Masa/CGI pattern).
+            if delim.trim() == "\".\"" || delim.trim() == "'.'" {
+                format!("pathinfo({}, PATHINFO_EXTENSION)", get(args, 0))
+            } else {
+                format!("end(explode({}, {}))", delim, get(args, 0))
+            }
         }
         "LISTREST" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
@@ -1429,7 +1436,27 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "STRUCTFIND" => format!("\\Cf\\struct_find({0}, {1})", get(args, 0), get(args, 1)),
         "STRUCTGET" => format!("\\Cf\\struct_get({})", get(args, 0)),
         "STRUCTKEYEXISTS" | "STRUCTHASKEY" => {
-            format!("\\Cf\\struct_key_exists({0}, {1})", get(args, 0), get(args, 1))
+            let st = get(args, 0);
+            let key = get(args, 1);
+            // `structKeyExists(arguments, "entry")` → `$entry !== null` (omit vs passed).
+            if st == "$arguments" {
+                if let Some(name) = php_string_literal_contents(&key) {
+                    let id = crate::codegen::emit_ctx::php_ident(name);
+                    if crate::codegen::emit_ctx::is_formal(&id) {
+                        let sp = crate::codegen::emit_ctx::formal_spelling(name)
+                            .unwrap_or(id);
+                        return Some(format!("(${} !== null)", sp));
+                    }
+                }
+            }
+            // Literal keys lowercased at transpile; dynamic keys rely on Struct CI / plain lowercase bags.
+            if let Some(name) = php_string_literal_contents(&key) {
+                let k = crate::codegen::emit_ctx::php_struct_key(name);
+                let esc = k.replace('\\', "\\\\").replace('\'', "\\'");
+                format!("isset({}['{}'])", st, esc)
+            } else {
+                format!("isset({}[{}])", st, key)
+            }
         }
         "STRUCTKEYLIST" => {
             let delim = if args.len() > 1 {
@@ -1447,9 +1474,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             "new \\ArrayObject(array_keys(\\Cf\\Value::toArray({})))",
             get(args, 0)
         ),
-        "STRUCTCOUNT" => format!("count(\\Cf\\Value::toArray({}))", get(args, 0)),
+        "STRUCTCOUNT" => format!("count({})", get(args, 0)),
         "STRUCTCOPY" => format!("\\Cf\\struct_copy({})", get(args, 0)),
-        "STRUCTISEMPTY" => format!("(count(\\Cf\\Value::toArray({})) === 0)", get(args, 0)),
+        "STRUCTISEMPTY" => format!("(count({}) === 0)", get(args, 0)),
         "STRUCTUPDATE" => format!(
             "\\Cf\\struct_update({0}, {1}, {2})",
             get(args, 0),
@@ -1521,40 +1548,14 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 
         // ─── Type-Check Functions ─────────────────────────────────────────────
         "ISARRAY" => format!("\\Cf\\is_list({})", get(args, 0)),
-        "ISSTRUCT" => format!(
-            "(!\\Cf\\is_query({0}) && ({0} instanceof \\Cf\\Struct || (is_array({0}) && !array_is_list({0})) || ({0} instanceof \\ArrayObject && !({0} instanceof \\Cf\\Struct) && !({0} instanceof \\Cf\\Query) && !array_is_list({0}->getArrayCopy())) || {0} instanceof \\stdClass))",
-            get(args, 0)
-        ),
+        "ISSTRUCT" => format!("\\Cf\\is_structish({})", get(args, 0)),
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
         // ISBOOLEAN mapped below via is_boolean_cf
         "ISSIMPLEVALUE" => format!("(!is_array({}) && !is_object({}))", get(args, 0), get(args, 0)),
         "ISDEFINED" => {
-            let arg = get(args, 0);
-            let trimmed = arg.trim();
-            if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-                || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-            {
-                let var_name = &trimmed[1..trimmed.len() - 1];
-                if var_name.contains('.') {
-                    let mut parts = var_name.split('.');
-                    let root = parts.next().unwrap_or("").to_lowercase();
-                    if root == "variables" {
-                        let rest: String = parts
-                            .map(|p| format!("['{}']", p.to_lowercase()))
-                            .collect();
-                        format!("isset($variables{})", rest)
-                    } else {
-                        let rest: String = parts
-                            .map(|p| format!("['{}']", p.to_lowercase()))
-                            .collect();
-                        format!("isset(${}{})", root, rest)
-                    }
-                } else {
-                    format!("isset(${})", var_name.to_lowercase())
-                }
-            } else {
-                format!("isset(${{{}}})", arg)
-            }
+            // Pass caller locals so bare / dotted names like onApplicationStart and
+            // sessionData.mura.showTrace resolve (CF isDefined looks in variables scope).
+            format!("\\Cf\\is_defined({}, \\get_defined_vars())", get(args, 0))
         }
         "ISNULL" => format!("is_null({})", get(args, 0)),
         "ISOBJECT" => format!("is_object({})", get(args, 0)),
@@ -1593,7 +1594,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ENCODEFORJAVASCRIPT" | "ENCODEFORJS" => {
             format!("\\Cf\\encode_for_javascript({})", get(args, 0))
         }
-        "ENCODEFORURL" => format!("rawurlencode(\\Cf\\Value::string({}))", get(args, 0)),
+        "ENCODEFORURL" => format!("rawurlencode((string)({}))", get(args, 0)),
         "ENCODEFORXML" | "ENCODEFORXMLATTRIBUTE" => {
             format!("\\Cf\\encode_for_xml({})", get(args, 0))
         }
@@ -1601,7 +1602,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "ENCODEFORXPATH" => format!("\\Cf\\encode_for_xpath({})", get(args, 0)),
         "ENCODEFORLDAP" => format!("\\Cf\\encode_for_ldap({})", get(args, 0)),
         "ENCODEFORDN" => format!("\\Cf\\encode_for_dn({})", get(args, 0)),
-        "REESCAPE" => format!("preg_quote(\\Cf\\Value::string({}), '/')", get(args, 0)),
+        "REESCAPE" => format!("preg_quote((string)({}), '/')", get(args, 0)),
         "INSERT" => format!(
             "\\Cf\\str_insert({}, {}, {})",
             get(args, 0),
@@ -1655,8 +1656,11 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "GETTEMPDIRECTORY" => "sys_get_temp_dir()".to_string(),
         "GETHTTPREQUESTDATA" => "\\Cf\\get_http_request_data()".to_string(),
+        // Charset tagging is a no-op under PHP (mbstring / default_charset handle encoding).
+        "SETENCODING" => "null".to_string(),
         "GETCURRENTTEMPLATEPATH" => "(__FILE__)".to_string(),
-        "GETBASETEMPLATEPATH" => "(\\Cf\\Config::appRoot() ?? __FILE__)".to_string(),
+        // CF base template = the requested entry script, not the app root directory.
+        "GETBASETEMPLATEPATH" => "(\\Cf\\get_base_template_path())".to_string(),
         "CREATEGUID" => "strtoupper(sprintf('%08X-%04X-%04X-%04X-%012X', random_int(0, 0xffffffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffffffffffff)))".to_string(),
 
         // ─── Cache builtins ───────────────────────────────────────────────────
@@ -1716,7 +1720,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("\\Cf\\location({})", get(args, 0))
             }
         }
-        "ECHO" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
+        "ECHO" => format!("echo {}", get(args, 0)),
         "ABORT" => {
             if args.is_empty() {
                 "\\Cf\\cf_abort()".to_string()
@@ -1788,8 +1792,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 
         // ─── Utility Functions ────────────────────────────────────────────────
         "WRITELOG" => format!("error_log({})", get(args, 0)),
-        // CF writeOutput → echo (Value::string so true→"true", not PHP's "1").
-        "WRITEOUTPUT" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
+        "WRITEOUTPUT" => format!("echo {}", get(args, 0)),
         "SERIALIZEJSON" => {
             if args.len() > 1 {
                 format!(
@@ -1856,7 +1859,15 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
         "TOBINARY" => format!("new \\Cf\\Binary(base64_decode({}))", get(args, 0)),
-        "HASH" => format!("hash({}, {})", get(args, 1), get(args, 0)),
+        // CF: hash(string [, algorithm [, encoding]]) — default algorithm MD5.
+        // PHP: hash(algo, data).
+        "HASH" => {
+            if args.len() <= 1 {
+                format!("hash('md5', {})", get(args, 0))
+            } else {
+                format!("hash({}, {})", get(args, 1), get(args, 0))
+            }
+        }
         "ENCRYPT" => {
             if args.len() > 3 {
                 format!(
@@ -1937,7 +1948,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "SESSIONINVALIDATE" => "\\Cf\\session_invalidate()".to_string(),
         "SESSIONROTATE" => "\\Cf\\session_rotate()".to_string(),
         "TONUMERIC" => format!("\\Cf\\to_numeric({})", get(args, 0)),
-        "URLDECODE" => format!("rawurldecode(\\Cf\\Value::string({}))", get(args, 0)),
+        "URLDECODE" => format!("rawurldecode((string)({}))", get(args, 0)),
         "ISBOOLEAN" => format!("\\Cf\\is_boolean_cf({})", get(args, 0)),
 
         // Collections
@@ -2887,6 +2898,75 @@ fn get(args: &[String], i: usize) -> String {
     args.get(i).cloned().unwrap_or_else(|| "null".to_string())
 }
 
+/// Contents of a PHP `"…"` / `'…'` literal, if `php` is exactly one (raw slice, escapes intact).
+fn php_string_literal_contents(php: &str) -> Option<&str> {
+    let t = php.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[t.len() - 1] == b'"') || (b[0] == b'\'' && b[t.len() - 1] == b'\'') {
+            return Some(&t[1..t.len() - 1]);
+        }
+    }
+    None
+}
+
+/// Decoded CF string from a PHP `"…"` / `'…'` emit (undoes `\$`, `\"`, `\\`, …).
+fn php_string_literal_value(php: &str) -> Option<String> {
+    let t = php.trim();
+    if t.len() < 2 {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let (quote, raw) = if bytes[0] == b'"' && bytes[t.len() - 1] == b'"' {
+        ('"', &t[1..t.len() - 1])
+    } else if bytes[0] == b'\'' && bytes[t.len() - 1] == b'\'' {
+        ('\'', &t[1..t.len() - 1])
+    } else {
+        return None;
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('$') if quote == '"' => out.push('$'),
+                Some('"') if quote == '"' => out.push('"'),
+                Some('\'') if quote == '\'' => out.push('\''),
+                Some('\\') => out.push('\\'),
+                Some('n') if quote == '"' => out.push('\n'),
+                Some('t') if quote == '"' => out.push('\t'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Root of an `isDefined("root…")` path → PHP bag / variable expression.
+fn isdefined_root_php(root_cf: &str) -> String {
+    match root_cf.to_lowercase().as_str() {
+        "url" => "$_GET".to_string(),
+        "form" => "$_POST".to_string(),
+        "cookie" => "$_COOKIE".to_string(),
+        "session" => "$_SESSION".to_string(),
+        "application" => "$application".to_string(),
+        "request" => "$request".to_string(),
+        "cgi" | "server" => "$_SERVER".to_string(),
+        "arguments" => "$arguments".to_string(),
+        "local" => "$local".to_string(),
+        "attributes" => "$attributes".to_string(),
+        "variables" => "$variables".to_string(),
+        "this" => "$this".to_string(),
+        _ => format!("${}", crate::codegen::emit_ctx::php_ident(root_cf)),
+    }
+}
+
 /// CF 1-based list/array position → PHP 0-based for helpers that take offsets.
 /// Literal `1` folds to `0`; dynamics become `((expr) - 1)`.
 fn php_zero_based_list_offset(cf_pos_php: &str) -> String {
@@ -2982,7 +3062,7 @@ mod tests {
         let r = map_function("UCase", &["$s".to_string()]);
         assert_eq!(
             r,
-            Some("strtoupper(\\Cf\\Value::string($s))".to_string())
+            Some("strtoupper((string)($s))".to_string())
         );
     }
 

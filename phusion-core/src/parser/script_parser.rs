@@ -541,6 +541,7 @@ fn lower_stmt_script_tag(
             page_encoding: get_attr(&attrs, "pageencoding"),
             suppress_whitespace: get_attr(&attrs, "suppresswhitespace")
                 .map(|v| matches!(v.to_lowercase().as_str(), "true" | "yes" | "1")),
+            body: Vec::new(),
             loc: l,
         },
         "wddx" => Statement::Wddx {
@@ -865,6 +866,31 @@ fn lower_stmt_script_tag(
                 loc: l,
             }
         },
+        "file" => {
+            let action = match get_attr(&attrs, "action").as_deref() {
+                Some("write") => FileAction::Write,
+                Some("append") => FileAction::Append,
+                Some("delete") => FileAction::Delete,
+                Some("upload") | Some("uploadall") => FileAction::Upload,
+                Some("rename") => FileAction::Rename,
+                Some("move") => FileAction::Move,
+                Some("copy") => FileAction::Copy,
+                _ => FileAction::Read,
+            };
+            Statement::File {
+                action,
+                file: get_attr_expr(&attrs, "file"),
+                output: get_attr_expr(&attrs, "output"),
+                source: get_attr_expr(&attrs, "source"),
+                destination: get_attr_expr(&attrs, "destination"),
+                variable: get_attr(&attrs, "variable"),
+                result: get_attr(&attrs, "result"),
+                filefield: get_attr(&attrs, "filefield"),
+                nameconflict: get_attr(&attrs, "nameconflict"),
+                accept: get_attr_expr(&attrs, "accept"),
+                loc: l,
+            }
+        }
         _ => Statement::UnsupportedTag {
             name: kw,
             raw,
@@ -1993,10 +2019,19 @@ pub(crate) fn lower_component_parts(
 // ─── param / property / include / abort ──────────────────────────────────────
 
 fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    let attrs = lower_attribute_list(
-        pair.into_inner().find(|p| p.as_rule() == Rule::attribute_list).unwrap(),
-        file,
-    );
+    let mut attrs: Vec<(String, Option<Expression>)> = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() != Rule::param_script_attr {
+            continue;
+        }
+        let mut parts = child.into_inner();
+        let key = parts
+            .next()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_default();
+        let val = parts.next().map(|p| lower_expr(p, file));
+        attrs.push((key, val));
+    }
     let name = get_attr(&attrs, "name").unwrap_or_default();
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");

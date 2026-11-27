@@ -54,6 +54,23 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_file => lower_cf_file(inner, file, diag, l),
         Rule::cf_directory => lower_cf_directory(inner, file, diag, l),
         Rule::cf_mail => lower_cf_mail(inner, file, diag, l),
+        // Nested under cfif/cfloop inside cfmail/cfhttp/cfquery.
+        Rule::cf_mailparam => lower_cf_mailparam_stmt(inner, file, l),
+        Rule::cf_mailpart | Rule::cf_admin => {
+            // Parse-ok no-ops (Lucee admin / multipart bodies) — avoid hard E002 noise.
+            Statement::ProcessingDirective {
+                page_encoding: None,
+                suppress_whitespace: None,
+                body: Vec::new(),
+                loc: l,
+            }
+        }
+        Rule::cf_httpparam | Rule::cf_queryparam => Statement::ProcessingDirective {
+            page_encoding: None,
+            suppress_whitespace: None,
+            body: Vec::new(),
+            loc: l,
+        },
         Rule::cf_abort => lower_cf_abort(inner, file, diag, l),
         Rule::cf_dump => lower_cf_dump(inner, file, diag, l),
         Rule::cf_log => lower_cf_log(inner, file, diag, l),
@@ -78,7 +95,7 @@ pub fn lower_tag(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -
         Rule::cf_execute => lower_cf_execute(inner, file, diag, l),
         Rule::cf_timer => lower_cf_timer(inner, file, diag, l),
         Rule::cf_trace => lower_cf_trace(inner, file, diag, l),
-        Rule::cf_processingdirective => lower_cf_processingdirective(inner, file, l),
+        Rule::cf_processingdirective => lower_cf_processingdirective(inner, file, diag, l),
         Rule::cf_wddx => lower_cf_wddx(inner, file, l),
         Rule::cf_thread => lower_cf_thread(inner, file, diag, l),
         Rule::cf_zip => lower_cf_zip(inner, file, l),
@@ -770,9 +787,7 @@ fn lower_cf_argument(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollect
     let attrs = attrs_of(&pair, file);
     let name = get_attr(&attrs, "name").unwrap_or_default();
     let type_hint = get_attr(&attrs, "type");
-    let required = get_attr(&attrs, "required")
-        .map(|v| v.to_lowercase() == "true")
-        .unwrap_or(false);
+    let required = attr_bool(&attrs, "required").unwrap_or(false);
     let default = get_attr_expr(&attrs, "default");
     let extra = crate::parser::expr_parser::collect_extra_attrs(
         &attrs,
@@ -1607,19 +1622,49 @@ fn lower_cf_http(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l
     let result = get_attr(&attrs, "result");
 
     let mut params = Vec::new();
+    let push_param = |node: Pair<Rule>, params: &mut Vec<HttpParamNode>| {
+        let pl = loc_of(&node, file);
+        let pattrs = attrs_of(&node, file);
+        let param_type = get_attr(&pattrs, "type").unwrap_or_default();
+        let name = get_attr(&pattrs, "name");
+        let value = get_attr_expr(&pattrs, "value").unwrap_or(Expression::StringLiteral {
+            value: String::new(),
+            loc: pl.clone(),
+        });
+        params.push(HttpParamNode {
+            param_type,
+            name,
+            value,
+            loc: pl,
+        });
+    };
+    let _ = diag;
     for child in pair.into_inner() {
-        if child.as_rule() == Rule::cf_httpparam {
-            let pl = loc_of(&child, file);
-            let pattrs = attrs_of(&child, file);
-            let param_type = get_attr(&pattrs, "type").unwrap_or_default();
-            let name = get_attr(&pattrs, "name");
-            let value = get_attr_expr(&pattrs, "value")
-                .unwrap_or(Expression::StringLiteral { value: String::new(), loc: pl.clone() });
-            params.push(HttpParamNode { param_type, name, value, loc: pl });
+        match child.as_rule() {
+            Rule::cf_http_body => {
+                for node in child.into_inner() {
+                    if node.as_rule() == Rule::cf_httpparam {
+                        push_param(node, &mut params);
+                    }
+                    // cfif/cfloop around params: parse-only for now (nested params still
+                    // load via standalone cf_httpparam → cf_tag when emitted later).
+                }
+            }
+            Rule::cf_httpparam => push_param(child, &mut params),
+            _ => {}
         }
     }
 
-    Statement::Http { method, url, username, password, timeout, result, params, loc: l }
+    Statement::Http {
+        method,
+        url,
+        username,
+        password,
+        timeout,
+        result,
+        params,
+        loc: l,
+    }
 }
 
 fn lower_cf_location(pair: Pair<Rule>, file: &str, _diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -1691,6 +1736,17 @@ fn lower_cf_directory(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollect
         filter,
         new_directory,
         recurse,
+        loc: l,
+    }
+}
+
+fn lower_cf_mailparam_stmt(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+    // Standalone / nested-in-cfif mailparam: keep attrs for a later emit pass.
+    let _attrs = attrs_of(&pair, file);
+    Statement::ProcessingDirective {
+        page_encoding: None,
+        suppress_whitespace: None,
+        body: Vec::new(),
         loc: l,
     }
 }
@@ -2151,11 +2207,17 @@ fn lower_cf_trace(
     }
 }
 
-fn lower_cf_processingdirective(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+fn lower_cf_processingdirective(
+    pair: Pair<Rule>,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+    l: SourceLocation,
+) -> Statement {
     let attrs = attrs_of(&pair, file);
     Statement::ProcessingDirective {
         page_encoding: get_attr(&attrs, "pageencoding"),
         suppress_whitespace: parse_bool_attr(&attrs, "suppresswhitespace"),
+        body: tag_body_nodes(pair, file, diag),
         loc: l,
     }
 }

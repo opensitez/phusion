@@ -6,14 +6,149 @@
 namespace Cf;
 
 if (!\class_exists(__NAMESPACE__.'\\Struct', false)) {
-    class Struct extends \ArrayObject
+    /**
+     * CF struct as a PHP map with clean `$s['key']` ArrayAccess.
+     *
+     * @param bool $caseSensitive false (default) → CF-style case-insensitive keys,
+     *                            preserving first-inserted spelling on iteration.
+     */
+    class Struct implements \ArrayAccess, \IteratorAggregate, \Countable, \JsonSerializable
     {
-        public $caseSensitive = false;
-        public $ordered = false;
+        public bool $caseSensitive = false;
+        public bool $ordered = false;
 
-        public function __construct($input = [], $flags = 0, $iteratorClass = 'ArrayIterator')
+        /** @var array<int|string, mixed> displayKey => value */
+        private array $data = [];
+
+        /** @var array<string, int|string> lowercase => displayKey (CI mode only) */
+        private array $index = [];
+
+        /**
+         * @param array|\Traversable|Struct|null $input
+         * @param bool|int $caseSensitive bool flag; int ignored (legacy ArrayObject flags)
+         */
+        public function __construct($input = [], $caseSensitive = false)
         {
-            parent::__construct($input, $flags, $iteratorClass);
+            if (\is_int($caseSensitive)) {
+                $caseSensitive = false; // legacy ArrayObject $flags
+            }
+            $this->caseSensitive = (bool) $caseSensitive;
+
+            if ($input instanceof self) {
+                $this->caseSensitive = $input->caseSensitive;
+                $this->ordered = $input->ordered;
+                foreach ($input->data as $k => $v) {
+                    $this->offsetSet($k, $v);
+                }
+                return;
+            }
+            if ($input instanceof \Traversable) {
+                foreach ($input as $k => $v) {
+                    $this->offsetSet($k, $v);
+                }
+                return;
+            }
+            if (\is_array($input)) {
+                foreach ($input as $k => $v) {
+                    $this->offsetSet($k, $v);
+                }
+            }
+        }
+
+        public function getArrayCopy(): array
+        {
+            return $this->data;
+        }
+
+        public function exchangeArray($input): array
+        {
+            $old = $this->data;
+            $this->data = [];
+            $this->index = [];
+            if ($input instanceof \Traversable || \is_array($input)) {
+                foreach ($input as $k => $v) {
+                    $this->offsetSet($k, $v);
+                }
+            }
+            return $old;
+        }
+
+        public function count(): int
+        {
+            return \count($this->data);
+        }
+
+        public function getIterator(): \Traversable
+        {
+            return new \ArrayIterator($this->data);
+        }
+
+        public function jsonSerialize(): mixed
+        {
+            return $this->data;
+        }
+
+        /** Resolve request key → existing display key, or null if missing. */
+        private function resolveKey($offset): int|string|null
+        {
+            if (\is_int($offset) || (\is_string($offset) && \preg_match('/^[+-]?\d+$/', $offset))) {
+                $i = (int) $offset;
+                return \array_key_exists($i, $this->data) ? $i : null;
+            }
+            $key = (string) $offset;
+            if ($this->caseSensitive) {
+                return \array_key_exists($key, $this->data) ? $key : null;
+            }
+            $lk = \strtolower($key);
+            return $this->index[$lk] ?? null;
+        }
+
+        public function offsetExists($offset): bool
+        {
+            return $this->resolveKey($offset) !== null;
+        }
+
+        public function offsetGet($offset): mixed
+        {
+            $k = $this->resolveKey($offset);
+            return $k === null ? null : $this->data[$k];
+        }
+
+        public function offsetSet($offset, $value): void
+        {
+            if ($offset === null) {
+                $this->data[] = $value;
+                return;
+            }
+            if (\is_int($offset) || (\is_string($offset) && \preg_match('/^[+-]?\d+$/', (string) $offset))) {
+                $this->data[(int) $offset] = $value;
+                return;
+            }
+            $key = (string) $offset;
+            if ($this->caseSensitive) {
+                $this->data[$key] = $value;
+                return;
+            }
+            $lk = \strtolower($key);
+            if (isset($this->index[$lk])) {
+                $display = $this->index[$lk];
+                $this->data[$display] = $value;
+            } else {
+                $this->data[$key] = $value;
+                $this->index[$lk] = $key;
+            }
+        }
+
+        public function offsetUnset($offset): void
+        {
+            $k = $this->resolveKey($offset);
+            if ($k === null) {
+                return;
+            }
+            unset($this->data[$k]);
+            if (!$this->caseSensitive && \is_string($k)) {
+                unset($this->index[\strtolower($k)]);
+            }
         }
     }
 }
@@ -36,7 +171,7 @@ final class Access
     /**
      * Resolve a CF key/index to a PHP array key.
      * List indexes are CF 1-based (runtime); numeric literals are folded at transpile time.
-     * String keys apply struct case policy.
+     * String keys: Struct handles case via ArrayAccess — return the key as given.
      */
     public static function key($collection, $key)
     {
@@ -47,10 +182,10 @@ final class Access
             }
             return $n - 1;
         }
+        if ($collection instanceof Struct) {
+            return $key;
+        }
         if (\is_string($key)) {
-            if (($collection instanceof Struct) && !empty($collection->caseSensitive)) {
-                return $key;
-            }
             return \strtolower($key);
         }
         return $key;
@@ -73,6 +208,10 @@ final class Access
 
     public static function get($collection, $cfKey)
     {
+        // Struct: ArrayAccess owns case policy — no scan.
+        if ($collection instanceof Struct) {
+            return $collection[$cfKey];
+        }
         // `obj["name"]` / `obj[name](args)` on a component → member or method lookup.
         if (\is_object($collection) && !($collection instanceof \ArrayObject) && !($collection instanceof \ArrayAccess)
             && !($collection instanceof \stdClass) && \is_string($cfKey)) {
@@ -95,16 +234,13 @@ final class Access
                 } elseif (\array_key_exists($cfKey, $collection)) {
                     return $collection[$cfKey];
                 }
-                if (!(($collection instanceof Struct) && !empty($collection->caseSensitive))) {
-                    foreach ($collection as $pk => $pv) {
-                        if (\is_string($pk) && \strcasecmp($pk, $cfKey) === 0) {
-                            return $pv;
-                        }
-                        if ((string) $pk === $cfKey) {
-                            return $pv;
-                        }
+                foreach ($collection as $pk => $pv) {
+                    if (\is_string($pk) && \strcasecmp($pk, $cfKey) === 0) {
+                        return $pv;
                     }
-                    return null;
+                    if ((string) $pk === $cfKey) {
+                        return $pv;
+                    }
                 }
                 return null;
             }
@@ -118,6 +254,10 @@ final class Access
      *  (`child(x)[1]=…`); ArrayObject/Struct/Query are object handles. */
     public static function set($collection, $cfKey, $value): void
     {
+        if ($collection instanceof Struct) {
+            $collection[$cfKey] = $value;
+            return;
+        }
         if (self::isList($collection) && (\is_int($cfKey) || \is_float($cfKey) || (\is_string($cfKey) && \preg_match('/^[+-]?\d+$/', \trim((string) $cfKey))))) {
             $collection[self::key($collection, $cfKey)] = $value;
             return;
@@ -235,6 +375,9 @@ final class Access
             }
             return null;
         }
+        if ($object instanceof Struct) {
+            return $object[$name];
+        }
         if (\is_object($object) && !($object instanceof \ArrayObject)) {
             if ($object instanceof \stdClass) {
                 foreach ((array) $object as $pk => $pv) {
@@ -268,10 +411,8 @@ final class Access
             }
             // Magic / ArrayAccess proxies (e.g. CallerProxy).
             if ($object instanceof \ArrayAccess) {
-                foreach ([$name, \strtolower($name)] as $cand) {
-                    if ($object->offsetExists($cand)) {
-                        return $object->offsetGet($cand);
-                    }
+                if ($object->offsetExists($name)) {
+                    return $object->offsetGet($name);
                 }
             } elseif (\method_exists($object, '__get')) {
                 return $object->{$name};
@@ -279,13 +420,8 @@ final class Access
             return null;
         }
         if ($object instanceof \ArrayObject || \is_array($object)) {
-            $cs = ($object instanceof Struct) && !empty($object->caseSensitive);
             foreach ($object as $pk => $pv) {
-                if ($cs) {
-                    if ((string) $pk === $name) {
-                        return $pv;
-                    }
-                } elseif ((\is_string($pk) && \strcasecmp($pk, $name) === 0) || (string) $pk === $name) {
+                if ((\is_string($pk) && \strcasecmp($pk, $name) === 0) || (string) $pk === $name) {
                     return $pv;
                 }
             }
@@ -313,9 +449,13 @@ final class Access
         if ($object === null) {
             throw new ExpressionException('Cannot set property on null');
         }
+        if ($object instanceof Struct) {
+            $object[$name] = $value;
+            return;
+        }
         if (\is_object($object) && !($object instanceof \ArrayObject) && !($object instanceof \stdClass)) {
             if ($object instanceof \ArrayAccess) {
-                $object->offsetSet(\strtolower($name), $value);
+                $object->offsetSet($name, $value);
                 return;
             }
             foreach (\get_object_vars($object) as $pk => $_) {
@@ -331,10 +471,6 @@ final class Access
                 throw new ExpressionException('The variables scope of a component cannot be assigned externally');
             }
             $object->$name = $value;
-            return;
-        }
-        if (($object instanceof Struct) && !empty($object->caseSensitive)) {
-            $object[$name] = $value;
             return;
         }
         $found = null;
@@ -356,6 +492,9 @@ final class Access
     /** Values for list arrays; keys for structs (CF for-in / cfloop array). */
     public static function iterate($collection)
     {
+        if ($collection instanceof Struct) {
+            return \array_keys($collection->getArrayCopy());
+        }
         if ($collection instanceof \ArrayObject) {
             $a = $collection->getArrayCopy();
             return \array_is_list($a) ? $a : \array_keys($a);
@@ -384,6 +523,7 @@ final class Member
 
         // CFC / plain object method or onMissingMethod proxy.
         if (\is_object($object)
+            && !($object instanceof Struct)
             && !($object instanceof \ArrayObject)
             && !($object instanceof \stdClass)
             && !(function_exists(__NAMESPACE__.'\\is_query') && is_query($object))) {
@@ -630,12 +770,80 @@ final class Member
     }
 }
 
-function struct_new($type = null) { $s = new Struct([]); $t = \strtolower(\trim((string)($type ?? ''))); if ($t === 'casesensitive' || $t === 'case-sensitive' || $t === 'case_sensitive') { $s->caseSensitive = true; } elseif ($t === 'ordered' || $t === 'orderedstruct') { $s->ordered = true; } return $s; }
+function struct_new($type = null)
+{
+    // structNew() / structNew(true) / structNew("casesensitive") / structNew("ordered")
+    $cs = false;
+    $ordered = false;
+    if (\is_bool($type)) {
+        $cs = $type;
+    } else {
+        $t = \strtolower(\trim((string) ($type ?? '')));
+        if ($t === 'casesensitive' || $t === 'case-sensitive' || $t === 'case_sensitive' || $t === 'true' || $t === 'yes') {
+            $cs = true;
+        } elseif ($t === 'ordered' || $t === 'orderedstruct') {
+            $ordered = true;
+        }
+    }
+    $s = new Struct([], $cs);
+    $s->ordered = $ordered;
+    return $s;
+}
 function struct_is_case_sensitive($s) { return ($s instanceof Struct) && !empty($s->caseSensitive); }
-function struct_clear(&$s) { if ($s instanceof \ArrayObject) { $s->exchangeArray([]); return true; } if (\is_array($s)) { foreach (\array_keys($s) as $k) unset($s[$k]); return true; } return false; }
+function struct_clear(&$s)
+{
+    if ($s instanceof Struct || $s instanceof \ArrayObject) {
+        $s->exchangeArray([]);
+        return true;
+    }
+    if (\is_array($s)) {
+        foreach (\array_keys($s) as $k) {
+            unset($s[$k]);
+        }
+        return true;
+    }
+    return false;
+}
 function struct_append(&$dest, $src, $overwrite = true) { $src = as_array($src); $overwrite = to_bool($overwrite); $cs = struct_is_case_sensitive($dest); foreach ($src as $k => $v) { $found = null; if ($dest instanceof \ArrayObject || \is_array($dest)) { foreach ($dest as $dk => $_) { if ($cs) { if ((string)$dk === (string)$k) { $found = $dk; break; } } elseif ((\is_string($dk) && \is_string($k) && \strcasecmp($dk, $k) === 0) || (string)$dk === (string)$k) { $found = $dk; break; } } } if ($found !== null) { if ($overwrite) $dest[$found] = $v; } else { $dest[$k] = $v; } } return true; }
-function struct_key_exists($s, $k) { $k = (string)$k; $cs = struct_is_case_sensitive($s); foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) return true; } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) return true; } return false; }
-function struct_find($s, $k) { $k = (string)$k; $cs = struct_is_case_sensitive($s); foreach (as_array($s) as $sk => $sv) { if ($cs) { if ((string)$sk === $k) return $sv; } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) return $sv; } throw new ExpressionException('Cannot find ' . $k . ' key in struct'); }
+function struct_key_exists($s, $k)
+{
+    if ($s instanceof Struct) {
+        return $s->offsetExists($k);
+    }
+    $k = (string) $k;
+    $cs = struct_is_case_sensitive($s);
+    foreach (as_array($s) as $sk => $_) {
+        if ($cs) {
+            if ((string) $sk === $k) {
+                return true;
+            }
+        } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string) $sk === $k) {
+            return true;
+        }
+    }
+    return false;
+}
+function struct_find($s, $k)
+{
+    if ($s instanceof Struct) {
+        if (!$s->offsetExists($k)) {
+            throw new ExpressionException('Cannot find ' . $k . ' key in struct');
+        }
+        return $s[$k];
+    }
+    $k = (string) $k;
+    $cs = struct_is_case_sensitive($s);
+    foreach (as_array($s) as $sk => $sv) {
+        if ($cs) {
+            if ((string) $sk === $k) {
+                return $sv;
+            }
+        } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string) $sk === $k) {
+            return $sv;
+        }
+    }
+    throw new ExpressionException('Cannot find ' . $k . ' key in struct');
+}
 function struct_insert(&$s, $k, $v, $overwrite = false) { $k = (string)$k; $overwrite = to_bool($overwrite); $cs = struct_is_case_sensitive($s); $found = null; foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) { $found = $sk; break; } } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) { $found = $sk; break; } } if ($found !== null) { if (!$overwrite) { throw new ExpressionException('Cannot insert duplicate key into struct: ' . $k); } $s[$found] = $v; return true; } $s[$k] = $v; return true; }
 function struct_update(&$s, $k, $v) { $k = (string)$k; $cs = struct_is_case_sensitive($s); foreach (as_array($s) as $sk => $_) { if ($cs) { if ((string)$sk === $k) { $s[$sk] = $v; return true; } } elseif ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || (string)$sk === $k) { $s[$sk] = $v; return true; } } throw new ExpressionException('Cannot find ' . $k . ' key in struct'); }
 function struct_copy($s) { $out = struct_new(struct_is_case_sensitive($s) ? 'casesensitive' : (($s instanceof Struct && !empty($s->ordered)) ? 'ordered' : null)); foreach (as_array($s) as $k => $v) { $out[$k] = $v; } return $out; }
@@ -670,7 +878,19 @@ function duplicate($v) {
     }
     return $v;
 }
-function is_structish($v) { return ($v instanceof Struct) || ($v instanceof \stdClass) || (\is_array($v) && !\array_is_list($v)) || ($v instanceof \ArrayObject && !($v instanceof Struct) && !\array_is_list($v->getArrayCopy())); }
+function is_structish($v)
+{
+    if ($v instanceof Struct || $v instanceof \stdClass) {
+        return true;
+    }
+    if (\is_array($v) && !\array_is_list($v)) {
+        return true;
+    }
+    if ($v instanceof \ArrayObject && !\array_is_list($v->getArrayCopy())) {
+        return true;
+    }
+    return false;
+}
 function struct_find_key($s, $key, $scope = 'one') { $key = (string)$key; $all = (\strtolower((string)$scope) === 'all'); $cs = struct_is_case_sensitive($s); $out = new \ArrayObject([]); $walk = null; $walk = function($node, $path) use (&$walk, &$out, $key, $all, $cs) { foreach (as_array($node) as $k => $v) { $match = $cs ? ((string)$k === $key) : (\is_string($k) && \strcasecmp($k, $key) === 0); if ($match) { $out[] = new Struct(['key' => (string)$k, 'path' => $path . '.' . $k, 'owner' => $node]); if (!$all) return true; } if (is_structish($v)) { if ($walk($v, $path . '.' . $k)) return true; } } return false; }; $walk($s, ''); return $out; }
 function struct_find_value($s, $val, $scope = 'one') { $all = (\strtolower((string)$scope) === 'all'); $out = new \ArrayObject([]); $walk = null; $walk = function($node, $path) use (&$walk, &$out, $val, $all) { foreach (as_array($node) as $k => $v) { if (equals($v, $val)) { $out[] = new Struct(['key' => (string)$k, 'path' => $path . '.' . $k, 'owner' => $node, 'value' => $v]); if (!$all) return true; } if (is_structish($v)) { if ($walk($v, $path . '.' . $k)) return true; } } return false; }; $walk($s, ''); return $out; }
 function query_row_data($q, $row) { $i = ((int)$row) - 1; if ($i < 0 || $i >= \count($q['data'])) throw new ExpressionException('queryRowData row out of range'); $src = $q['data'][$i]; $out = []; foreach ($q['columns'] as $c) { $out[\strtolower($c)] = $src[\strtolower($c)] ?? null; } return new Struct($out); }
@@ -678,7 +898,39 @@ function struct_each($s, $cb) { $map = as_array($s); $n = cb_arity($cb); foreach
 function struct_map($s, $cb) { $map = as_array($s); $n = cb_arity($cb); $out = struct_copy($s); foreach (as_array($out) as $k => $_) { unset($out[$k]); } foreach ($map as $k => $v) { if ($n >= 3) $out[$k] = $cb($k, $v, $s); elseif ($n === 2) $out[$k] = $cb($k, $v); else $out[$k] = $cb($v); } return $out; }
 function struct_filter($s, $cb) { $map = as_array($s); $n = cb_arity($cb); $out = struct_copy($s); foreach (as_array($out) as $k => $_) { unset($out[$k]); } foreach ($map as $k => $v) { $ok = ($n >= 3) ? $cb($k, $v, $s) : (($n === 2) ? $cb($k, $v) : $cb($v)); if (to_bool($ok)) $out[$k] = $v; } return $out; }
 function struct_reduce($s, $cb, $init = null) { $map = as_array($s); $n = cb_arity($cb); $hasInit = \func_num_args() >= 3; $keys = \array_keys($map); if (!$keys) return $hasInit ? $init : null; if ($hasInit) { $acc = $init; $start = 0; } else { $acc = $map[$keys[0]]; $start = 1; } for ($i = $start; $i < \count($keys); $i++) { $k = $keys[$i]; $v = $map[$k]; if ($n >= 4) $acc = $cb($acc, $k, $v, $s); elseif ($n === 3) $acc = $cb($acc, $k, $v); else $acc = $cb($acc, $k); } return $acc; }
-function struct_delete(&$s, $k) { $k = (string)$k; $cs = struct_is_case_sensitive($s); if ($s instanceof \ArrayObject) { foreach ($s->getArrayCopy() as $sk => $_) { $match = $cs ? ((string)$sk === $k) : ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || $sk === $k); if ($match) { $s->offsetUnset($sk); return true; } } return false; } foreach ($s as $sk => $_) { if ($cs ? ((string)$sk === $k) : (\is_string($sk) && \strcasecmp($sk, $k) === 0)) { $k = $sk; break; } } if (!\is_array($s) || !\array_key_exists($k, $s)) return false; unset($s[$k]); return true; }
+function struct_delete(&$s, $k)
+{
+    if ($s instanceof Struct) {
+        if (!$s->offsetExists($k)) {
+            return false;
+        }
+        unset($s[$k]);
+        return true;
+    }
+    $k = (string) $k;
+    $cs = struct_is_case_sensitive($s);
+    if ($s instanceof \ArrayObject) {
+        foreach ($s->getArrayCopy() as $sk => $_) {
+            $match = $cs ? ((string) $sk === $k) : ((\is_string($sk) && \strcasecmp($sk, $k) === 0) || $sk === $k);
+            if ($match) {
+                $s->offsetUnset($sk);
+                return true;
+            }
+        }
+        return false;
+    }
+    foreach ($s as $sk => $_) {
+        if ($cs ? ((string) $sk === $k) : (\is_string($sk) && \strcasecmp($sk, $k) === 0)) {
+            $k = $sk;
+            break;
+        }
+    }
+    if (!\is_array($s) || !\array_key_exists($k, $s)) {
+        return false;
+    }
+    unset($s[$k]);
+    return true;
+}
 function get_application_settings() {
     return get_application_metadata();
 }

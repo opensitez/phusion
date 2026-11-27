@@ -10,6 +10,9 @@ final class Value
 {
     public static function toArray($a)
     {
+        if ($a instanceof Struct) {
+            return $a->getArrayCopy();
+        }
         if ($a instanceof \ArrayObject) {
             return $a->getArrayCopy();
         }
@@ -818,6 +821,9 @@ function catch_wrap($e)
 }
 function for_in($c)
 {
+    if ($c instanceof Struct) {
+        return \array_keys($c->getArrayCopy());
+    }
     if ($c instanceof \ArrayObject) {
         $a = $c->getArrayCopy();
         return \array_is_list($a) ? $a : \array_keys($a);
@@ -1002,7 +1008,7 @@ function param_assert_type($value, string $type): void
             $ok = \is_numeric($value) && (float) $value == (int) (float) $value;
             break;
         case 'array':
-            $ok = ($value instanceof \ArrayObject && !($value instanceof Struct) && \array_is_list($value->getArrayCopy()))
+            $ok = ($value instanceof \ArrayObject && \array_is_list($value->getArrayCopy()))
                 || (\is_array($value) && \array_is_list($value));
             break;
         case 'struct':
@@ -1295,13 +1301,41 @@ function coerce_arg_to_param($value, \ReflectionParameter $p)
 
 /**
  * Call a PHP callable after CF→PHP argument coercion.
+ * String names resolve as: including CFC `$this->method` (CF include scope) → global function.
  *
- * @param callable $callable
+ * @param callable|string $callable
  * @param array<int|string,mixed> $args
  * @return mixed
  */
-function apply(callable $callable, array $args = [])
+function apply(callable|string $callable, array $args = [])
 {
+    if (\is_string($callable)) {
+        $name = $callable;
+        foreach (\debug_backtrace(\DEBUG_BACKTRACE_PROVIDE_OBJECT | \DEBUG_BACKTRACE_IGNORE_ARGS, 12) as $frame) {
+            $obj = $frame['object'] ?? null;
+            if (!\is_object($obj)) {
+                continue;
+            }
+            foreach ([$name, \strtolower($name)] as $m) {
+                if (\method_exists($obj, $m)) {
+                    return invoke_method($obj, $m, $args);
+                }
+            }
+        }
+        $fn = \strtolower($name);
+        if ($fn === 'setencoding') {
+            return null; // CF charset tagging — no-op under PHP
+        }
+        if (\function_exists($name)) {
+            $callable = $name;
+        } elseif (\function_exists(__NAMESPACE__ . '\\' . $name)) {
+            $callable = __NAMESPACE__ . '\\' . $name;
+        } elseif (\function_exists(__NAMESPACE__ . '\\' . $fn)) {
+            $callable = __NAMESPACE__ . '\\' . $fn;
+        } else {
+            throw new ExpressionException('Unknown function or method: ' . $name);
+        }
+    }
     $args = coerce_callable_args($callable, $args);
     return $callable(...$args);
 }
@@ -1962,6 +1996,31 @@ function directory_list_collect(string $root, string $dir, bool $recurse, string
     }
 }
 
+/**
+ * CF getBaseTemplatePath() — absolute path of the request's entry template
+ * (the originally invoked script), not the current include.
+ */
+function get_base_template_path(): string
+{
+    $sf = $_SERVER['SCRIPT_FILENAME'] ?? '';
+    if (\is_string($sf) && $sf !== '' && \is_file($sf)) {
+        return $sf;
+    }
+    $sn = $_SERVER['SCRIPT_NAME'] ?? '';
+    if (\is_string($sn) && $sn !== '') {
+        $root = Config::appRoot() ?: (\defined('PHUSION_APP') ? PHUSION_APP : '');
+        if ($root !== '') {
+            $cand = \rtrim((string) $root, '/\\') . '/' . \ltrim(\basename($sn), '/');
+            if (\is_file($cand)) {
+                return $cand;
+            }
+        }
+        // Fall back to a path-shaped SCRIPT_NAME so getFileFromPath still works.
+        return $sn;
+    }
+    return (string) (\defined('PHUSION_APP') ? PHUSION_APP . '/index.php' : (__FILE__));
+}
+
 function get_file_from_path($path): string
 {
     return \basename((string) $path);
@@ -2005,11 +2064,209 @@ function expand_path($path): string
     if ($path === '') {
         return $path;
     }
-    if ($path[0] === '/' || (\strlen($path) > 2 && $path[1] === ':')) {
+    // CF logical mappings (/mura, /plugins, …) win over raw absolute interpretation.
+    if ($mapped = mapping_resolve($path)) {
+        return $mapped;
+    }
+    // Windows drive-absolute.
+    if (\strlen($path) > 2 && $path[1] === ':' && ($path[2] === '/' || $path[2] === '\\')) {
+        return $path;
+    }
+    // Unix-absolute filesystem path (not a mapping).
+    if ($path[0] === '/' || $path[0] === '\\') {
         return $path;
     }
     $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : \getcwd());
     return \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . \ltrim($path, '/\\');
+}
+
+/**
+ * Look up `this.mappings` entry for a logical CF path (/mura, /plugins, …).
+ * @return array{0:string,1:string}|null [physicalPrefix, remainder]
+ */
+function mapping_lookup($path): ?array
+{
+    if (!\class_exists(__NAMESPACE__ . '\\Config', false)) {
+        return null;
+    }
+    $path = \str_replace('\\', '/', (string) $path);
+    $maps = Config::get('mappings');
+    if (!\is_array($maps) && !($maps instanceof \Traversable)) {
+        return null;
+    }
+    $best = null;
+    $bestLen = -1;
+    foreach ($maps as $logical => $physical) {
+        $log = \str_replace('\\', '/', (string) $logical);
+        if ($log === '') {
+            continue;
+        }
+        if ($log[0] !== '/') {
+            $log = '/' . $log;
+        }
+        $log = \rtrim($log, '/');
+        $cand = $path;
+        if ($cand === '' || $cand[0] !== '/') {
+            $cand = '/' . \ltrim($cand, '/');
+        }
+        if ($cand === $log || \str_starts_with($cand, $log . '/')) {
+            $len = \strlen($log);
+            if ($len > $bestLen) {
+                $bestLen = $len;
+                $rest = \substr($cand, $len);
+                $best = [(string) $physical, \ltrim((string) $rest, '/')];
+            }
+        }
+    }
+    return $best;
+}
+
+/** Resolve a CF mapping path to a filesystem path, or null. */
+function mapping_resolve($path): ?string
+{
+    $hit = mapping_lookup($path);
+    if ($hit === null) {
+        return null;
+    }
+    [$physical, $rest] = $hit;
+    $physical = (string) $physical;
+    if ($physical !== '' && $physical[0] !== '/' && !(\strlen($physical) > 2 && $physical[1] === ':')) {
+        $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : \getcwd());
+        $physical = \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . \ltrim($physical, '/\\');
+    }
+    if ($rest === '') {
+        return $physical;
+    }
+    return \rtrim($physical, '/\\') . DIRECTORY_SEPARATOR . \str_replace('/', DIRECTORY_SEPARATOR, $rest);
+}
+
+/** CGI path vars with legacy `.cfm` / `.cfc` normalized to `.php`. */
+function cgi_path(string $serverKey)
+{
+    $v = $_SERVER[$serverKey] ?? '';
+    if (!\is_string($v) || $v === '') {
+        return $v;
+    }
+    return normalize_cf_ext_in_path($v);
+}
+
+function normalize_cf_ext_in_path(string $v): string
+{
+    return (string) \preg_replace('/\.(cfm|cfc)(?=\/|\?|#|$)/i', '.php', $v);
+}
+
+/**
+ * Whether the current request is HTTPS — mirrors Masa `getRequestProtocol` legacy
+ * fallbacks plus common proxy headers PHP exposes as `HTTP_*`.
+ */
+function request_is_secure(): bool
+{
+    $https = $_SERVER['HTTPS'] ?? null;
+    if (\is_string($https) && $https !== '' && \strcasecmp($https, 'off') !== 0) {
+        return true;
+    }
+    if (\is_bool($https) && $https) {
+        return true;
+    }
+
+    $portSecure = $_SERVER['SERVER_PORT_SECURE'] ?? null;
+    if ($portSecure === true || $portSecure === 1 || $portSecure === '1') {
+        return true;
+    }
+    if (\is_string($portSecure) && $portSecure !== ''
+        && \filter_var($portSecure, FILTER_VALIDATE_BOOLEAN)) {
+        return true;
+    }
+
+    $port = $_SERVER['SERVER_PORT'] ?? null;
+    if ((string) $port === '443') {
+        return true;
+    }
+
+    $xfp = $_SERVER['HTTP_X_FORWARDED_PROTO'] ?? $_SERVER['X_FORWARDED_PROTO'] ?? '';
+    if (\is_string($xfp) && \strcasecmp(\trim(\explode(',', $xfp)[0]), 'https') === 0) {
+        return true;
+    }
+
+    $feh = $_SERVER['HTTP_FRONT_END_HTTPS'] ?? '';
+    if ($feh !== '' && $feh !== null && \filter_var($feh, FILTER_VALIDATE_BOOLEAN)) {
+        return true;
+    }
+
+    return false;
+}
+
+/** Fill CF-style `cgi.HTTPS` / `cgi.SERVER_PORT_SECURE` from {@see request_is_secure()}. */
+function normalize_cgi_secure_vars(): void
+{
+    if (request_is_secure()) {
+        $https = $_SERVER['HTTPS'] ?? '';
+        if (!\is_string($https) || $https === '' || \strcasecmp($https, 'off') === 0) {
+            $_SERVER['HTTPS'] = 'on';
+        }
+        $_SERVER['SERVER_PORT_SECURE'] = '1';
+    } else {
+        $_SERVER['SERVER_PORT_SECURE'] = '0';
+    }
+}
+
+/** Mutate $_SERVER so SCRIPT_NAME / PATH_INFO / REQUEST_URI speak `.php`. */
+function normalize_request_cf_extensions(): void
+{
+    // CF cgi.* keys are always defined (empty string when absent).
+    foreach ([
+        'PATH_INFO', 'QUERY_STRING', 'HTTP_USER_AGENT', 'HTTP_REFERER',
+        'HTTP_HOST', 'HTTP_COOKIE', 'REMOTE_ADDR', 'REMOTE_HOST',
+        'SERVER_NAME', 'SERVER_PORT', 'REQUEST_METHOD', 'CONTENT_TYPE',
+    ] as $k) {
+        if (!isset($_SERVER[$k])) {
+            $_SERVER[$k] = '';
+        }
+    }
+    foreach (['SCRIPT_NAME', 'PHP_SELF', 'PATH_INFO', 'REQUEST_URI', 'DOCUMENT_URI'] as $k) {
+        if (isset($_SERVER[$k]) && \is_string($_SERVER[$k])) {
+            $_SERVER[$k] = normalize_cf_ext_in_path($_SERVER[$k]);
+        }
+    }
+    normalize_cgi_secure_vars();
+}
+
+/** CF `server.coldfusion` product struct (enough for Masa productname checks). */
+function server_coldfusion(): array
+{
+    $root = \getcwd();
+    if (\class_exists(__NAMESPACE__ . '\\Config', false)) {
+        $root = Config::appRoot() ?: (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : $root);
+    } elseif (\defined('__CF_APP_ROOT__')) {
+        $root = __CF_APP_ROOT__;
+    }
+    // productversion must listFirst() >= 9 — Masa aborts on older Adobe CF.
+    // productname stays Lucee so Masa takes the Lucee/backport code paths.
+    return [
+        'productname' => 'Lucee',
+        'productversion' => '2021,0,0,0',
+        'installationdir' => '',
+        'rootdir' => $root,
+        'supportedlocales' => 'en_US',
+        'appserver' => 'php',
+    ];
+}
+
+function server_lucee(): array
+{
+    $cf = server_coldfusion();
+    $cf['productname'] = 'Lucee';
+    return $cf;
+}
+
+function yes_no_format($value): string
+{
+    return to_bool($value) ? 'Yes' : 'No';
+}
+
+function true_false_format($value): string
+{
+    return to_bool($value) ? 'true' : 'false';
 }
 
 /**
@@ -2338,6 +2595,165 @@ function wddx_deserialize($s)
         return deserialize_json($inner);
     }
     return deserialize_json($s);
+}
+
+/**
+ * CF isDefined(variableName) — scopes, locals (via get_defined_vars), and CFC methods
+ * (`isDefined("onApplicationStart")` inside Application includes).
+ *
+ * @param array<string,mixed>|null $locals Caller locals from get_defined_vars()
+ */
+function is_defined($variable, ?array $locals = null): bool
+{
+    $variable = \trim((string) $variable);
+    if ($variable === '') {
+        return false;
+    }
+
+    $lookup_local = static function (string $name, ?array $locals) {
+        if ($locals === null) {
+            return null;
+        }
+        if (\array_key_exists($name, $locals)) {
+            return $locals[$name];
+        }
+        $lower = \strtolower($name);
+        foreach ($locals as $k => $v) {
+            if (\strtolower((string) $k) === $lower) {
+                return $v;
+            }
+        }
+        return null;
+    };
+    $has_local = static function (string $name, ?array $locals): bool {
+        if ($locals === null) {
+            return false;
+        }
+        if (\array_key_exists($name, $locals)) {
+            return true;
+        }
+        $lower = \strtolower($name);
+        foreach ($locals as $k => $_) {
+            if (\strtolower((string) $k) === $lower) {
+                return true;
+            }
+        }
+        return false;
+    };
+    $walk = static function ($cur, array $parts): bool {
+        foreach ($parts as $seg) {
+            $k = \strtolower((string) $seg);
+            if (\is_object($cur) && \method_exists($cur, $seg)) {
+                return true;
+            }
+            if (\is_array($cur) || $cur instanceof \ArrayAccess) {
+                if (\is_array($cur)) {
+                    if (\array_key_exists($k, $cur)) {
+                        $cur = $cur[$k];
+                        continue;
+                    }
+                    if (\array_key_exists($seg, $cur)) {
+                        $cur = $cur[$seg];
+                        continue;
+                    }
+                    $found = false;
+                    foreach ($cur as $ck => $cv) {
+                        if (\strtolower((string) $ck) === $k) {
+                            $cur = $cv;
+                            $found = true;
+                            break;
+                        }
+                    }
+                    if ($found) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (!isset($cur[$k]) && !isset($cur[$seg])) {
+                    return false;
+                }
+                $cur = $cur[$k] ?? $cur[$seg] ?? null;
+                continue;
+            }
+            if (\is_object($cur)) {
+                if (\property_exists($cur, $seg) || isset($cur->{$seg})) {
+                    $cur = $cur->{$seg};
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        return true;
+    };
+
+    if (\str_contains($variable, '.')) {
+        $parts = \explode('.', $variable);
+        $root = \strtolower((string) \array_shift($parts));
+        if ($root === 'cgi' || $root === 'server') {
+            $key = \strtoupper(\implode('_', $parts));
+            return $key !== '' && \array_key_exists($key, $_SERVER);
+        }
+        $bag = match ($root) {
+            'application' => ApplicationScope::bag(),
+            'request' => Request::bag(),
+            'session' => ($_SESSION ?? []),
+            'url' => $_GET,
+            'form' => $_POST,
+            'cookie' => $_COOKIE,
+            'arguments' => $lookup_local('arguments', $locals) ?? [],
+            'local' => $lookup_local('local', $locals) ?? [],
+            'variables' => null,
+            'this' => $lookup_local('this', $locals),
+            default => $lookup_local($root, $locals),
+        };
+        if ($root === 'this' || $root === 'variables') {
+            $obj = $bag;
+            if ($obj === null) {
+                foreach (\debug_backtrace(\DEBUG_BACKTRACE_PROVIDE_OBJECT | \DEBUG_BACKTRACE_IGNORE_ARGS, 12) as $frame) {
+                    if (isset($frame['object']) && \is_object($frame['object'])) {
+                        $obj = $frame['object'];
+                        break;
+                    }
+                }
+            }
+            if ($obj === null) {
+                return false;
+            }
+            return $walk($obj, $parts);
+        }
+        if ($bag === null && $root !== 'application' && $root !== 'request' && $root !== 'session'
+            && $root !== 'url' && $root !== 'form' && $root !== 'cookie'
+            && $root !== 'arguments' && $root !== 'local') {
+            return false;
+        }
+        if ($bag === null) {
+            $bag = [];
+        }
+        return $walk($bag, $parts);
+    }
+
+    $n = \strtolower($variable);
+    if ($n === '$') {
+        $n = '__dollar';
+    }
+    if ($has_local($variable, $locals) || $has_local($n, $locals)) {
+        return true;
+    }
+    $thisObj = $lookup_local('this', $locals);
+    if (\is_object($thisObj) && (\method_exists($thisObj, $n) || \method_exists($thisObj, $variable))) {
+        return true;
+    }
+    foreach (\debug_backtrace(\DEBUG_BACKTRACE_PROVIDE_OBJECT | \DEBUG_BACKTRACE_IGNORE_ARGS, 12) as $frame) {
+        $obj = $frame['object'] ?? null;
+        if (\is_object($obj) && (\method_exists($obj, $n) || \method_exists($obj, $variable))) {
+            return true;
+        }
+    }
+    return \function_exists($variable)
+        || \function_exists($n)
+        || \function_exists(__NAMESPACE__ . '\\' . $n)
+        || \defined($variable);
 }
 
 /** Polymorphic Len() — string / array / struct / query / ArrayObject. */
@@ -2934,28 +3350,90 @@ function iif($cond, $trueVal, $falseVal)
     return $v;
 }
 
+/**
+ * CF setVariable / dynamic `<cfset "#scope#.#key#" = v>` (e.g. Portcullis).
+ * Writes url/form/cookie/session/request/application/variables (keys lowercased).
+ */
 function set_variable($name, $value)
 {
     $name = trim((string) $name);
     if ($name === '') {
         throw new ExpressionException('setVariable: empty name');
     }
-    if (!isset($GLOBALS['variables']) || !is_array($GLOBALS['variables'])) {
-        $GLOBALS['variables'] = [];
-    }
-    // dotted path: a.b.c
-    $parts = preg_split('/\./', $name) ?: [$name];
-    $cur =& $GLOBALS['variables'];
-    foreach ($parts as $i => $seg) {
-        if ($i === count($parts) - 1) {
-            $cur[$seg] = $value;
-            break;
+    $parts = [];
+    foreach (preg_split('/\./', $name) ?: [$name] as $p) {
+        if ($p !== '') {
+            $parts[] = $p;
         }
-        if (!isset($cur[$seg]) || (!is_array($cur[$seg]) && !$cur[$seg] instanceof \ArrayAccess)) {
-            $cur[$seg] = [];
-        }
-        $cur =& $cur[$seg];
     }
+    if (!$parts) {
+        throw new ExpressionException('setVariable: empty name');
+    }
+
+    $root = strtolower((string) $parts[0]);
+    $path = \array_slice($parts, 1);
+
+    switch ($root) {
+        case 'url':
+            return set_variable_into($_GET, $path, $value);
+        case 'form':
+            return set_variable_into($_POST, $path, $value);
+        case 'cookie':
+            return set_variable_into($_COOKIE, $path, $value);
+        case 'session':
+            if (session_status() === PHP_SESSION_NONE) {
+                @session_start();
+            }
+            return set_variable_into($_SESSION, $path, $value);
+        case 'request':
+            $bag = class_exists(__NAMESPACE__ . '\\Request', false) ? Request::bag() : ($GLOBALS['request'] ??= []);
+            return set_variable_into($bag, $path, $value);
+        case 'application':
+            $bag = class_exists(__NAMESPACE__ . '\\ApplicationScope', false)
+                ? ApplicationScope::bag()
+                : ($GLOBALS['application'] ??= []);
+            return set_variable_into($bag, $path, $value);
+        case 'variables':
+            if (!isset($GLOBALS['variables']) || !is_array($GLOBALS['variables'])) {
+                $GLOBALS['variables'] = [];
+            }
+            return set_variable_into($GLOBALS['variables'], $path, $value);
+        default:
+            if (!isset($GLOBALS['variables']) || !is_array($GLOBALS['variables'])) {
+                $GLOBALS['variables'] = [];
+            }
+            return set_variable_into($GLOBALS['variables'], $parts, $value);
+    }
+}
+
+/** Nested write into array/ArrayAccess; creates Struct/[] intermediates as needed. */
+function set_variable_into(&$bag, array $path, $value)
+{
+    if (!$path) {
+        return $value;
+    }
+    $keys = [];
+    foreach ($path as $seg) {
+        $keys[] = is_string($seg) ? strtolower($seg) : $seg;
+    }
+    $last = array_pop($keys);
+    $cur = $bag;
+    $stack = [];
+    foreach ($keys as $lk) {
+        $stack[] = [$cur, $lk];
+        if (!isset($cur[$lk]) || (!is_array($cur[$lk]) && !$cur[$lk] instanceof \ArrayAccess)) {
+            $cur[$lk] = class_exists(__NAMESPACE__ . '\\Struct', false) ? new Struct([]) : [];
+        }
+        $cur = $cur[$lk];
+    }
+    $cur[$last] = $value;
+    // Write back through ArrayAccess parents (no PHP refs into objects).
+    for ($i = count($stack) - 1; $i >= 0; $i--) {
+        [$parent, $lk] = $stack[$i];
+        $parent[$lk] = $cur;
+        $cur = $parent;
+    }
+    $bag = $cur;
     return $value;
 }
 

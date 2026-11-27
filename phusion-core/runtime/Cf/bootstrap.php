@@ -13,6 +13,14 @@ if (\defined('CF_RUNTIME_LOADED')) {
 }
 \define('CF_RUNTIME_LOADED', 1);
 
+// Converted-app root (parent of Cf/). All root-relative includes use this.
+if (!\defined('PHUSION_APP')) {
+    \define('PHUSION_APP', \dirname(__DIR__));
+}
+if (empty($GLOBALS['app_root'])) {
+    $GLOBALS['app_root'] = PHUSION_APP;
+}
+
 foreach ([
     __DIR__ . '/vendor/autoload.php',
     \dirname(__DIR__) . '/vendor/autoload.php',

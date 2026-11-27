@@ -205,8 +205,10 @@ fn path_depth_under(root: &Path, from_dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Relative `require_once` from a generated file at `from_file` to `Cf/bootstrap.php`
-/// under `app_root` (both paths should be under the convert output tree).
+/// `require_once` app-root `Cf/bootstrap.php`.
+///
+/// Prefer `PHUSION_APP` (set by the first bootstrap load / front controller) so nested
+/// CFC files don't climb with `dirname(__DIR__, N)`. Fallback keeps cold direct-require working.
 pub fn bootstrap_require_expr(app_root: &Path, from_file: &Path) -> String {
     // `from_file` may not exist yet (codegen runs before write) — only require dirs on disk.
     let root = std::fs::canonicalize(app_root).unwrap_or_else(|_| app_root.to_path_buf());
@@ -219,12 +221,14 @@ pub fn bootstrap_require_expr(app_root: &Path, from_file: &Path) -> String {
         }
     });
     let depth = path_depth_under(&root, &from_dir);
-    let rel = if depth == 0 {
-        "Cf/bootstrap.php".to_string()
+    if depth == 0 {
+        "require_once __DIR__ . '/Cf/bootstrap.php';".to_string()
     } else {
-        format!("{}Cf/bootstrap.php", "../".repeat(depth))
-    };
-    format!("require_once __DIR__ . '/{}';", rel.replace('\\', "/"))
+        format!(
+            "require_once (\\defined('PHUSION_APP') ? PHUSION_APP : dirname(__DIR__, {})) . '/Cf/bootstrap.php';",
+            depth
+        )
+    }
 }
 
 #[cfg(test)]
@@ -267,19 +271,25 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_require_nested_uses_parent_dirs() {
+    fn bootstrap_require_uses_dirname_not_globals_or_dotdot() {
         let root = std::env::temp_dir().join(format!("phusion_boot_req_{}", std::process::id()));
         let nested = root.join("includes");
         std::fs::create_dir_all(&nested).unwrap();
         let expr = bootstrap_require_expr(&root, &nested.join("header.php"));
         assert!(
-            expr.contains("../Cf/bootstrap.php"),
-            "nested file should climb to Cf/: {expr}"
+            expr.contains("PHUSION_APP")
+                && expr.contains("dirname(__DIR__, 1)")
+                && expr.contains("/Cf/bootstrap.php")
+                && !expr.contains("../")
+                && !expr.contains("GLOBALS"),
+            "nested file should prefer PHUSION_APP, fallback dirname: {expr}"
         );
         let top = bootstrap_require_expr(&root, &root.join("index.php"));
         assert!(
-            top.contains("'/Cf/bootstrap.php'") && !top.contains(".."),
-            "top-level should be Cf/bootstrap.php: {top}"
+            top.contains("__DIR__ . '/Cf/bootstrap.php'")
+                && !top.contains("..")
+                && !top.contains("GLOBALS"),
+            "top-level should use __DIR__: {top}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

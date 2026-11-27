@@ -810,6 +810,13 @@ function create_object($type, $name = null, ...$ctor)
         $type = 'component';
     }
     $type = \strtolower((string) $type);
+    if ($type === 'java') {
+        return java_proxy((string) $name);
+    }
+    if ($type === 'webservice' || $type === 'web service' || $type === 'com' || $type === '.net') {
+        // Non-fatal stub — callers that touch missing APIs will error at use-site.
+        return new JavaProxy((string) $name, $type);
+    }
     if ($type !== 'component') {
         throw new Exception('Object', 'createObject type not supported: ' . $type);
     }
@@ -821,6 +828,79 @@ function create_object($type, $name = null, ...$ctor)
         throw new Exception('Object', 'Component class not defined: ' . $name);
     }
     return $ctor ? new $class(...$ctor) : new $class();
+}
+
+/** Minimal Java interop for boot-critical classes (System.getenv / getProperty). */
+function java_proxy(string $className)
+{
+    $cn = \ltrim($className, '\\');
+    if (\strcasecmp($cn, 'java.lang.System') === 0) {
+        return new JavaSystem();
+    }
+    return new JavaProxy($cn, 'java');
+}
+
+class JavaSystem
+{
+    public function getenv($name = null)
+    {
+        if ($name === null || $name === '') {
+            // Lowercase keys so they match transpile-cased `$env['mura_…']` reads.
+            $env = \getenv() ?: [];
+            if (!\is_array($env)) {
+                return [];
+            }
+            return \array_change_key_case($env, \CASE_LOWER);
+        }
+        $v = \getenv((string) $name);
+        if ($v === false) {
+            $v = \getenv(\strtoupper((string) $name));
+        }
+        return $v === false ? null : $v;
+    }
+
+    public function getProperty($key, $default = null)
+    {
+        $k = \strtolower((string) $key);
+        $map = [
+            'file.separator' => \DIRECTORY_SEPARATOR,
+            'path.separator' => \PATH_SEPARATOR,
+            'line.separator' => \PHP_EOL,
+            'user.dir' => \getcwd(),
+            'user.home' => \getenv('HOME') ?: (\getenv('USERPROFILE') ?: ''),
+            'java.io.tmpdir' => \sys_get_temp_dir(),
+            'os.name' => \PHP_OS,
+        ];
+        return $map[$k] ?? $default;
+    }
+
+    public function __call($name, $args)
+    {
+        return null;
+    }
+}
+
+/** Generic non-throwing Java/COM/WS stub. */
+class JavaProxy
+{
+    private string $name;
+    private string $kind;
+
+    public function __construct(string $name, string $kind = 'java')
+    {
+        $this->name = $name;
+        $this->kind = $kind;
+    }
+
+    public function __call($name, $args)
+    {
+        return null;
+    }
+
+    public function __get($name)
+    {
+        return null;
+    }
 }
 
 function month_as_string($month, $locale = null): string

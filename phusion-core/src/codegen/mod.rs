@@ -1,3 +1,4 @@
+pub mod cfc_includes;
 pub mod emit_ctx;
 pub mod expr_gen;
 pub mod fn_map;
@@ -46,13 +47,15 @@ pub fn generate(
                 w.writeln("namespace {", None);
             }
             if !opts.omit_runtime {
-                // Settings boot; full lifecycle via Cf\Kernel::run (cfrun).
-                w.writeln(
-                    "if (!\\Cf\\Kernel::booted()) { \\Cf\\Kernel::boot(!empty($GLOBALS['app_root']) ? $GLOBALS['app_root'] : __DIR__, __DIR__); }",
-                    None,
-                );
-                w.writeln("$application = \\Cf\\ApplicationScope::bag();", None);
-                w.writeln("$request = \\Cf\\Request::bag();", None);
+                w.writeln("\\Cf\\Kernel::ensure(__DIR__);", None);
+                // Only bind scope locals the page actually reads.
+                let stmts = template_statements(nodes);
+                if udf_emit::body_uses_named_scope(&stmts, "application") {
+                    w.writeln("$application = \\Cf\\ApplicationScope::bag();", None);
+                }
+                if udf_emit::body_uses_named_scope(&stmts, "request") {
+                    w.writeln("$request = \\Cf\\Request::bag();", None);
+                }
                 w.blank_line();
             }
             for node in nodes {
@@ -125,22 +128,24 @@ fn emit_cf_runtime_shared(w: &mut PhpWriter, opts: &Options) {
     use crate::runtime;
     if let (Some(root), Some(out)) = (opts.app_root.as_ref(), opts.current_output.as_ref()) {
         w.writeln(&runtime::bootstrap_require_expr(root, out), None);
-    } else if let Some(root) = opts.app_root.as_ref() {
-        w.writeln(
-            &format!(
-                "require_once (isset($GLOBALS['app_root']) ? $GLOBALS['app_root'] : '{}') . '/Cf/bootstrap.php';",
-                root.display().to_string().replace('\\', "\\\\").replace('\'', "\\'")
-            ),
-            None,
-        );
     } else {
-        w.writeln(
-            "require_once (isset($GLOBALS['app_root']) ? $GLOBALS['app_root'] : __DIR__) . '/Cf/bootstrap.php';",
-            None,
-        );
+        w.writeln("require_once __DIR__ . '/Cf/bootstrap.php';", None);
     }
 }
 
+
+/// Flatten template nodes to statements for scope-usage analysis.
+fn template_statements(nodes: &[TemplateNode]) -> Vec<Statement> {
+    let mut out = Vec::new();
+    for n in nodes {
+        match n {
+            TemplateNode::CfTag { stmt, .. } => out.push(stmt.as_ref().clone()),
+            TemplateNode::ScriptBlock { stmts, .. } => out.extend(stmts.iter().cloned()),
+            TemplateNode::HtmlLiteral { .. } => {}
+        }
+    }
+    out
+}
 
 fn emit_template_node(node: &TemplateNode, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector) {
     match node {
@@ -148,6 +153,7 @@ fn emit_template_node(node: &TemplateNode, w: &mut PhpWriter, file: &str, diag: 
             if emit_ctx::suppress_literal_output() {
                 return;
             }
+            let text = expr_gen::rewrite_cf_paths_in_text(text);
             let escaped = text.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
             w.writeln(&format!("echo \"{}\";", escaped), Some(loc));
         }
@@ -318,8 +324,8 @@ echo "ok\n";
     fn template_calls_app_boot() {
         let php = gen("<cfset x = 1>");
         assert!(
-            php.contains("\\Cf\\Kernel::boot("),
-            "templates should Kernel::boot:\n{php}"
+            php.contains("\\Cf\\Kernel::ensure("),
+            "templates should Kernel::ensure:\n{php}"
         );
     }
 

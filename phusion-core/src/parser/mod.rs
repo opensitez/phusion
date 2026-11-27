@@ -30,6 +30,9 @@ pub fn parse(
     file_name: &str,
     diag: &mut DiagnosticCollector,
 ) -> Result<Document, TranspileError> {
+    // UTF-8 BOM (common on Masa Windows checkouts) is not WHITESPACE — strip it
+    // so leading `/* … */` / `<!---` comments are recognized.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let pairs = CfmlParser::parse(Rule::document, source).map_err(|e| {
         let (line, col) = match e.line_col {
             pest::error::LineColLocation::Pos((l, c)) => (l as u32, c as u32),

@@ -354,7 +354,7 @@ final class ClientScope implements \ArrayAccess, \IteratorAggregate, \Countable
         }
         $id = \bin2hex(\random_bytes(16));
         if (!\headers_sent()) {
-            $secure = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
+            $secure = request_is_secure();
             \setcookie('cfid', $id, [
                 'expires' => \time() + 86400 * 90,
                 'path' => '/',
@@ -630,6 +630,10 @@ final class SuperBag implements \ArrayAccess, \IteratorAggregate, \Countable
 final class Kernel
 {
     private static $booted = false;
+    /** True while constructing App\Application — nested ensure() must no-op. */
+    private static $booting = false;
+    /** Per-request CF lifecycle (onApplicationStart / onRequestStart) already fired. */
+    private static $lifecycleDone = false;
     private static $appRoot = null;
     private static $webRoot = null;
     private static $appName = 'default';
@@ -639,6 +643,71 @@ final class Kernel
     public static function booted(): bool
     {
         return self::$booted;
+    }
+
+    /** Idempotent boot from a page/script — generated files call this once after bootstrap. */
+    public static function ensure($startDir = null)
+    {
+        if (self::$booting) {
+            return self::$hooks;
+        }
+        if (!self::$booted) {
+            $root = \defined('PHUSION_APP') ? PHUSION_APP : ($startDir ?: \dirname(__DIR__, 2));
+            self::boot($root, $startDir ?: $root);
+        }
+        // CF runs Application.cfc hooks on every request; pages only call ensure().
+        if (self::$booted && !self::$lifecycleDone) {
+            self::$lifecycleDone = true;
+            self::fireRequestLifecycle('index.php');
+        }
+        return self::$hooks;
+    }
+
+    /** onApplicationStart / onSessionStart / onRequestStart (shared by ensure + run). */
+    private static function fireRequestLifecycle(string $target): void
+    {
+        $app = self::$hooks;
+        $appRoot = (string) (self::$appRoot ?: ($GLOBALS['app_root'] ?? ''));
+        $appName = (string) (self::$appName ?: ($GLOBALS['app_name'] ?? 'default'));
+        ensure_component_autoload();
+        if ($app && \method_exists($app, 'onApplicationEnd') && app_has_started($appRoot, $appName) && app_is_expired($appRoot, $appName)) {
+            try {
+                $app->onApplicationEnd(ApplicationScope::bag());
+            } catch (\Throwable $e) { /* ignore */ }
+            app_clear_started($appRoot, $appName);
+        }
+        if ($app && \method_exists($app, 'onApplicationStart') && !app_has_started($appRoot, $appName)) {
+            $ok = $app->onApplicationStart();
+            if (app_is_falsey($ok)) {
+                return;
+            }
+            app_mark_started($appRoot, $appName);
+        }
+        if (\session_status() !== \PHP_SESSION_ACTIVE && !empty(Config::get('sessionManagement'))) {
+            if (!\headers_sent()) {
+                \session_start();
+            }
+        }
+        if ($app && \method_exists($app, 'onSessionStart')) {
+            if (\session_status() !== \PHP_SESSION_ACTIVE && !\headers_sent()) {
+                \session_start();
+            }
+            if (\session_status() === \PHP_SESSION_ACTIVE) {
+                if (session_is_expired()) {
+                    session_fire_end($app);
+                }
+                if (empty($_SESSION['onSessionStart'])) {
+                    $_SESSION['onSessionStart'] = true;
+                    $_SESSION['__cf_session_started'] = \time();
+                    $app->onSessionStart();
+                } else {
+                    $_SESSION['__cf_session_started'] = $_SESSION['__cf_session_started'] ?? \time();
+                }
+            }
+        }
+        if ($app && \method_exists($app, 'onRequestStart')) {
+            $app->onRequestStart($target);
+        }
     }
 
     public static function appRoot(): ?string
@@ -664,40 +733,59 @@ final class Kernel
 
     public static function boot($appRoot = null, $startDir = null)
     {
-        if (self::$booted) {
+        if (self::$booted || self::$booting) {
             return self::$hooks;
         }
-        Request::reset();
-        // Explicit arg wins; $GLOBALS['app_root'] / __CF_APP_ROOT__ are BC fallbacks (Config::appRoot() is the read API).
-        $root = $appRoot ?: ($GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : __DIR__));
-        self::$appRoot = $root;
-        $GLOBALS['app_root'] = $root;
-        if (empty($GLOBALS['web_root'])) {
-            $GLOBALS['web_root'] = \defined('__CF_WEB_ROOT__') ? __CF_WEB_ROOT__ : $root;
-        }
-        self::$webRoot = $GLOBALS['web_root'];
-        $web = self::$webRoot;
-        $start = $startDir ?: $root;
-        $path = find_application($start, $web);
-        if ($path === null && \strcasecmp(norm_path($start), norm_path($root)) !== 0) {
-            $path = find_application($root, $web);
-        }
-        $app = null;
-        if ($path) {
-            require_once $path;
-            $GLOBALS['application_path'] = $path;
-            $cls = resolve_application_class($path);
-            if ($cls !== null && \class_exists($cls, false)) {
-                $app = new $cls();
-                self::$hooks = $app;
-                app_apply_settings($app);
+        self::$booting = true;
+        try {
+            Request::reset();
+            // Explicit arg wins; $GLOBALS['app_root'] / __CF_APP_ROOT__ are BC fallbacks (Config::appRoot() is the read API).
+            $root = $appRoot ?: ($GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : __DIR__));
+            self::$appRoot = $root;
+            $GLOBALS['app_root'] = $root;
+            if (empty($GLOBALS['web_root'])) {
+                $GLOBALS['web_root'] = \defined('__CF_WEB_ROOT__') ? __CF_WEB_ROOT__ : $root;
             }
-        } else {
-            ApplicationScope::bind($GLOBALS['app_name'] ?? 'default');
+            self::$webRoot = $GLOBALS['web_root'];
+            $web = self::$webRoot;
+            $start = $startDir ?: $root;
+            // Prefer the app-root Application.php over nested config/core copies.
+            $path = null;
+            foreach (['Application.php', 'application.php'] as $f) {
+                $cand = \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . $f;
+                if (\is_file($cand)) {
+                    $path = $cand;
+                    break;
+                }
+            }
+            if ($path === null) {
+                $path = find_application($start, $web);
+            }
+            if ($path === null && \strcasecmp(norm_path($start), norm_path($root)) !== 0) {
+                $path = find_application($root, $web);
+            }
+            // CF cgi.* is always defined; normalize before Application::__construct
+            // reads PATH_INFO / HTTP_USER_AGENT / HTTPS.
+            normalize_request_cf_extensions();
+            $app = null;
+            if ($path) {
+                require_once $path;
+                $GLOBALS['application_path'] = $path;
+                $cls = resolve_application_class($path);
+                if ($cls !== null && \class_exists($cls, false)) {
+                    $app = new $cls();
+                    self::$hooks = $app;
+                    app_apply_settings($app);
+                }
+            } else {
+                ApplicationScope::bind($GLOBALS['app_name'] ?? 'default');
+            }
+            self::$booted = true;
+            $GLOBALS['app_booted'] = true;
+            return $app;
+        } finally {
+            self::$booting = false;
         }
-        self::$booted = true;
-        $GLOBALS['app_booted'] = true;
-        return $app;
     }
 
     public static function run($appRoot, $target): void
@@ -892,7 +980,35 @@ function resolve_component_path($name)
         \implode('/', $parts) . '.class.php',
     ];
     $baseVariants = [$leaf . '.php', $leaf . '.class.php'];
-    foreach (component_roots() as $root) {
+
+    $roots = component_roots();
+    // Prefix dotted name with each CF mapping (mura.bean.X → /mura/bean/X under mapping).
+    $maps = Config::get('mappings');
+    if (\is_array($maps) || $maps instanceof \Traversable) {
+        foreach ($maps as $logical => $physical) {
+            $log = \trim(\str_replace(['\\', '/'], '.', (string) $logical), '.');
+            $phys = (string) $physical;
+            if ($phys === '') {
+                continue;
+            }
+            if ($phys[0] !== '/' && !(\strlen($phys) > 2 && $phys[1] === ':')) {
+                $appRoot = Config::appRoot() ?: ($GLOBALS['app_root'] ?? '');
+                $phys = \rtrim((string) $appRoot, '/\\') . DIRECTORY_SEPARATOR . \ltrim($phys, '/\\');
+            }
+            $roots[] = \rtrim($phys, '/\\');
+            // If name starts with mapping logical (mura.…), also try remainder under physical.
+            if ($log !== '' && \stripos(\implode('.', $parts), $log . '.') === 0) {
+                $rest = \array_slice($parts, \count(\explode('.', $log)));
+                if ($rest) {
+                    $relVariants[] = \implode('/', $rest) . '.php';
+                    $relVariants[] = \implode('/', $rest) . '.class.php';
+                }
+            }
+        }
+    }
+    $roots = \array_values(\array_unique(\array_filter($roots)));
+
+    foreach ($roots as $root) {
         $root = \rtrim($root, '/');
         foreach ($relVariants as $rel) {
             $cand = $root . '/' . $rel;
@@ -906,15 +1022,22 @@ function resolve_component_path($name)
                 return $cand;
             }
         }
-        $it = new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS);
-        $rit = new \RecursiveIteratorIterator($it);
-        foreach ($rit as $f) {
-            $fn = $f->getFilename();
-            foreach ($baseVariants as $base) {
-                if (\strcasecmp($fn, $base) === 0) {
-                    return $f->getPathname();
+        if (!\is_dir($root)) {
+            continue;
+        }
+        try {
+            $it = new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS);
+            $rit = new \RecursiveIteratorIterator($it);
+            foreach ($rit as $f) {
+                $fn = $f->getFilename();
+                foreach ($baseVariants as $base) {
+                    if (\strcasecmp($fn, $base) === 0) {
+                        return $f->getPathname();
+                    }
                 }
             }
+        } catch (\Throwable $e) {
+            // ignore unreadable roots
         }
     }
     return null;
@@ -1066,9 +1189,9 @@ function phusion_bin(): string
 }
 
 /**
- * Resolve a (possibly dynamic) CF include using the folder-convert territory map
- * (`config/include_map.php`) plus CF-style relative paths from `$fromDir`.
- * No expandPath spaghetti, no runtime transpile — only files that were converted.
+ * Last-resort resolver for *dynamic* include expressions only.
+ * Static includes are rewritten to real `PHUSION_APP.'/…php'` / `__DIR__.'/…php'`
+ * at transpile time — there is no include_map.php.
  */
 function mapped_include($template, string $fromDir): string
 {
@@ -1081,60 +1204,70 @@ function mapped_include($template, string $fromDir): string
         return (string) \preg_replace('/\.(cfm|cfc)$/i', '.php', $p);
     };
 
-    // Relative to caller (supports ../) — same as CF template-relative include.
-    $isAbs = ($t[0] ?? '') === '/'
-        || ($t[0] ?? '') === '\\'
-        || (\strlen($t) > 2 && $t[1] === ':' && ($t[2] === '/' || $t[2] === '\\'));
-    if (!$isAbs) {
-        $cand = $fromDir . '/' . $toPhp($t);
-        $real = \realpath($cand);
-        if ($real !== false && \is_file($real)) {
-            return $real;
+    $stripRootAlias = static function (string $p): string {
+        $p = \ltrim(\str_replace('\\', '/', $p), '/');
+        foreach (['murawrm/', 'mura/', 'lucee/', 'cfusion/'] as $prefix) {
+            if (\stripos($p, $prefix) === 0) {
+                return \substr($p, \strlen($prefix));
+            }
         }
-        // realpath fails if file missing mid-build; still return normalized path when parent exists.
-        $norm = \str_replace('\\', '/', $cand);
-        if (\is_file($norm)) {
-            return $norm;
+        return $p;
+    };
+
+    $tryFile = static function (string $cand) use ($toPhp): ?string {
+        foreach ([$cand, $toPhp($cand)] as $p) {
+            if ($p === '') {
+                continue;
+            }
+            $real = \realpath($p);
+            if ($real !== false && \is_file($real)) {
+                return $real;
+            }
+            $norm = \str_replace('\\', '/', $p);
+            if (\is_file($norm)) {
+                return $norm;
+            }
+            if (\is_file($p) && \preg_match('/\.(cfm|cfc)$/i', $p)) {
+                return transpile_template($p);
+            }
+        }
+        return null;
+    };
+
+    if ($mapped = mapping_resolve($t)) {
+        if ($hit = $tryFile($mapped)) {
+            return $hit;
+        }
+        if ($hit = $tryFile($toPhp($mapped))) {
+            return $hit;
         }
     }
 
-    $map = include_map_load();
-    $keys = [];
-    $keys[] = \strtolower(\ltrim($t, '/'));
-    $keys[] = \strtolower($toPhp(\ltrim($t, '/')));
-    $base = \strtolower(\basename($t));
-    $keys[] = $base;
-    $keys[] = \strtolower($toPhp($base));
-    foreach ($keys as $k) {
-        if ($k !== '' && isset($map[$k])) {
-            $rel = $map[$k];
-            $root = Config::appRoot();
-            $full = \rtrim($root, '/\\') . '/' . \ltrim(\str_replace('\\', '/', (string) $rel), '/');
-            if (\is_file($full)) {
-                return $full;
-            }
+    $isAbs = ($t[0] ?? '') === '/'
+        || ($t[0] ?? '') === '\\'
+        || (\strlen($t) > 2 && $t[1] === ':' && ($t[2] === '/' || $t[2] === '\\'));
+    $root = Config::appRoot();
+    if (!$isAbs) {
+        if ($hit = $tryFile($fromDir . '/' . $t)) {
+            return $hit;
+        }
+        if ($hit = $tryFile($fromDir . '/' . $toPhp($t))) {
+            return $hit;
+        }
+    } else {
+        $rel = $toPhp($stripRootAlias($t));
+        if ($hit = $tryFile(\rtrim($root, '/\\') . '/' . $rel)) {
+            return $hit;
+        }
+        if ($hit = $tryFile(\rtrim($root, '/\\') . '/' . \ltrim($toPhp($t), '/'))) {
+            return $hit;
+        }
+        if ($hit = $tryFile($t)) {
+            return $hit;
         }
     }
 
     throw new MissingIncludeException('Missing template: ' . $t);
-}
-
-/** @return array<string,string> */
-function include_map_load(): array
-{
-    static $map = null;
-    if (\is_array($map)) {
-        return $map;
-    }
-    $root = Config::appRoot();
-    $path = \rtrim($root, '/\\') . '/config/include_map.php';
-    if (\is_file($path)) {
-        $loaded = require $path;
-        $map = \is_array($loaded) ? $loaded : [];
-    } else {
-        $map = [];
-    }
-    return $map;
 }
 
 /** @deprecated Use mapped_include($template, __DIR__) */

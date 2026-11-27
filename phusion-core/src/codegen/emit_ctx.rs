@@ -18,6 +18,8 @@ thread_local! {
     static CATCH_THROWABLES: RefCell<Vec<String>> = RefCell::new(Vec::new());
     static CF_GROUPS: RefCell<BTreeSet<&'static str>> = RefCell::new(BTreeSet::new());
     static APP_ROOT: RefCell<Option<PathBuf>> = RefCell::new(None);
+    /// CFML input root (folder convert) — used for getCurrentTemplatePath after include expand.
+    static SOURCE_ROOT: RefCell<Option<PathBuf>> = RefCell::new(None);
     static CURRENT_OUTPUT: RefCell<Option<PathBuf>> = RefCell::new(None);
     /// CF UDF name (lowercase) → PHP function name (may be renamed to avoid PHP builtins).
     static UDFS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
@@ -30,6 +32,54 @@ thread_local! {
     static ROUTES: RefCell<Vec<(String, String, String, String)>> = RefCell::new(Vec::new());
     /// Folder-convert include map: lowercase CF/rel key → app-relative `.php` path.
     static INCLUDE_MAP: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    /// Simple numeric consts seen in the current emit scope (`depth = 3`) for include folding.
+    static FOLD_NUMS: RefCell<BTreeMap<String, f64>> = RefCell::new(BTreeMap::new());
+    /// Formals in the method being emitted: lowercase key → source spelling (`configBean`).
+    static FORMALS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    /// `var` / `local.` names in the current function: lowercase → source spelling.
+    static LOCALS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+}
+
+/// CF identifier → canonical lowercase PHP identifier.
+/// CF is case-insensitive; recasing at transpile time means no runtime case-fold soup.
+/// `$` → `__dollar` for Masa/Mura scope.
+pub fn php_ident(cf_name: &str) -> String {
+    if cf_name == "$" || cf_name.is_empty() {
+        return "__dollar".to_string();
+    }
+    let n = cf_name.to_lowercase();
+    if n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return n;
+    }
+    n.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Struct/array key from a CF string literal: identifier-like → lowercase
+/// (`Foo`/`FOO`/`foo` → `foo`). Paths / punctuation (`/plugins`) keep spelling.
+pub fn php_struct_key(key: &str) -> String {
+    if key.is_empty() {
+        return key.to_string();
+    }
+    if key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return key.to_lowercase();
+    }
+    key.to_string()
+}
+
+/// Case-insensitive formal lookup key (same as php_ident now).
+pub fn php_ident_key(cf_name: &str) -> String {
+    php_ident(cf_name)
 }
 
 /// PHP function names that cannot be redeclared — UDFs with these names are renamed.
@@ -192,6 +242,14 @@ pub fn set_app_root(root: Option<PathBuf>) {
     APP_ROOT.with(|r| *r.borrow_mut() = root);
 }
 
+pub fn set_source_root(root: Option<PathBuf>) {
+    SOURCE_ROOT.with(|r| *r.borrow_mut() = root);
+}
+
+pub fn source_root() -> Option<PathBuf> {
+    SOURCE_ROOT.with(|r| r.borrow().clone())
+}
+
 pub fn set_current_output(path: Option<PathBuf>) {
     CURRENT_OUTPUT.with(|p| *p.borrow_mut() = path);
 }
@@ -202,6 +260,49 @@ pub fn current_output() -> Option<PathBuf> {
 
 pub fn app_root() -> Option<PathBuf> {
     APP_ROOT.with(|r| r.borrow().clone())
+}
+
+/// Map a CFML source path to a `PHUSION_APP`-relative `.php` path for template-path builtins.
+pub fn app_rel_template_path(cf_file: &str) -> Option<String> {
+    let path = PathBuf::from(cf_file);
+    let rel = if let Some(root) = source_root() {
+        strip_prefix_flexible(&path, &root)?
+    } else {
+        // Single-file convert: keep only a trailing app-ish suffix if present.
+        let norm = cf_file.replace('\\', "/");
+        let markers = [
+            "/core/",
+            "/admin/",
+            "/config/",
+            "/modules/",
+            "/themes/",
+            "/sites/",
+            "/plugins/",
+        ];
+        let mut found = None;
+        for m in markers {
+            if let Some(i) = norm.rfind(m) {
+                found = Some(norm[i + 1..].to_string());
+                break;
+            }
+        }
+        PathBuf::from(found?)
+    };
+    let mut s = rel.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_suffix(".cfm") {
+        s = format!("{stripped}.php");
+    } else if let Some(stripped) = s.strip_suffix(".CFM") {
+        s = format!("{stripped}.php");
+    } else if let Some(stripped) = s.strip_suffix(".cfc") {
+        s = format!("{stripped}.php");
+    } else if let Some(stripped) = s.strip_suffix(".CFC") {
+        s = format!("{stripped}.php");
+    }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 /// PHP namespace for a CFC under `App\` from path relative to app output root.
@@ -215,16 +316,17 @@ pub fn app_namespace_for_file(file: &str) -> String {
         .unwrap_or("");
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
 
-    // Application.cfc always lands in App\ (hooks class), regardless of source path.
-    if stem.eq_ignore_ascii_case("Application") {
-        return "App".to_string();
-    }
-
     let rel_parent = if let Some(root) = app_root() {
         strip_prefix_flexible(parent, &root).unwrap_or_else(|| package_dirs_only(parent))
     } else {
         package_dirs_only(parent)
     };
+
+    // Root Application.cfc → App\ (Kernel hooks). Nested Application.cfc
+    // (config/, core/mura/, sites/, …) keep their package namespace.
+    if stem.eq_ignore_ascii_case("Application") && rel_parent.as_os_str().is_empty() {
+        return "App".to_string();
+    }
 
     let mut parts: Vec<String> = Vec::new();
     for c in rel_parent.components() {
@@ -272,7 +374,7 @@ fn package_dirs_only(parent: &Path) -> PathBuf {
     PathBuf::new()
 }
 
-/// FQCN under `App\` from a CF dotted extends/implements path.
+/// Absolute FQCN under `App\` from a CF dotted path (for `new`, `::class`, autoload).
 pub fn app_fqcn_from_cf_path(cf_path: &str) -> String {
     let parts: Vec<&str> = cf_path
         .split(['.', '/', '\\'])
@@ -284,8 +386,7 @@ pub fn app_fqcn_from_cf_path(cf_path: &str) -> String {
     format!("\\App\\{}", parts.join("\\"))
 }
 
-/// Resolve a CF type path for `extends` / `implements`.
-/// A bare name (`Greeter`) stays in the current CFC's package; dotted paths are absolute under `App\`.
+/// Absolute FQCN for `new` / `::class`. Bare CF names resolve in the current file's package.
 pub fn app_type_fqcn(cf_path: &str, current_file: &str) -> String {
     let parts: Vec<&str> = cf_path
         .split(['.', '/', '\\'])
@@ -299,6 +400,23 @@ pub fn app_type_fqcn(cf_path: &str, current_file: &str) -> String {
         return format!("\\{}\\{}", ns, parts[0]);
     }
     format!("\\App\\{}", parts.join("\\"))
+}
+
+/// Type token for `extends` / `implements` / hints inside a CFC.
+/// Bare CF names stay unqualified so PHP resolves them in the current namespace
+/// (`extends controller`), matching same-folder CF. Dotted paths stay absolute.
+pub fn app_type_in_file(cf_path: &str, current_file: &str) -> String {
+    let parts: Vec<&str> = cf_path
+        .split(['.', '/', '\\'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "\\App\\Application".to_string();
+    }
+    if parts.len() == 1 {
+        return parts[0].to_string();
+    }
+    app_type_fqcn(cf_path, current_file)
 }
 
 /// Record that a Cf runtime group is needed.
@@ -397,4 +515,63 @@ fn cf_to_php_key(path: &str) -> String {
     } else {
         p
     }
+}
+
+pub fn note_fold_num(name: &str, value: f64) {
+    FOLD_NUMS.with(|m| {
+        m.borrow_mut().insert(name.to_lowercase(), value);
+    });
+}
+
+pub fn lookup_fold_num(name: &str) -> Option<f64> {
+    FOLD_NUMS.with(|m| m.borrow().get(&name.to_lowercase()).copied())
+}
+
+pub fn clear_fold_nums() {
+    FOLD_NUMS.with(|m| m.borrow_mut().clear());
+}
+
+pub fn set_formals(names: impl IntoIterator<Item = String>) {
+    FORMALS.with(|f| {
+        let mut g = f.borrow_mut();
+        g.clear();
+        for n in names {
+            let key = n.to_lowercase();
+            g.insert(key, n);
+        }
+    });
+    clear_locals();
+}
+
+pub fn clear_formals() {
+    FORMALS.with(|f| f.borrow_mut().clear());
+    clear_locals();
+}
+
+pub fn is_formal(name: &str) -> bool {
+    FORMALS.with(|f| f.borrow().contains_key(&name.to_lowercase()))
+}
+
+/// Canonical PHP formal spelling (`configBean`), if this name is a declared param.
+pub fn formal_spelling(name: &str) -> Option<String> {
+    FORMALS.with(|f| f.borrow().get(&name.to_lowercase()).cloned())
+}
+
+pub fn note_local(name: &str) {
+    let sp = php_ident(name);
+    LOCALS.with(|l| {
+        l.borrow_mut().insert(sp.to_lowercase(), sp);
+    });
+}
+
+pub fn clear_locals() {
+    LOCALS.with(|l| l.borrow_mut().clear());
+}
+
+pub fn is_local(name: &str) -> bool {
+    LOCALS.with(|l| l.borrow().contains_key(&name.to_lowercase()))
+}
+
+pub fn local_spelling(name: &str) -> Option<String> {
+    LOCALS.with(|l| l.borrow().get(&name.to_lowercase()).cloned())
 }

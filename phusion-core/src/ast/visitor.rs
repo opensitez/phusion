@@ -660,6 +660,11 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_template_node(n);
             }
         }
+        Statement::ProcessingDirective { body, .. } => {
+            for n in body {
+                v.visit_template_node(n);
+            }
+        }
         _ => {}
     }
 }

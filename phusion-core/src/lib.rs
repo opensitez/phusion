@@ -57,7 +57,15 @@ pub fn transpile_file(
         runtime::materialize(opts.app_root.as_ref().unwrap())?;
     }
 
-    let (php, source_map) = transpile_str(&source, &file_name, &opts, diag)?;
+    let mut doc = parser::parse(&source, &file_name, diag)?;
+    let is_cfc = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cfc"));
+    if is_cfc {
+        codegen::cfc_includes::expand_component_static_includes(&mut doc, input_path, diag);
+    }
+    let (php, source_map) = codegen::generate(&doc, &file_name, &opts, diag);
 
     if !opts.dry_run {
         if let Some(parent) = output_path.parent() {
@@ -86,6 +94,7 @@ pub fn transpile_dir(
     if opts.app_root.is_none() {
         opts.app_root = Some(output_dir.to_path_buf());
     }
+    codegen::emit_ctx::set_source_root(Some(input_dir.to_path_buf()));
     if matches!(opts.runtime_mode, runtime::RuntimeMode::Inline) {
         opts.runtime_mode = runtime::RuntimeMode::Shared;
     }
@@ -109,13 +118,39 @@ pub fn transpile_dir(
     let include_map = build_include_map(input_dir, &outputs);
     codegen::emit_ctx::set_include_map(include_map.clone());
 
+    let mut file_failures = 0usize;
     for (entry, rel_php) in &outputs {
         let out = output_dir.join(rel_php);
-        transpile_file(entry, &out, &opts, diag)?;
+        match transpile_file(entry, &out, &opts, diag) {
+            Ok(()) => {}
+            Err(e) => {
+                file_failures += 1;
+                let msg = e.to_string();
+                diag.error(
+                    diagnostics::codes::E001,
+                    &entry.to_string_lossy(),
+                    1,
+                    1,
+                    &format!("transpile failed (continuing): {msg}"),
+                );
+                if !opts.dry_run {
+                    if let Some(parent) = out.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let stub = format!(
+                        "<?php\n// Phusion: failed to transpile {}\nthrow new \\RuntimeException({});\n",
+                        entry.display(),
+                        php_single_quote(&msg)
+                    );
+                    let _ = std::fs::write(&out, stub);
+                }
+            }
+        }
     }
 
     if !opts.dry_run {
-        write_include_map(output_dir, &include_map)?;
+        // Include paths are resolved at transpile time into real PHP paths.
+        // Never write config/include_map.php.
         write_app_config(output_dir)?;
         write_composer_json(output_dir)?;
         if opts.copy_assets || opts.copy_all {
@@ -124,7 +159,16 @@ pub fn transpile_dir(
     }
 
     codegen::emit_ctx::clear_include_map();
+    if file_failures > 0 {
+        eprintln!(
+            "phusion: {file_failures} file(s) failed transpile (stubs written); see diagnostics"
+        );
+    }
     Ok(())
+}
+
+fn php_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// Emit `config/di.php` + `config/routes.php` from wiring collected during CFC emit.
@@ -370,9 +414,44 @@ fn copy_sidecar_files(
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&entry, &out)?;
+        let name = entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if name.eq_ignore_ascii_case(".htaccess")
+            || name.eq_ignore_ascii_case("web.config")
+            || name.eq_ignore_ascii_case("nginx.conf")
+        {
+            let raw = std::fs::read_to_string(&entry).unwrap_or_default();
+            let rewritten = rewrite_front_controller_rules(&raw);
+            std::fs::write(&out, rewritten)?;
+        } else {
+            std::fs::copy(&entry, &out)?;
+        }
     }
     Ok(())
+}
+
+/// Rewrite `index.cfm` front-controller references to `index.php` in web-server configs.
+fn rewrite_front_controller_rules(content: &str) -> String {
+    let mut out = content.to_string();
+    for (from, to) in [
+        ("index.cfm", "index.php"),
+        ("Index.cfm", "index.php"),
+        ("INDEX.CFM", "index.php"),
+        (".cfm", ".php"),
+    ] {
+        // Only apply bare `.cfm` → `.php` for rewrite rule files carefully:
+        // first three handle index; last is broad — skip broad if it would smash non-index.
+        if from == ".cfm" {
+            continue;
+        }
+        out = out.replace(from, to);
+    }
+    // Common RewriteRule extensions and DirectoryIndex.
+    out = out.replace("\\.cfm", "\\.php");
+    out = out.replace(".cfm$", ".php$");
+    out
 }
 
 /// Decide output `.php` relative paths. Same-folder `Foo.cfm` + `Foo.cfc` →
@@ -509,22 +588,3 @@ fn build_include_map(
     map
 }
 
-fn write_include_map(
-    output_dir: &Path,
-    map: &std::collections::BTreeMap<String, String>,
-) -> Result<(), TranspileError> {
-    let config_dir = output_dir.join("config");
-    std::fs::create_dir_all(&config_dir)?;
-    let mut body =
-        String::from("<?php\n/** Generated by phusion — CF template path → converted PHP path. */\nreturn [\n");
-    for (k, v) in map {
-        body.push_str(&format!(
-            "    '{}' => '{}',\n",
-            k.replace('\'', "\\'"),
-            v.replace('\'', "\\'")
-        ));
-    }
-    body.push_str("];\n");
-    std::fs::write(config_dir.join("include_map.php"), body)?;
-    Ok(())
-}
