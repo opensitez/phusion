@@ -2,21 +2,74 @@ pub mod expr_parser;
 pub mod tag_parser;
 pub mod script_parser;
 
+use std::cell::RefCell;
+
 use pest::Parser;
 use pest_derive::Parser;
 
 use crate::ast::nodes::*;
-use crate::diagnostics::{codes, DiagnosticCollector};
+use crate::diagnostics::{codes, DiagnosticCollector, Severity};
 use crate::error::TranspileError;
 
 #[derive(Parser)]
 #[grammar = "cfml.pest"]
 pub(crate) struct CfmlParser;
 
+struct LineIndex {
+    source_start: *const u8,
+    source_len: usize,
+    line_starts: Vec<usize>,
+}
+
+thread_local! {
+    static LINE_INDEX: RefCell<Option<LineIndex>> = const { RefCell::new(None) };
+}
+
+struct LineIndexGuard(Option<LineIndex>);
+
+impl LineIndexGuard {
+    fn new(source: &str) -> Self {
+        let index = LineIndex {
+            source_start: source.as_ptr(),
+            source_len: source.len(),
+            line_starts: std::iter::once(0)
+                .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
+        };
+        Self(LINE_INDEX.with(|active| active.replace(Some(index))))
+    }
+}
+
+impl Drop for LineIndexGuard {
+    fn drop(&mut self) {
+        LINE_INDEX.with(|active| active.replace(self.0.take()));
+    }
+}
+
+fn source_location(span: pest::Span<'_>, file: &str) -> SourceLocation {
+    let source = span.get_input();
+    let ((sl, sc), (el, ec)) = LINE_INDEX.with(|active| {
+        let active = active.borrow();
+        if let Some(index) = active.as_ref() {
+            if source.as_ptr() == index.source_start && source.len() == index.source_len {
+                let line_col = |offset| {
+                    let line = index.line_starts.partition_point(|&start| start <= offset);
+                    let column = source[index.line_starts[line - 1]..offset].chars().count() + 1;
+                    (line, column)
+                };
+                return (line_col(span.start()), line_col(span.end()));
+            }
+        }
+        // Expressions reparsed from tag bodies have their own input and coordinates.
+        (span.start_pos().line_col(), span.end_pos().line_col())
+    });
+    SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32)
+}
+
 /// Parse a standalone CFML expression string (e.g. a `condition` attribute body).
 pub fn parse_expression_str(source: &str, file: &str) -> Option<Expression> {
-    let pairs = CfmlParser::parse(Rule::expression, source.trim()).ok()?;
-    let pair = pairs.into_iter().next()?;
+    let pair = CfmlParser::parse(Rule::expression_document, source).ok()?.next()?;
+    let pair = pair.into_inner().find(|part| part.as_rule() == Rule::expression)?;
     Some(expr_parser::lower_expr(pair, file))
 }
 
@@ -33,7 +86,14 @@ pub fn parse(
     // UTF-8 BOM (common on Masa Windows checkouts) is not WHITESPACE — strip it
     // so leading `/* … */` / `<!---` comments are recognized.
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let pairs = CfmlParser::parse(Rule::document, source).map_err(|e| {
+    let rule = if file_name.to_ascii_lowercase().ends_with(".cfc")
+        && CfmlParser::parse(Rule::script_component_header, source).is_ok()
+    {
+        Rule::script_component_document
+    } else {
+        Rule::document
+    };
+    let pairs = CfmlParser::parse(rule, source).map_err(|e| {
         let (line, col) = match e.line_col {
             pest::error::LineColLocation::Pos((l, c)) => (l as u32, c as u32),
             pest::error::LineColLocation::Span((l, c), _) => (l as u32, c as u32),
@@ -46,9 +106,21 @@ pub fn parse(
     })?;
 
     // Phase 2: lower the document pair
+    // Pest counts from the start of its input on each line_col() call.
+    let _line_index = LineIndexGuard::new(source);
     let doc_pair = pairs.into_iter().next().unwrap();
+    let diagnostic_start = diag.items().len();
     let doc = lower_document(doc_pair, file_name, diag);
 
+    if let Some(error) = diag.items()[diagnostic_start..]
+        .iter()
+        .find(|item| item.severity == Severity::Error && item.code == codes::E001)
+    {
+        return Err(TranspileError::ParseError {
+            file: file_name.to_string(),
+            message: format!("{}:{}: {}", error.line, error.col, error.message),
+        });
+    }
     Ok(doc)
 }
 
@@ -57,10 +129,7 @@ fn lower_document(
     file: &str,
     diag: &mut DiagnosticCollector,
 ) -> Document {
-    let span = pair.as_span();
-    let (sl, sc) = span.start_pos().line_col();
-    let (el, ec) = span.end_pos().line_col();
-    let loc = SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32);
+    let loc = source_location(pair.as_span(), file);
 
     // document = SOI ~ (component_document | template_document) ~ EOI
     for child in pair.into_inner() {
@@ -103,9 +172,11 @@ fn lower_template_document(
     file: &str,
     diag: &mut DiagnosticCollector,
 ) -> Vec<TemplateNode> {
-    pair.into_inner()
-        .filter(|p| p.as_rule() == Rule::template_node)
-        .map(|node| lower_template_node(node, file, diag))
+    tag_parser::pair_markup(pair).into_iter()
+        .map(|part| match part {
+            tag_parser::MarkupPart::Leaf(node) => lower_template_node(node, file, diag),
+            part => tag_parser::lower_markup_part(part, file, diag),
+        })
         .collect()
 }
 
@@ -114,17 +185,11 @@ fn lower_template_node(
     file: &str,
     diag: &mut DiagnosticCollector,
 ) -> TemplateNode {
-    let span = pair.as_span();
-    let (sl, sc) = span.start_pos().line_col();
-    let (el, ec) = span.end_pos().line_col();
-    let loc = SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32);
+    let loc = source_location(pair.as_span(), file);
 
-    let inner = pair.into_inner().next().unwrap();
+    let inner = pair;
     match inner.as_rule() {
-        Rule::html_literal => TemplateNode::HtmlLiteral {
-            text: inner.as_str().replace("##", "#"),
-            loc,
-        },
+        Rule::html_literal | Rule::output_html_literal => tag_parser::lower_markup_text(inner, file, diag),
         Rule::cf_tag => {
             // cf_script inside cf_tag gets special treatment — unwrap to ScriptBlock
             let cf_inner = inner.clone().into_inner().next();
@@ -141,7 +206,7 @@ fn lower_template_node(
             let stmt = tag_parser::lower_tag(inner, file, diag);
             TemplateNode::CfTag { stmt: Box::new(stmt), loc }
         }
-        Rule::cf_custom_tag => {
+        Rule::cf_custom_tag | Rule::cf_unknown_tag => {
             let stmt = tag_parser::lower_custom_tag_stmt(inner, file, diag, loc.clone());
             TemplateNode::CfTag { stmt: Box::new(stmt), loc }
         }
@@ -157,6 +222,262 @@ fn lower_template_node(
 mod grammar_smoke {
     use super::*;
     use pest::Parser;
+
+    fn parse_template(source: &str) -> Vec<TemplateNode> {
+        let mut diag = DiagnosticCollector::new();
+        let document = parse(source, "sample.cfm", &mut diag).expect("parse template");
+        assert!(!diag.has_errors(), "{}", diag.render_text());
+        let Document::Template { nodes, .. } = document else {
+            panic!("expected a template");
+        };
+        nodes
+    }
+
+    #[test]
+    fn cfscript_param_without_name_reports_source_error() {
+        let mut diag = DiagnosticCollector::new();
+        let source = "<cfscript>\nparam default=true;\n</cfscript>";
+        assert!(parse(source, "sample.cfm", &mut diag).is_err());
+        let errors = diag.render_text();
+        assert!(errors.contains("sample.cfm:2:1"), "{errors}");
+        assert!(errors.contains("CFScript param requires a name attribute"), "{errors}");
+    }
+
+    #[test]
+    fn custom_void_children_stay_inside_their_case_insensitive_parent() {
+        let children = "<cf_Property key=\"value\">".repeat(64);
+        let source = format!("<cfoutput><cf_Panel>\n{children}<div>#caption#</div>\n</CF_panel></cfoutput>");
+        let nodes = parse_template(&source);
+        let TemplateNode::CfTag { stmt, .. } = &nodes[0] else {
+            panic!("expected output tag");
+        };
+        let Statement::Output { body, .. } = stmt.as_ref() else {
+            panic!("expected output body");
+        };
+        let TemplateNode::CfTag { stmt, .. } = &body[0] else {
+            panic!("expected outer custom tag");
+        };
+        let Statement::Module { body, has_end_tag: true, .. } = stmt.as_ref() else {
+            panic!("expected a paired custom tag");
+        };
+        assert!(matches!(&body[0], TemplateNode::HtmlLiteral { text, .. } if text == "\n"));
+        assert!(body[1..65].iter().all(|node| matches!(node, TemplateNode::CfTag { stmt, .. }
+            if matches!(stmt.as_ref(), Statement::Module { body, has_end_tag: false, .. } if body.is_empty()))));
+        assert!(matches!(&body[65], TemplateNode::HtmlLiteral { text, .. } if text == "<div>"));
+        assert!(matches!(&body[66], TemplateNode::CfTag { stmt, .. }
+            if matches!(stmt.as_ref(), Statement::Emit { expr: Expression::Variable { name, .. }, .. } if name == "caption")));
+        assert!(matches!(&body[67], TemplateNode::HtmlLiteral { text, .. } if text == "</div>\n"));
+    }
+
+    #[test]
+    fn imported_custom_closers_preserve_html_and_ignore_strings() {
+        let source = r#"<ui:Panel><div><cfset marker = "</ui:Panel>"><ui:Leaf /></div></UI:panel>"#;
+        let nodes = parse_template(source);
+        let TemplateNode::CfTag { stmt, .. } = &nodes[0] else {
+            panic!("expected imported custom tag");
+        };
+        let Statement::Module { name, body, has_end_tag: true, .. } = stmt.as_ref() else {
+            panic!("expected paired imported tag");
+        };
+        assert_eq!(name.as_deref(), Some("ui.Panel"));
+        assert!(matches!(&body[1], TemplateNode::CfTag { stmt, .. }
+            if matches!(stmt.as_ref(), Statement::Set { value: Expression::StringLiteral { value, .. }, .. } if value == "</ui:Panel>")));
+        assert!(matches!(&body[2], TemplateNode::CfTag { stmt, .. }
+            if matches!(stmt.as_ref(), Statement::Module { has_end_tag: false, .. })));
+        assert!(matches!(&body[3], TemplateNode::HtmlLiteral { text, .. } if text == "</div>"));
+    }
+
+    #[test]
+    fn unmatched_custom_close_is_a_parse_diagnostic() {
+        let mut diag = DiagnosticCollector::new();
+        assert!(parse("<cf_A>\n</cf_B>", "sample.cfm", &mut diag).is_err());
+        assert!(diag.render_text().contains("sample.cfm:2:1"));
+        assert!(diag.render_text().contains("Unexpected custom tag close </cf_B>"));
+    }
+
+    #[test]
+    fn cfset_does_not_consume_cfsetting_or_cfobjectcache() {
+        let nodes = parse_template(
+            "<cfif true>body</cfif>\n<cfsetting requestTimeout=\"7200\">\n<cfobjectcache action=\"clear\" />",
+        );
+        let tags: Vec<_> = nodes.iter().filter_map(|node| match node {
+            TemplateNode::CfTag { stmt, .. } => Some(stmt.as_ref()),
+            _ => None,
+        }).collect();
+        assert_eq!(tags.len(), 3);
+        assert!(matches!(tags[1], Statement::Setting { .. }), "{:?}", tags[1]);
+        assert!(matches!(tags[2], Statement::UiWidget { kind, .. } if kind == "objectcache"), "{:?}", tags[2]);
+    }
+
+    #[test]
+    fn leading_and_ternary_comments_do_not_become_expressions() {
+        let source = "// leading\ncondition() // trailing\n ? accept() : reject()";
+        let expression = parse_expression_str(source, "sample.cfm").unwrap();
+        assert!(matches!(expression, Expression::Ternary { cond, .. }
+            if matches!(cond.as_ref(), Expression::FunctionCall { name, .. } if name == "condition")));
+        let nodes = parse_template("<cfset // leading\n result = 3>");
+        assert!(matches!(&nodes[0], TemplateNode::CfTag { stmt, .. }
+            if matches!(stmt.as_ref(), Statement::Set { value: Expression::NumberLiteral { value: 3.0, .. }, .. })));
+    }
+
+    #[test]
+    fn invalid_tag_constructs_report_errors() {
+        for (source, message) in [
+            ("<cfloop condition=\"1 ignored\"><cfbreak></cfloop>", "Invalid <cfloop> condition"),
+            ("<cfloop><cfbreak></cfloop>", "Unsupported <cfloop> attributes"),
+            ("<cfobject name=\"a + 1\" component=\"example\">", "Invalid <cfobject> name"),
+        ] {
+            let mut diag = DiagnosticCollector::new();
+            let _ = parse(source, "sample.cfm", &mut diag);
+            assert!(diag.has_errors() && diag.render_text().contains(message), "{source}: {}", diag.render_text());
+        }
+    }
+
+    #[test]
+    fn malformed_output_or_tag_condition_stops_generation() {
+        for (source, message) in [
+            ("<cfoutput><cfif true>bad #value( #</cfif></cfoutput>", "Invalid pound expression in output"),
+            ("<cfif value + >unreachable<cfelse>unreachable</cfif>", "Invalid tag condition"),
+            ("<cfquery name=\"rows\"><cfif value + >SELECT 1</cfif></cfquery>", "Invalid tag condition"),
+            ("<cfquery name=\"rows\">SELECT '# missing end' AS value</cfquery>", "Invalid pound expression in query"),
+        ] {
+            let mut diag = DiagnosticCollector::new();
+            let result = parse(source, "sample.cfm", &mut diag);
+            assert!(matches!(result, Err(TranspileError::ParseError { .. })));
+            assert!(diag.render_text().contains(message), "{source}: {}", diag.render_text());
+        }
+    }
+
+    #[test]
+    fn function_style_query_preserves_conditional_sql_and_binds() {
+        let nodes = parse_template(r#"<cfscript>
+cfquery(name="local.matches") {
+    writeOutput("SELECT name FROM example");
+    if (hasIds) {
+        writeOutput(" WHERE id IN (");
+        cfqueryparam(list=true, cfsqltype="cf_sql_integer", value=ids);
+        writeOutput(")");
+    }
+}
+</cfscript>"#);
+        let TemplateNode::ScriptBlock { stmts, .. } = &nodes[0] else {
+            panic!("expected script");
+        };
+        let Statement::Query { name, body, .. } = &stmts[0] else {
+            panic!("expected query");
+        };
+        assert_eq!(name.as_deref(), Some("local.matches"));
+        let [QueryBodyNode::SqlLiteral(select), QueryBodyNode::Conditional { branches, .. }] = body.as_slice() else {
+            panic!("unexpected query body: {body:?}");
+        };
+        assert_eq!(select, "SELECT name FROM example");
+        let [QueryBodyNode::SqlLiteral(open), QueryBodyNode::QueryParam(param), QueryBodyNode::SqlLiteral(close)] = branches[0].1.as_slice() else {
+            panic!("expected SQL text around the parameter");
+        };
+        assert_eq!(open, " WHERE id IN (");
+        assert_eq!(close, ")");
+        assert_eq!(param.cf_sql_type, "cf_sql_integer");
+        assert!(param.list);
+    }
+
+    #[test]
+    fn function_style_http_keeps_file_parameter_expression() {
+        let nodes = parse_template(r#"<cfscript>
+cfhttp(url=endpoint, method="post", result="local.response") {
+    cfhttpparam(type="header", name="Accept", value="text/plain");
+    cfhttpparam(type="file", name="upload", file=fixtureFile);
+}
+</cfscript>"#);
+        let TemplateNode::ScriptBlock { stmts, .. } = &nodes[0] else {
+            panic!("expected script");
+        };
+        let Statement::Http { result, params, .. } = &stmts[0] else {
+            panic!("expected HTTP request");
+        };
+        assert_eq!(result.as_deref(), Some("local.response"));
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].name.as_deref(), Some("Accept"));
+        assert_eq!(params[1].param_type, "file");
+        assert!(matches!(&params[1].value, Expression::Variable { name, .. } if name == "fixtureFile"));
+    }
+
+    #[test]
+    fn query_loop_retains_expression_and_interpolated_name() {
+        let nodes = parse_template(concat!(
+            "<cfloop query=\"named\"></cfloop>",
+            "<cfloop query=\"#data#\"></cfloop>",
+            "<cfloop query=\"request.results#id#\"></cfloop>",
+        ));
+        let sources: Vec<_> = nodes.iter().filter_map(|node| match node {
+            TemplateNode::CfTag { stmt, .. } => match stmt.as_ref() {
+                Statement::Loop { kind: LoopKind::Query { source, .. }, .. } => Some(source),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        assert!(matches!(sources.as_slice(), [
+            QueryLoopSource::Named(named),
+            QueryLoopSource::Value(Expression::Variable { name, .. }),
+            QueryLoopSource::InterpolatedName(Expression::Interpolated { .. }),
+        ] if named == "named" && name == "data"), "{sources:?}");
+    }
+
+    #[test]
+    fn malformed_script_cfc_does_not_fall_back_to_text() {
+        for header in ["component extends=", "interface extends="] {
+            let mut diag = DiagnosticCollector::new();
+            let source = format!("// CFScript declaration\n{header}");
+            assert!(parse(&source, "Sample.cfc", &mut diag).is_err(), "{source}");
+            assert!(diag.has_errors());
+        }
+        let mut diag = DiagnosticCollector::new();
+        let document = parse("// contract\ninterface { function read(); }", "Contract.cfc", &mut diag).unwrap();
+        assert!(matches!(document, Document::Component { decl, .. }
+            if matches!(decl.as_ref(), Statement::InterfaceDecl { functions, .. } if functions.len() == 1)));
+    }
+
+    #[test]
+    fn required_is_a_parameter_keyword_not_a_name_prefix() {
+        let mut diag = DiagnosticCollector::new();
+        let doc = parse(
+            "component { public function read(required numeric id, requiredCount=1) { return id; } }",
+            "Sample.cfc",
+            &mut diag,
+        ).unwrap();
+        let Document::Component { decl, .. } = doc else {
+            panic!("expected component");
+        };
+        let Statement::ComponentDecl { functions, .. } = decl.as_ref() else {
+            panic!("expected component declaration");
+        };
+        let Statement::FunctionDecl { args, .. } = &functions[0] else {
+            panic!("expected function");
+        };
+        assert_eq!(args[0].name, "id");
+        assert!(args[0].required);
+        assert_eq!(args[1].name, "requiredCount");
+        assert!(!args[1].required);
+    }
+
+    #[test]
+    fn function_output_overrides_script_component_default() {
+        let mut diagnostics = DiagnosticCollector::new();
+        let document = parse(
+            "component output=false { function quiet() {} function loud() output=true {} }",
+            "Sample.cfc",
+            &mut diagnostics,
+        ).unwrap();
+        let Document::Component { decl, .. } = document else {
+            panic!("expected component");
+        };
+        let Statement::ComponentDecl { functions, .. } = decl.as_ref() else {
+            panic!("expected component declaration");
+        };
+        assert!(matches!(functions.as_slice(), [
+            Statement::FunctionDecl { output: false, .. },
+            Statement::FunctionDecl { output: true, .. },
+        ]));
+    }
 
     #[test]
     fn switch_parses_as_cf_switch() {

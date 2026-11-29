@@ -55,14 +55,14 @@ fn lower_script_statement(
         Rule::stmt_interface_decl => lower_stmt_interface_decl_pair(inner, file, diag),
         Rule::stmt_static_block => lower_stmt_static_block(inner, file, diag, l),
         Rule::stmt_import => lower_stmt_import(inner, file, l),
-        Rule::stmt_param => lower_stmt_param(inner, file, l),
+        Rule::stmt_param => lower_stmt_param(inner, file, diag, l),
         Rule::stmt_property => lower_stmt_property(inner, file, l),
         Rule::stmt_include => lower_stmt_include(inner, file, l),
         Rule::stmt_abort => Statement::Abort { status_code: None, message: None, loc: l },
         Rule::stmt_rethrow => Statement::Rethrow { loc: l },
         Rule::stmt_exit => {
             // exit; / exit "loop"; / exit(method=...)
-            let method = inner.into_inner().next().map(|p| {
+            let method = inner.into_inner().nth(1).map(|p| {
                 let s = p.as_str().trim().trim_matches('"').trim_matches('\'').to_string();
                 s
             });
@@ -207,6 +207,94 @@ fn lower_storedproc_script_body(
     (params, results)
 }
 
+fn named_script_attributes(
+    args: Vec<Argument>,
+    tag: &str,
+    loc: &SourceLocation,
+    diag: &mut DiagnosticCollector,
+) -> Vec<(String, Option<Expression>)> {
+    args.into_iter()
+        .filter_map(|arg| match arg {
+            Argument::Named { name, value } => Some((name, Some(value))),
+            Argument::Positional(_) => {
+                diag.error(codes::E001, &loc.file, loc.start_line, loc.start_col,
+                    &format!("{tag} requires named attributes"));
+                None
+            }
+        })
+        .collect()
+}
+
+fn lower_script_query_body(body: Vec<Statement>, diag: &mut DiagnosticCollector) -> Vec<QueryBodyNode> {
+    body.into_iter()
+        .filter_map(|stmt| match stmt {
+            Statement::Expr { expr: Expression::FunctionCall { name, args, .. }, loc }
+                if name.eq_ignore_ascii_case("cfqueryparam") =>
+            {
+                let attrs = named_script_attributes(args, &name, &loc, diag);
+                Some(QueryBodyNode::QueryParam(super::tag_parser::query_param_from_attributes(&attrs, loc)))
+            }
+            Statement::Expr { expr: Expression::FunctionCall { name, args, .. }, loc }
+                if name.eq_ignore_ascii_case("writeOutput") || name.eq_ignore_ascii_case("echo") =>
+            {
+                let Ok([arg]) = <[Argument; 1]>::try_from(args) else {
+                    diag.error(codes::E001, &loc.file, loc.start_line, loc.start_col,
+                        "Query output requires one SQL expression");
+                    return None;
+                };
+                let value = match arg {
+                    Argument::Positional(value) | Argument::Named { value, .. } => value,
+                };
+                match value {
+                    Expression::StringLiteral { value, .. } => Some(QueryBodyNode::SqlLiteral(value)),
+                    value => Some(QueryBodyNode::SqlExpression(value)),
+                }
+            }
+            Statement::If { condition, consequent, alternates, else_body, .. } => {
+                let mut branches = vec![(condition, lower_script_query_body(consequent, diag))];
+                for ElseIf { condition, body } in alternates {
+                    branches.push((condition, lower_script_query_body(body, diag)));
+                }
+                let otherwise = lower_script_query_body(else_body.unwrap_or_default(), diag);
+                Some(QueryBodyNode::Conditional { branches, otherwise })
+            }
+            Statement::Loop { kind, body, loc } => {
+                let body = lower_script_query_body(body, diag)
+                    .into_iter()
+                    .map(|fragment| Statement::AppendQuerySql {
+                        fragment: Box::new(fragment),
+                        loc: loc.clone(),
+                    })
+                    .collect();
+                Some(QueryBodyNode::Control(Statement::Loop { kind, body, loc }))
+            }
+            stmt => Some(QueryBodyNode::Control(stmt)),
+        })
+        .collect()
+}
+
+fn lower_script_http_params(
+    body: Vec<Statement>,
+    diag: &mut DiagnosticCollector,
+) -> Vec<HttpParamNode> {
+    body.into_iter()
+        .filter_map(|stmt| match stmt {
+            Statement::Expr { expr: Expression::FunctionCall { name, args, .. }, loc }
+                if name.eq_ignore_ascii_case("cfhttpparam") || name.eq_ignore_ascii_case("httpparam") =>
+            {
+                let attrs = named_script_attributes(args, &name, &loc, diag);
+                Some(super::tag_parser::http_param_from_attributes(&attrs, loc))
+            }
+            stmt => {
+                let loc = stmt.loc();
+                diag.error(codes::E002, &loc.file, loc.start_line, loc.start_col,
+                    "Only direct cfhttpparam calls are supported in CFScript HTTP blocks");
+                None
+            }
+        })
+        .collect()
+}
+
 fn lower_stmt_script_tag(
     pair: Pair<Rule>,
     file: &str,
@@ -222,10 +310,10 @@ fn lower_stmt_script_tag(
             loc: l,
         };
     }
-    // stmt_script_tag_query / stmt_script_tag_other wrap the real children.
+    // The specific script tag form wraps the name, attributes, and body.
     if matches!(
         children.first().map(|c| c.as_rule()),
-        Some(Rule::stmt_script_tag_query | Rule::stmt_script_tag_other)
+        Some(Rule::stmt_script_tag_call | Rule::stmt_script_tag_query | Rule::stmt_script_tag_other)
     ) {
         children = children.remove(0).into_inner().collect();
     }
@@ -236,7 +324,8 @@ fn lower_stmt_script_tag(
             loc: l,
         };
     }
-    let kw = children.remove(0).as_str().to_lowercase();
+    let raw_kw = children.remove(0).as_str().to_ascii_lowercase();
+    let kw = raw_kw.strip_prefix("cf").unwrap_or(&raw_kw).to_string();
     let mut attrs: Vec<(String, Option<Expression>)> = Vec::new();
     let mut body_stmts: Vec<Statement> = Vec::new();
     let mut body_nodes: Vec<TemplateNode> = Vec::new();
@@ -247,6 +336,9 @@ fn lower_stmt_script_tag(
         match child.as_rule() {
             Rule::script_tag_attr => {
                 attrs.push(parse_script_tag_attr(child, file, &l));
+            }
+            Rule::arg_list => {
+                attrs.extend(named_script_attributes(lower_arg_list(child, file), &kw, &l, diag));
             }
             Rule::script_block if kw == "storedproc" => {
                 let (p, r) = lower_storedproc_script_body(child, file, diag);
@@ -273,6 +365,7 @@ fn lower_stmt_script_tag(
     }
 
     match kw.as_str() {
+        "header" => super::tag_parser::header_from_attributes(&attrs, l),
         "savecontent" => {
             let variable = get_attr_expr(&attrs, "variable").unwrap_or_else(|| {
                 Expression::StringLiteral {
@@ -324,19 +417,20 @@ fn lower_stmt_script_tag(
             }
         }
         "query" => {
-            // `query name="q" { SELECT … }` — raw block becomes SqlLiteral.
-            let sql_body: Vec<_> = body_nodes
-                .iter()
+            let mut sql_body: Vec<_> = body_nodes
+                .into_iter()
                 .filter_map(|n| match n {
                     TemplateNode::HtmlLiteral { text, .. } => {
-                        Some(crate::ast::nodes::QueryBodyNode::SqlLiteral(text.clone()))
+                        Some(QueryBodyNode::SqlLiteral(text))
                     }
                     _ => None,
                 })
                 .collect();
+            sql_body.extend(lower_script_query_body(body_stmts, diag));
             Statement::Query {
                 name: get_attr(&attrs, "name"),
                 datasource: get_attr_expr(&attrs, "datasource"),
+                attribute_collection: get_attr_expr(&attrs, "attributecollection"),
                 result: get_attr(&attrs, "result"),
                 dbtype: get_attr(&attrs, "dbtype").map(|s| s.to_lowercase()),
                 max_rows: get_attr_expr(&attrs, "maxrows"),
@@ -392,10 +486,9 @@ fn lower_stmt_script_tag(
             }
         }
         "dbinfo" => Statement::DbInfo {
-            name: get_attr(&attrs, "name").unwrap_or_else(|| "dbinfo".into()),
-            info_type: get_attr(&attrs, "type")
-                .unwrap_or_else(|| "tables".into())
-                .to_lowercase(),
+            name: get_attr_expr(&attrs, "name"),
+            info_type: get_attr_expr(&attrs, "type"),
+            attribute_collection: get_attr_expr(&attrs, "attributeCollection"),
             datasource: get_attr_expr(&attrs, "datasource"),
             table: get_attr_expr(&attrs, "table"),
             pattern: get_attr_expr(&attrs, "pattern"),
@@ -733,7 +826,7 @@ fn lower_stmt_script_tag(
             password: get_attr_expr(&attrs, "password"),
             timeout: get_attr_expr(&attrs, "timeout"),
             result: get_attr(&attrs, "result"),
-            params: Vec::new(),
+            params: lower_script_http_params(body_stmts, diag),
             loc: l,
         },
         "pdf" | "document" | "htmltopdf" => {
@@ -866,31 +959,7 @@ fn lower_stmt_script_tag(
                 loc: l,
             }
         },
-        "file" => {
-            let action = match get_attr(&attrs, "action").as_deref() {
-                Some("write") => FileAction::Write,
-                Some("append") => FileAction::Append,
-                Some("delete") => FileAction::Delete,
-                Some("upload") | Some("uploadall") => FileAction::Upload,
-                Some("rename") => FileAction::Rename,
-                Some("move") => FileAction::Move,
-                Some("copy") => FileAction::Copy,
-                _ => FileAction::Read,
-            };
-            Statement::File {
-                action,
-                file: get_attr_expr(&attrs, "file"),
-                output: get_attr_expr(&attrs, "output"),
-                source: get_attr_expr(&attrs, "source"),
-                destination: get_attr_expr(&attrs, "destination"),
-                variable: get_attr(&attrs, "variable"),
-                result: get_attr(&attrs, "result"),
-                filefield: get_attr(&attrs, "filefield"),
-                nameconflict: get_attr(&attrs, "nameconflict"),
-                accept: get_attr_expr(&attrs, "accept"),
-                loc: l,
-            }
-        }
+        "file" => super::tag_parser::file_from_attributes(&attrs, l),
         _ => Statement::UnsupportedTag {
             name: kw,
             raw,
@@ -918,10 +987,7 @@ fn attrs_to_service_pairs(
 }
 
 fn loc_of(pair: &Pair<Rule>, file: &str) -> SourceLocation {
-    let span = pair.as_span();
-    let (sl, sc) = span.start_pos().line_col();
-    let (el, ec) = span.end_pos().line_col();
-    SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32)
+    super::source_location(pair.as_span(), file)
 }
 
 pub(crate) fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Vec<Statement> {
@@ -947,7 +1013,7 @@ pub(crate) fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut Diagno
 
 // ─── var / set / expr ────────────────────────────────────────────────────────
 
-fn lower_stmt_var(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+pub(super) fn lower_stmt_var(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     let children: Vec<_> = pair.into_inner().collect();
     // stmt_var = kw_var ~ identifier ~ "=" ~ expression ~ ";"
     let name = children
@@ -972,7 +1038,7 @@ fn lower_stmt_var(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement 
     }
 }
 
-fn lower_stmt_compound_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+pub(super) fn lower_stmt_compound_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     let mut children: Vec<_> = pair.into_inner().collect();
     // stmt_compound_set = expression ~ compound_assign_op ~ expression ~ ";"
     if children.len() >= 3 {
@@ -1026,7 +1092,7 @@ fn lower_stmt_inc_dec(pair: Pair<Rule>, _file: &str, l: SourceLocation) -> State
     Statement::Set { target, value, loc: l }
 }
 
-fn lower_stmt_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+pub(super) fn lower_stmt_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     let mut children: Vec<_> = pair.into_inner().collect();
     // stmt_set = expression ~ "=" ~ expression ~ ";"
     // Both sides are expression pairs — the first is the LHS
@@ -1043,7 +1109,7 @@ fn lower_stmt_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement 
     }
 }
 
-fn lower_stmt_expr(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+pub(super) fn lower_stmt_expr(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     let expr = lower_expr(pair.into_inner().next().unwrap(), file);
     Statement::Expr { expr, loc: l }
 }
@@ -1052,10 +1118,12 @@ fn lower_stmt_expr(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement
 
 fn lower_stmt_if(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let mut children: Vec<_> = pair.into_inner().collect();
-    // stmt_if = "if" "(" expression ")" script_block
-    //           ("else" "if" "(" expression ")" script_block)*
-    //           ("else" script_block)?
-    // The grammar captures: expression, script_block, (expression, script_block)*, (script_block)?
+    // stmt_if = "if" "(" expression ")" script_body ~ script_gap
+    //           (kw_else ~ "if" ~ "(" ~ expression ~ ")" ~ script_body ~ script_gap)*
+    //           (kw_else ~ script_gap ~ script_body)?
+    //           ~ stmt_semi
+    // Pest still surfaces silent `kw_else_a` and trailing `stmt_semi` as children —
+    // skip those so they don't overwrite the real else body with an empty Vec.
 
     let condition = lower_expr(children.remove(0), file);
     let consequent = lower_script_block(children.remove(0), file, diag);
@@ -1063,17 +1131,30 @@ fn lower_stmt_if(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l
     let mut alternates = Vec::new();
     let mut else_body = None;
 
-    // Remaining children alternate: (expr, block)+ then optional block
     while !children.is_empty() {
-        // peek: if the first remaining is an expression, it's an else-if pair
-        let next = children[0].clone();
-        if is_expr_rule(next.as_rule()) {
+        let next_rule = children[0].as_rule();
+        if matches!(next_rule, Rule::kw_else_a | Rule::stmt_semi) {
+            children.remove(0);
+            continue;
+        }
+        if is_expr_rule(next_rule) {
             let cond = lower_expr(children.remove(0), file);
+            // else-if body is the next script_body (skip stray kw_else/semi if any)
+            while !children.is_empty()
+                && matches!(children[0].as_rule(), Rule::kw_else_a | Rule::stmt_semi)
+            {
+                children.remove(0);
+            }
             let body = lower_script_block(children.remove(0), file, diag);
             alternates.push(ElseIf { condition: cond, body });
-        } else {
-            // Final else block
+        } else if matches!(
+            next_rule,
+            Rule::script_body | Rule::script_block | Rule::script_statement | Rule::script_statement_list
+        ) {
             else_body = Some(lower_script_block(children.remove(0), file, diag));
+        } else {
+            // Unknown trailing token — drop rather than clobber else_body.
+            children.remove(0);
         }
     }
 
@@ -1094,18 +1175,43 @@ fn is_expr_rule(r: Rule) -> bool {
 // ─── for loops ───────────────────────────────────────────────────────────────
 
 fn lower_stmt_for_index(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // stmt_for_index = "for" "(" kw_var? identifier "=" expression ";"
+    // stmt_for_index = "for" "(" kw_var? identifier ("=" expression)? ";"
     //                            expression ";"
     //                            for_step ")" script_block
+    // When `=` init is omitted (`for (md; cond; step)`), keep the existing value.
     let children: Vec<_> = pair
         .into_inner()
-        .filter(|p| p.as_rule() != Rule::kw_var_a)
+        .filter(|p| !matches!(p.as_rule(), Rule::kw_var_a | Rule::stmt_semi))
         .collect();
     let var = children[0].as_str().to_string();
-    let from = lower_expr(children[1].clone(), file);
-    let cond_expr = lower_expr(children[2].clone(), file);
-    let step_pair = children[3].clone();
-    let body = lower_script_block(children[4].clone(), file, diag);
+    let (from, cond_i) = if children.len() >= 5 {
+        (lower_expr(children[1].clone(), file), 2)
+    } else {
+        (
+            Expression::Variable {
+                scope: None,
+                name: var.clone(),
+                path: vec![],
+                loc: l.clone(),
+            },
+            1,
+        )
+    };
+    let cond_expr = lower_expr(children[cond_i].clone(), file);
+    let step_pair = children[cond_i + 1].clone();
+    let body = lower_script_block(children[cond_i + 2].clone(), file, diag);
+
+    if var.contains('.') {
+        if let Some(step) = step_pair.clone().into_inner().find(|part| part.as_rule() == Rule::expression) {
+            return Statement::Loop {
+                kind: LoopKind::ScriptFor {
+                    var, init: from, cond: cond_expr, step_value: lower_expr(step, file), direct_step: true,
+                },
+                body,
+                loc: l,
+            };
+        }
+    }
 
     // Steps / conditions that don't fit Index semantics (`i *= 2`, `i > 0; i--`, …)
     // lower to a general script `for`.
@@ -1128,7 +1234,7 @@ fn lower_stmt_for_index(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticColle
                 }
             });
             return Statement::Loop {
-                kind: LoopKind::ScriptFor { var, init: from, cond: cond_expr, step_value },
+                kind: LoopKind::ScriptFor { var, init: from, cond: cond_expr, step_value, direct_step: false },
                 body,
                 loc: l,
             };
@@ -1230,7 +1336,7 @@ fn lower_stmt_for_in(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     // stmt_for_in = "for" "(" kw_var? identifier kw_in expression ")" script_block
     let children: Vec<_> = pair
         .into_inner()
-        .filter(|p| !matches!(p.as_rule(), Rule::kw_var_a | Rule::kw_in_a))
+        .filter(|p| !matches!(p.as_rule(), Rule::kw_var_a | Rule::kw_in_a | Rule::stmt_semi))
         .collect();
     let var = children[0].as_str().to_string();
     let collection = lower_expr(children[1].clone(), file);
@@ -1247,7 +1353,11 @@ fn lower_stmt_for_in(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
 }
 
 fn lower_stmt_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    let mut children: Vec<_> = pair.into_inner().collect();
+    // Filter silent/trailing tokens so stmt_semi cannot shift body indexing.
+    let children: Vec<_> = pair
+        .into_inner()
+        .filter(|p| !matches!(p.as_rule(), Rule::stmt_semi))
+        .collect();
     let cond = lower_expr(children[0].clone(), file);
     let body = lower_script_block(children[1].clone(), file, diag);
     Statement::Loop {
@@ -1258,7 +1368,10 @@ fn lower_stmt_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector
 }
 
 fn lower_stmt_do_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    let children: Vec<_> = pair.into_inner().collect();
+    let children: Vec<_> = pair
+        .into_inner()
+        .filter(|p| !matches!(p.as_rule(), Rule::stmt_semi))
+        .collect();
     let body = lower_script_block(children[0].clone(), file, diag);
     let cond = lower_expr(children[1].clone(), file);
     Statement::Loop {
@@ -1271,86 +1384,46 @@ fn lower_stmt_do_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollec
 // ─── switch ──────────────────────────────────────────────────────────────────
 
 fn lower_stmt_switch(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    let mut children: Vec<_> = pair.into_inner().collect();
-    let discriminant = lower_expr(children.remove(0), file);
+    let mut children = pair.into_inner();
+    let discriminant = lower_expr(children.next().unwrap(), file);
+    let mut cases = Vec::new();
+    let mut default = None;
 
-    let mut cases: Vec<SwitchCase> = Vec::new();
-    let mut default_body: Option<Vec<Statement>> = None;
-
-    for child in children {
-        match child.as_rule() {
-            Rule::switch_section => {
-                let section = child.into_inner().next().unwrap();
-                match section.as_rule() {
-                    Rule::switch_case => {
-                        let mut inner: Vec<_> = section.into_inner().collect();
-                        // Pest still surfaces `kw_case_a` even though `kw_case` is silent.
-                        let val_idx = inner
-                            .iter()
-                            .position(|p| p.as_rule() == Rule::expression)
-                            .expect("switch case value expression");
-                        let val = lower_expr(inner.remove(val_idx), file);
-                        let stmts: Vec<Statement> = inner
-                            .into_iter()
-                            .filter(|p| p.as_rule() == Rule::script_statement)
-                            .filter_map(|s| lower_script_statement(s, file, diag))
-                            .collect();
-                        // Empty body enables CFScript fall-through (`case 1: case 2: …`).
-                        cases.push(SwitchCase {
-                            values: vec![val],
-                            body: stmts,
-                        });
-                    }
-                    Rule::switch_default => {
-                        let stmts = section
-                            .into_inner()
-                            .filter(|p| p.as_rule() == Rule::script_statement)
-                            .filter_map(|s| lower_script_statement(s, file, diag))
-                            .collect();
-                        default_body = Some(stmts);
-                    }
-                    _ => {}
-                }
-            }
-            // Legacy flat children (if grammar ever exposes them directly)
-            Rule::switch_case => {
-                let mut inner: Vec<_> = child.into_inner().collect();
-                let val_idx = inner
-                    .iter()
-                    .position(|p| p.as_rule() == Rule::expression)
-                    .expect("switch case value expression");
-                let val = lower_expr(inner.remove(val_idx), file);
-                let stmts = inner
-                    .into_iter()
-                    .filter(|p| p.as_rule() == Rule::script_statement)
-                    .filter_map(|s| lower_script_statement(s, file, diag))
-                    .collect();
-                cases.push(SwitchCase {
-                    values: vec![val],
-                    body: stmts,
-                });
-            }
-            Rule::switch_default => {
-                let stmts = child
-                    .into_inner()
-                    .filter(|p| p.as_rule() == Rule::script_statement)
-                    .filter_map(|s| lower_script_statement(s, file, diag))
-                    .collect();
-                default_body = Some(stmts);
-            }
-            _ => {}
+    for child in children.filter(|p| p.as_rule() == Rule::switch_section) {
+        let section = child.into_inner().next().unwrap();
+        let kind = section.as_rule();
+        let mut parts = section.into_inner();
+        if kind == Rule::switch_case {
+            let value = parts.find(|p| p.as_rule() == Rule::expression).unwrap();
+            let body = parts.find(|p| p.as_rule() == Rule::switch_body).unwrap();
+            cases.push(SwitchCase {
+                values: vec![lower_expr(value, file)],
+                delimiters: None,
+                body: lower_switch_body(body, file, diag),
+            });
+        } else {
+            let body = parts.find(|p| p.as_rule() == Rule::switch_body).unwrap();
+            default = Some(lower_switch_body(body, file, diag));
         }
     }
 
-    // Fold `case 1: case 2: body` empty fall-throughs into multi-value cases.
-    let cases = coalesce_switch_cases(cases);
-
     Statement::Switch {
         discriminant,
-        cases,
-        default: default_body,
+        // Adjacent labels share the first nonempty case body.
+        cases: coalesce_switch_cases(cases),
+        default,
         loc: l,
     }
+}
+
+fn lower_switch_body(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Vec<Statement> {
+    pair.into_inner()
+        .flat_map(|part| match part.as_rule() {
+            Rule::script_block => lower_script_block(part, file, diag),
+            Rule::script_statement_list => lower_script_statement_list(part, file, diag),
+            _ => Vec::new(),
+        })
+        .collect()
 }
 
 fn coalesce_switch_cases(cases: Vec<SwitchCase>) -> Vec<SwitchCase> {
@@ -1365,12 +1438,14 @@ fn coalesce_switch_cases(cases: Vec<SwitchCase>) -> Vec<SwitchCase> {
         values.extend(c.values);
         out.push(SwitchCase {
             values,
+            delimiters: None,
             body: c.body,
         });
     }
     if !pending.is_empty() {
         out.push(SwitchCase {
             values: pending,
+            delimiters: None,
             body: vec![],
         });
     }
@@ -1395,17 +1470,31 @@ fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
     let mut seen_try_body = false;
     let mut catches = Vec::new();
     let mut finally = None;
+    // `finally` keyword surfaced (silent wrapper) — next script_block is finally body.
+    let mut expect_finally = false;
 
     let children: Vec<_> = pair.into_inner().collect();
     let mut i = 0;
     while i < children.len() {
         match children[i].as_rule() {
+            Rule::kw_try_a | Rule::kw_catch_a | Rule::stmt_semi => {}
+            Rule::kw_finally_a => {
+                expect_finally = true;
+            }
             Rule::script_block => {
-                if !seen_try_body {
+                if expect_finally {
+                    finally = Some(lower_script_block(children[i].clone(), file, diag));
+                    expect_finally = false;
+                } else if !seen_try_body {
                     body = lower_script_block(children[i].clone(), file, diag);
                     seen_try_body = true;
                 } else {
-                    finally = Some(lower_script_block(children[i].clone(), file, diag));
+                    // Catch body not consumed above (shouldn't happen) — don't steal as finally.
+                    // Legacy: second bare block after catches was treated as finally when
+                    // kw_finally_a was filtered out; keep that only if no catches pending.
+                    if catches.is_empty() && finally.is_none() {
+                        finally = Some(lower_script_block(children[i].clone(), file, diag));
+                    }
                 }
             }
             Rule::catch_type_script => {
@@ -1597,7 +1686,6 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
     }
 
     let mut output = true;
-    let mut output_set = false;
     let mut fn_hint: Option<String> = None;
     let mut fn_display_name: Option<String> = None;
     let mut roles: Option<String> = None;
@@ -1613,8 +1701,8 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
         let val = val_trim.to_lowercase();
         match key.as_str() {
             "output" => {
-                output_set = true;
                 output = matches!(val.as_str(), "true" | "yes" | "1");
+                extra.insert(key, val_trim);
             }
             "returntype" => {
                 return_type = Some(val_trim);
@@ -1634,8 +1722,6 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
         }
         idx += 1;
     }
-    let _ = output_set;
-
     // Interface-style stubs end with `;` instead of a block.
     let body = if idx < children.len() && children[idx].as_rule() == Rule::script_block {
         lower_script_block(children[idx].clone(), file, diag)
@@ -1671,10 +1757,9 @@ pub(crate) fn lower_fn_param_list(pair: Pair<Rule>, file: &str) -> Vec<ArgumentD
 
 fn lower_fn_param(pair: Pair<Rule>, file: &str) -> ArgumentDecl {
     // fn_param = required? (fn_type_name identifier | identifier) ("=" expression)? fn_script_attr*
-    let raw = pair.as_str().trim().to_string();
     let children: Vec<_> = pair.into_inner().collect();
 
-    let required = raw.to_lowercase().starts_with("required");
+    let required = children.iter().any(|part| part.as_rule() == Rule::kw_required_a);
 
     let mut type_hint: Option<String> = None;
     let mut name = String::new();
@@ -2018,7 +2103,8 @@ pub(crate) fn lower_component_parts(
 
 // ─── param / property / include / abort ──────────────────────────────────────
 
-fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
+fn lower_stmt_param(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let raw = pair.as_str();
     let mut attrs: Vec<(String, Option<Expression>)> = Vec::new();
     for child in pair.into_inner() {
         if child.as_rule() != Rule::param_script_attr {
@@ -2033,6 +2119,17 @@ fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
         attrs.push((key, val));
     }
     let name = get_attr(&attrs, "name").unwrap_or_default();
+    let name_expr = get_attr_expr(&attrs, "name")
+        .filter(|expr| !matches!(expr, Expression::StringLiteral { .. }));
+    if name.trim().is_empty() && name_expr.is_none() {
+        let message = "CFScript param requires a name attribute";
+        diag.error(codes::E001, file, l.start_line, l.start_col, message);
+        return Statement::ErrorNode {
+            message: message.to_string(),
+            raw: raw.replace("*/", "* /"),
+            loc: l,
+        };
+    }
     let type_hint = get_attr(&attrs, "type");
     let default = get_attr_expr(&attrs, "default");
     let required = get_attr(&attrs, "required")
@@ -2046,7 +2143,7 @@ fn lower_stmt_param(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
     );
     Statement::Param {
         name,
-        name_expr: None,
+        name_expr,
         type_hint,
         default,
         required,
@@ -2136,7 +2233,7 @@ fn lower_stmt_property(pair: Pair<Rule>, file: &str, l: SourceLocation) -> State
 fn lower_stmt_include(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     // stmt_include = "include" (string_literal | expression) ";"
     // string_literal goes through lower_expr so include "#p#" interpolates.
-    let path_pair = pair.into_inner().next().unwrap();
+    let path_pair = pair.into_inner().nth(1).unwrap();
     let template = lower_expr(path_pair, file);
     Statement::Include { template, loc: l }
 }
@@ -2144,11 +2241,7 @@ fn lower_stmt_include(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statem
 /// `import foo.bar;` / `import "pkg.*";` / `import foo.bar.*;`
 fn lower_stmt_import(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     let raw = pair.as_str().trim().trim_end_matches(';').trim();
-    let body = raw
-        .strip_prefix("import")
-        .or_else(|| raw.strip_prefix("IMPORT"))
-        .unwrap_or(raw)
-        .trim();
+    let body = raw["import".len()..].trim();
     let (path, wildcard) = if (body.starts_with('"') && body.ends_with('"'))
         || (body.starts_with('\'') && body.ends_with('\''))
     {
@@ -2168,5 +2261,80 @@ fn lower_stmt_import(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Stateme
         path,
         wildcard,
         loc: l,
+    }
+}
+
+
+
+
+#[cfg(test)]
+mod lowerer_body_tests {
+    use super::*;
+    use crate::diagnostics::DiagnosticCollector;
+    use crate::parser::CfmlParser;
+    use pest::Parser;
+
+    fn parse_block(src: &str) -> Vec<Statement> {
+        let wrapped = format!("{{{}}}", src);
+        let pairs = CfmlParser::parse(Rule::script_block, &wrapped).expect("parse");
+        let block = pairs.into_iter().next().unwrap();
+        let mut diag = DiagnosticCollector::new();
+        lower_script_block(block, "t.cfm", &mut diag)
+    }
+
+    #[test]
+    fn script_if_else_keeps_else_body() {
+        let stmts = parse_block(r#"if (1) { a=1; } else if (2) { b=2; } else { c=3; }"#);
+        assert_eq!(stmts.len(), 1);
+        match &stmts[0] {
+            Statement::If {
+                consequent,
+                alternates,
+                else_body,
+                ..
+            } => {
+                assert!(!consequent.is_empty(), "consequent empty");
+                assert_eq!(alternates.len(), 1, "expected one elseif");
+                assert!(!alternates[0].body.is_empty(), "elseif body empty");
+                let eb = else_body.as_ref().expect("else_body None");
+                assert!(!eb.is_empty(), "else_body empty");
+            }
+            other => panic!("not if: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn script_if_else_dynamic_instance_assign() {
+        // Regression: bean setValue else branch must survive lowering.
+        let stmts = parse_block(
+            r##"if (isDefined("this.set#arguments.property#")) { x=1; } else { variables.instance["#arguments.property#"]=arguments.propertyValue; }"##,
+        );
+        match &stmts[0] {
+            Statement::If { else_body, .. } => {
+                let eb = else_body.as_ref().expect("else_body None");
+                assert!(!eb.is_empty(), "else body dropped (stmt_semi clobber?)");
+            }
+            other => panic!("not if: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn script_try_catch_finally_bodies() {
+        let stmts = parse_block(r#"try { a=1; } catch (any e) { b=2; } finally { c=3; }"#);
+        match &stmts[0] {
+            Statement::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                assert!(!body.is_empty(), "try body empty");
+                assert_eq!(catches.len(), 1);
+                assert!(!catches[0].body.is_empty(), "catch body empty");
+                let fb = finally.as_ref().expect("finally None");
+                assert!(!fb.is_empty(), "finally body empty");
+            }
+            other => panic!("not try: {:?}", other),
+        }
     }
 }

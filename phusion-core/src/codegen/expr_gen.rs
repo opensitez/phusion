@@ -32,25 +32,72 @@ pub fn fold_cf_list_index(index: &Expression) -> Option<i64> {
     }
 }
 
-/// Read: CF `arr[1]` → `$arr[0]`; string keys → `$arr['key']`; other indexes → `$arr[$i]`
-/// (numeric CF 1-based still goes through `Access::get` when the index isn't a folded literal).
+pub(super) fn argument_formal(index: &Expression) -> Option<String> {
+    if let Some(zero_based) = fold_cf_list_index(index) {
+        return emit_ctx::formal_at(zero_based as usize);
+    }
+    if let Expression::StringLiteral { value, .. } = index {
+        if value == "$" || value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return emit_ctx::formal_spelling(value);
+        }
+    }
+    None
+}
+
+pub(super) fn is_bare_arguments(expr: &Expression) -> bool {
+    let Expression::Variable { scope, name, path, .. } = expr else { return false };
+    path.is_empty() && match scope {
+        None => name.eq_ignore_ascii_case("arguments"),
+        Some(scope) => scope.eq_ignore_ascii_case("arguments") && name.is_empty(),
+    }
+}
+
+fn emit_argument_index(index: &Expression, write: bool, file: &str, diag: &mut DiagnosticCollector) -> String {
+    if let Some(formal) = argument_formal(index) {
+        return format!("${formal}");
+    }
+    let key = emit_expr(index, file, diag);
+    let scope = emit_ctx::arguments_scope_php();
+    if write {
+        format!("{scope}[\\Cf\\arg_name_at({scope}, {key})]")
+    } else {
+        format!("\\Cf\\arg_at({scope}, {key})")
+    }
+}
+
+/// Use native string offsets for known names and let Cf distinguish list positions from numeric keys.
 pub fn emit_index_get(
     container_php: &str,
     index: &Expression,
     file: &str,
     diag: &mut DiagnosticCollector,
 ) -> String {
-    if let Some(php_i) = fold_cf_list_index(index) {
-        format!("{}[{}]", container_php, php_i)
-    } else if let Expression::StringLiteral { value, .. } = index {
+    // CF `this["setX"]` / `this["set#property#"]` → method callable (not ArrayAccess on $this).
+    if container_php == "$this"
+        && (matches!(index, Expression::StringLiteral { .. }) || index_looks_like_string_key(index))
+    {
+        let i = if let Expression::StringLiteral { value, .. } = index {
+            if let Some(property) = emit_ctx::declared_component_property(value) {
+                return format!("$this->{property}");
+            }
+            format!(
+                "'{}'",
+                emit_ctx::current_component_method(value).unwrap_or_else(|| emit_ctx::php_ident(value))
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'")
+            )
+        } else {
+            emit_expr(index, file, diag)
+        };
+        return format!("\\Closure::fromCallable([$this, (string)({})])", i);
+    }
+    if let Expression::StringLiteral { value, .. } = index {
+        if value.trim().parse::<i64>().is_ok() {
+            return format!("\\Cf\\Access::get({}, {})", container_php, emit_expr(index, file, diag));
+        }
         let key = emit_ctx::php_struct_key(value);
         let esc = key.replace('\\', "\\\\").replace('\'', "\\'");
         format!("{}['{}']", container_php, esc)
-    } else if index_looks_like_string_key(index) {
-        // Dynamic struct key — Struct ArrayAccess handles CI; plain arrays use
-        // transpile-lowercased keys (call sites that need CI should be Struct).
-        let i = emit_expr(index, file, diag);
-        format!("{}[{}]", container_php, i)
     } else {
         let i = emit_expr(index, file, diag);
         format!("\\Cf\\Access::get({}, {})", container_php, i)
@@ -72,24 +119,27 @@ fn index_looks_like_string_key(index: &Expression) -> bool {
     )
 }
 
-/// PHP key inside `[...]`: folded literal `0`, string `'key'`, or expression / `Access::key`.
+/// PHP key inside `[...]`: a literal name or a receiver-aware CF index.
 pub fn emit_index_key_expr(
     container_php: &str,
     index: &Expression,
     file: &str,
     diag: &mut DiagnosticCollector,
 ) -> String {
-    if let Some(php_i) = fold_cf_list_index(index) {
-        php_i.to_string()
-    } else if let Expression::StringLiteral { value, .. } = index {
+    if let Expression::StringLiteral { value, .. } = index {
+        if value.trim().parse::<i64>().is_ok() {
+            return format!("\\Cf\\Access::key({} ?? null, {})", container_php, emit_expr(index, file, diag));
+        }
+        // `$` is a literal struct key (MasaScope); do not backslash-escape inside '...'.
+        if value == "$" {
+            return "'$'".to_string();
+        }
         let key = emit_ctx::php_struct_key(value);
         let esc = key.replace('\\', "\\\\").replace('\'', "\\'");
         format!("'{}'", esc)
-    } else if index_looks_like_string_key(index) {
-        emit_expr(index, file, diag)
     } else {
         let i = emit_expr(index, file, diag);
-        format!("\\Cf\\Access::key({}, {})", container_php, i)
+        format!("\\Cf\\Access::key({} ?? null, {})", container_php, i)
     }
 }
 
@@ -104,11 +154,149 @@ pub fn emit_index_lvalue(
     format!("{}[{}]", container_php, key)
 }
 
+pub fn emit_condition(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) -> String {
+    if let Expression::FunctionCall { name, args, .. } = expr {
+        if matches!(name.to_ascii_lowercase().as_str(), "len" | "length")
+            && is_unshadowed_builtin(name)
+        {
+            if let [Argument::Positional(value)] = args.as_slice() {
+                if is_native_string(value) {
+                    return format!("({} !== '')", emit_expr(value, file, diag));
+                }
+            }
+        }
+    }
+    let php = emit_expr(expr, file, diag);
+    match builtin_result(expr) {
+        Some(BuiltinResult::Boolean) => return php,
+        Some(BuiltinResult::Integer) => return format!("({php} !== 0)"),
+        None => {}
+    }
+    match expr {
+        Expression::BoolLiteral { .. } | Expression::NumberLiteral { .. }
+        | Expression::UnaryOp { op: UnaryOperator::Not, .. }
+        | Expression::BinaryOp {
+            op: BinaryOperator::Eq | BinaryOperator::Neq | BinaryOperator::Is | BinaryOperator::IsNot
+                | BinaryOperator::Identical | BinaryOperator::NotIdentical | BinaryOperator::Lt
+                | BinaryOperator::Lte | BinaryOperator::Gt | BinaryOperator::Gte | BinaryOperator::And
+                | BinaryOperator::Or | BinaryOperator::Xor | BinaryOperator::Eqv | BinaryOperator::Imp
+                | BinaryOperator::Contains | BinaryOperator::NotContains,
+            ..
+        } => php,
+        _ => format!("\\Cf\\Value::asBool({})", php),
+    }
+}
+
+fn is_unshadowed_builtin(name: &str) -> bool {
+    emit_ctx::lookup_udf(name).is_none()
+        && super::page_functions::lookup(name).is_none()
+        && emit_ctx::current_component_method(name).is_none()
+        && !emit_ctx::is_formal(name)
+        && !emit_ctx::is_local(name)
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum BuiltinResult {
+    Boolean,
+    Integer,
+}
+
+fn builtin_result(expr: &Expression) -> Option<BuiltinResult> {
+    let Expression::FunctionCall { name, .. } = expr else { return None; };
+    let result = match name.to_ascii_lowercase().as_str() {
+        "structkeyexists" | "structhaskey" | "isdefined" | "isvalid" | "isarray" | "isstruct"
+        | "isobject" | "isnull" | "isquery" | "isnumeric" | "isboolean" | "fileexists"
+        | "directoryexists" => BuiltinResult::Boolean,
+        "len" | "length" | "arraylen" | "arraylength" | "listlen" | "listlength"
+        | "find" | "findnocase" | "findoneof" | "listfind" | "listfindnocase" => BuiltinResult::Integer,
+        _ => return None,
+    };
+    is_unshadowed_builtin(name).then_some(result)
+}
+
+fn is_numeric_literal_or_builtin(expr: &Expression) -> bool {
+    matches!(expr, Expression::NumberLiteral { .. }) || builtin_result(expr) == Some(BuiltinResult::Integer)
+}
+
+fn is_native_string(expr: &Expression) -> bool {
+    match expr {
+        Expression::StringLiteral { .. } | Expression::Interpolated { .. }
+        | Expression::BinaryOp { op: BinaryOperator::Concat, .. } => true,
+        Expression::FunctionCall { name, args, .. } if is_unshadowed_builtin(name) => {
+            match name.to_ascii_lowercase().as_str() {
+                "getcontextroot" | "getbasetemplatepath" | "getcurrenttemplatepath" => args.is_empty(),
+                "left" | "right" => args.len() == 2,
+                "mid" => args.len() == 3,
+                "trim" | "ltrim" | "rtrim" | "lcase" | "ucase" | "getdirectoryfrompath" => args.len() == 1,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn native_page_request_member(receiver: &Expression, method: &str) -> Option<&'static str> {
+    let Expression::MethodCall { object, method: accessor, args, null_safe: false, .. } = receiver else {
+        return None;
+    };
+    if !accessor.eq_ignore_ascii_case("getRequest") || !args.is_empty() {
+        return None;
+    }
+    if !matches!(object.as_ref(), Expression::FunctionCall { name, args, .. }
+        if name.eq_ignore_ascii_case("getPageContext") && args.is_empty() && is_unshadowed_builtin(name))
+    {
+        return None;
+    }
+    match method {
+        "getrequesturi" => Some("((string) ($_SERVER['REQUEST_URI'] ?? ''))"),
+        "getmethod" => Some("((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'))"),
+        "getremoteaddr" => Some("((string) ($_SERVER['REMOTE_ADDR'] ?? '127.0.0.1'))"),
+        "getcookies" => Some("($_COOKIE ?? [])"),
+        _ => None,
+    }
+}
+
+fn emit_array_values(elements: &[Expression], file: &str, diag: &mut DiagnosticCollector) -> String {
+    let values: Vec<String> = elements.iter().map(|element| emit_expr(element, file, diag)).collect();
+    format!("[{}]", values.join(", "))
+}
+
+fn emit_static_length(value: &Expression, string_length: bool, file: &str, diag: &mut DiagnosticCollector) -> Option<String> {
+    match value {
+        Expression::StringLiteral { value, .. } if string_length => {
+            Some(rewrite_cf_template_ext(value).encode_utf16().count().to_string())
+        }
+        Expression::ArrayLiteral { elements, .. } if elements.is_empty() => Some("0".into()),
+        Expression::ArrayLiteral { elements, .. } => Some(format!("count({})", emit_array_values(elements, file, diag))),
+        _ => None,
+    }
+}
+
+pub fn emit_string(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) -> String {
+    let php = emit_expr(expr, file, diag);
+    if is_native_string(expr) || matches!(expr, Expression::NumberLiteral { .. }) {
+        php
+    } else {
+        format!("\\Cf\\Value::string({})", php)
+    }
+}
+
 /// Convert an `Expression` AST node to a PHP expression string.
 pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) -> String {
+    emit_access_expr(expr, false, file, diag)
+}
+
+/// An XML member in an access chain signals a possible transition from a struct
+/// to a DOM node. Ordinary offset expressions stay PHP offsets.
+fn emit_access_expr(
+    expr: &Expression,
+    xml_chain: bool,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
     match expr {
         Expression::StringLiteral { value, .. } => {
-            // Transpile-time: CF template paths in strings → .php (folder convert siblings).
+            // Component filenames are also metadata and directory-filter values.
             let value = rewrite_cf_template_ext(value);
             let escaped = value
                 .replace('\\', "\\\\")
@@ -129,6 +317,9 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         Expression::NullLiteral { .. } => "null".to_string(),
 
         Expression::Variable { scope, name, path, loc } => {
+            let xml_chain = xml_chain || path.iter().any(|part| {
+                matches!(part, PathSegment::Field(field) if xml_member_helper(field).is_some())
+            });
             if scope.is_none() && name.eq_ignore_ascii_case("cfcatch") {
                 let mut php = "$cfcatch".to_string();
                 if path.is_empty() {
@@ -155,13 +346,13 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                         match seg {
                             PathSegment::Field(f) => {
                                 if si == 0 {
-                                    php = format!("$this->{}", f.to_lowercase());
+                                    php = format!("$this->{}", emit_ctx::current_component_property(f));
                                 } else {
-                                    php = emit_property_get(&php, f);
+                                    php = emit_property_get(&php, f, xml_chain);
                                 }
                             }
                             PathSegment::Index(i) => {
-                                php = emit_index_get(&php, i, file, diag);
+                                php = emit_chain_index(&php, i, xml_chain, file, diag);
                             }
                         }
                     }
@@ -174,10 +365,10 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                         for seg in &path[1..] {
                             match seg {
                                 PathSegment::Field(ff) => {
-                                    php = emit_property_get(&php, ff);
+                                    php = emit_property_get(&php, ff, xml_chain);
                                 }
                                 PathSegment::Index(i) => {
-                                    php = emit_index_get(&php, i, file, diag);
+                                    php = emit_chain_index(&php, i, xml_chain, file, diag);
                                 }
                             }
                         }
@@ -198,28 +389,22 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                         }
                     }
                 }
-                if path.is_empty() {
-                    return "$arguments".to_string();
-                }
-                let mut php = "$arguments".to_string();
+                let args_scope = emit_ctx::arguments_scope_php();
+                let mut php = args_scope.clone();
                 for seg in path {
                     match seg {
                         PathSegment::Field(f) => {
-                            if php == "$arguments" {
+                            if php == args_scope {
                                 if let Some(sp) = emit_ctx::formal_spelling(f) {
                                     php = format!("${}", sp);
                                     continue;
                                 }
                             }
-                            php.push_str(&format!("['{}']", emit_ctx::php_ident(f)));
+                            php = emit_property_get(&php, f, xml_chain && php != args_scope);
                         }
-                        PathSegment::Index(i) => {
-                            if let Some(zero) = fold_cf_list_index(i) {
-                                return format!("\\Cf\\arg_at($arguments, {})", zero + 1);
-                            }
-                            let idx = emit_expr(i, file, diag);
-                            return format!("\\Cf\\arg_at($arguments, {})", idx);
-                        }
+                        PathSegment::Index(i) if php == args_scope =>
+                            php = emit_argument_index(i, false, file, diag),
+                        PathSegment::Index(i) => php = emit_chain_index(&php, i, xml_chain, file, diag),
                     }
                 }
                 return php;
@@ -235,6 +420,14 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             }
             let scope_str = scope.as_deref().unwrap_or("");
             let mut php = scope_map::map_scope(scope_str, name, file, loc.start_line, loc.start_col, diag);
+            let key = name.to_ascii_lowercase();
+            if scope.is_none()
+                && !scope_map::is_scope_root(&key)
+                && !(emit_ctx::in_function()
+                    && (emit_ctx::formal_spelling(name).is_some() || emit_ctx::local_spelling(name).is_some()))
+            {
+                php = emit_ctx::query_variable(&key, php);
+            }
             // `q.col[row]` as Variable path Field+Index → query-aware columnAt.
             let mut i = 0;
             while i < path.len() {
@@ -259,37 +452,49 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                             continue;
                         }
                     }
-                    // doc.el.xmlAttributes.id → getAttribute('id')
-                    PathSegment::Field(f)
-                        if f.eq_ignore_ascii_case("xmlattributes")
-                            && i + 1 < path.len()
-                            && matches!(&path[i + 1], PathSegment::Field(_)) =>
-                    {
-                        if let PathSegment::Field(attr) = &path[i + 1] {
-                            let a = attr.replace('\\', "\\\\").replace('\'', "\\'");
-                            php = format!("\\Cf\\xml_attr({}, '{}')", php, a);
-                            i += 2;
-                            continue;
-                        }
-                    }
                     PathSegment::Field(f) => {
-                        php = emit_property_get(&php, f);
+                        php = emit_property_get(&php, f, xml_chain);
                     }
                     PathSegment::Index(idx) => {
-                        php = emit_index_get(&php, idx, file, diag);
+                        php = emit_chain_index(&php, idx, xml_chain, file, diag);
                     }
                 }
                 i += 1;
+            }
+            if scope_str.eq_ignore_ascii_case("cookie") && path.is_empty() {
+                return format!("({} ?? '')", php);
             }
             php
         }
 
         Expression::BinaryOp { op, lhs, rhs, .. } => {
-            let l = emit_expr(lhs, file, diag);
-            let r = emit_expr(rhs, file, diag);
+            let emit_operand = match op {
+                BinaryOperator::Concat => emit_string,
+                BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor
+                | BinaryOperator::Eqv | BinaryOperator::Imp => emit_condition,
+                _ => emit_expr,
+            };
+            let l = emit_operand(lhs, file, diag);
+            let r = emit_operand(rhs, file, diag);
+            if is_numeric_literal_or_builtin(lhs) && is_numeric_literal_or_builtin(rhs) {
+                let relation = match op {
+                    BinaryOperator::Eq | BinaryOperator::Is => Some("=="),
+                    BinaryOperator::Neq | BinaryOperator::IsNot => Some("!="),
+                    BinaryOperator::Lt => Some("<"),
+                    BinaryOperator::Lte => Some("<="),
+                    BinaryOperator::Gt => Some(">"),
+                    BinaryOperator::Gte => Some(">="),
+                    _ => None,
+                };
+                if let Some(relation) = relation {
+                    return format!("({} {} {})", l, relation, r);
+                }
+            }
             match op {
-                BinaryOperator::Add => format!("({} + {})", l, r),
-                BinaryOperator::Sub => format!("({} - {})", l, r),
+                // CF coerces DateTime in arithmetic to a numeric; PHP cannot
+                // do `new DateTime() + 0`. Route through cf_add/cf_sub.
+                BinaryOperator::Add => format!("\\Cf\\cf_add({}, {})", l, r),
+                BinaryOperator::Sub => format!("\\Cf\\cf_sub({}, {})", l, r),
                 BinaryOperator::Mul => format!("({} * {})", l, r),
                 BinaryOperator::Div => format!(
                     "(function($a,$b){{ if ((float)$b == 0.0) throw new \\Cf\\ExpressionException('Division by zero'); return $a / $b; }})({}, {})",
@@ -299,12 +504,17 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 BinaryOperator::Mod => format!("({} % {})", l, r),
                 BinaryOperator::Pow => format!("({} ** {})", l, r),
                 BinaryOperator::Concat => format!("({} . {})", l, r),
-                BinaryOperator::Eq | BinaryOperator::Is => format!("({} == {})", l, r),
-                BinaryOperator::Neq | BinaryOperator::IsNot => format!("({} != {})", l, r),
-                BinaryOperator::Lt => format!("({} < {})", l, r),
-                BinaryOperator::Lte => format!("({} <= {})", l, r),
-                BinaryOperator::Gt => format!("({} > {})", l, r),
-                BinaryOperator::Gte => format!("({} >= {})", l, r),
+                BinaryOperator::Eq | BinaryOperator::Is => format!("\\Cf\\Value::equals({}, {})", l, r),
+                BinaryOperator::Neq | BinaryOperator::IsNot => format!("!\\Cf\\Value::equals({}, {})", l, r),
+                BinaryOperator::Lt | BinaryOperator::Lte | BinaryOperator::Gt | BinaryOperator::Gte => {
+                    let relation = match op {
+                        BinaryOperator::Lt => "<",
+                        BinaryOperator::Lte => "<=",
+                        BinaryOperator::Gt => ">",
+                        _ => ">=",
+                    };
+                    format!("(\\Cf\\Value::compare({}, {}) {} 0)", l, r, relation)
+                }
                 BinaryOperator::And => format!("({} && {})", l, r),
                 BinaryOperator::Or => format!("({} || {})", l, r),
                 BinaryOperator::Xor => format!("({} xor {})", l, r),
@@ -313,9 +523,9 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 BinaryOperator::Elvis => format!("({} ?? {})", l, r),
                 BinaryOperator::Identical => format!("({} === {})", l, r),
                 BinaryOperator::NotIdentical => format!("({} !== {})", l, r),
-                BinaryOperator::Contains => format!("str_contains((string)({}), (string)({}))", l, r),
+                BinaryOperator::Contains => format!("\\Cf\\Value::contains({}, {})", l, r),
                 BinaryOperator::NotContains => {
-                    format!("!str_contains((string)({}), (string)({}))", l, r)
+                    format!("!\\Cf\\Value::contains({}, {})", l, r)
                 }
             }
         }
@@ -323,7 +533,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         Expression::UnaryOp { op, expr, .. } => match op {
             UnaryOperator::Neg => format!("(-{})", emit_expr(expr, file, diag)),
             UnaryOperator::Pos => format!("(+{})", emit_expr(expr, file, diag)),
-            UnaryOperator::Not => format!("(!{})", emit_expr(expr, file, diag)),
+            UnaryOperator::Not => format!("(!{})", emit_condition(expr, file, diag)),
             UnaryOperator::PreIncrement => {
                 format!("(++{})", emit_lvalue(expr.as_ref(), file, diag))
             }
@@ -339,8 +549,83 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         },
 
         Expression::FunctionCall { name, args, loc } => {
+            if !emit_ctx::in_class() {
+                if let Some(function) = super::page_functions::lookup(name) {
+                    if let Some(local) = emit_ctx::formal_spelling(name).or_else(|| emit_ctx::local_spelling(name)) {
+                        let fallback = function.callable();
+                        let arguments = emit_apply_args_bag(args, file, diag);
+                        return format!("\\Cf\\apply(is_callable(${local}) ? ${local} : {fallback}, {arguments})");
+                    }
+                    if let Some(direct) = function.direct_call(args, file, diag) {
+                        return direct;
+                    }
+                    let callable = function.callable();
+                    let arguments = emit_apply_args_bag(args, file, diag);
+                    return format!("\\Cf\\apply({callable}, {arguments})");
+                }
+            }
             // valueList(q.col[, delim]) / quotedValueList(q.col) — rewrite column ref.
             let upper_name = name.to_uppercase();
+            if matches!(upper_name.as_str(), "LEN" | "LENGTH" | "ARRAYLEN" | "ARRAYLENGTH" | "GETDIRECTORYFROMPATH")
+                && is_unshadowed_builtin(name)
+            {
+                if let [Argument::Positional(value)] = args.as_slice() {
+                    if matches!(upper_name.as_str(), "LEN" | "LENGTH" | "ARRAYLEN" | "ARRAYLENGTH") {
+                        let string_length = matches!(upper_name.as_str(), "LEN" | "LENGTH");
+                        if let Some(length) = emit_static_length(value, string_length, file, diag) {
+                            return length;
+                        }
+                    }
+                    if upper_name == "GETDIRECTORYFROMPATH" {
+                        if let Some(path) = string_literal_value(value) {
+                            let path = rewrite_cf_template_ext(path);
+                            return path.rfind(['/', '\\']).map_or_else(
+                                || "\\DIRECTORY_SEPARATOR".to_string(),
+                                |separator| php_field_literal(&path[..=separator]),
+                            );
+                        }
+                    }
+                }
+            }
+            if matches!(upper_name.as_str(), "STRUCTKEYEXISTS" | "STRUCTHASKEY")
+                && !emit_ctx::in_class() && !emit_ctx::in_function() && emit_ctx::lookup_udf(name).is_none()
+            {
+                if let [
+                    Argument::Positional(Expression::Variable { scope: None, name, path, .. }),
+                    Argument::Positional(key),
+                ] = args.as_slice() {
+                    if path.is_empty() && name.eq_ignore_ascii_case("variables") {
+                        let key = match key {
+                            Expression::StringLiteral { value, .. } => php_field_literal(&value.to_lowercase()),
+                            _ => format!("strtolower((string) ({}))", emit_expr(key, file, diag)),
+                        };
+                        return format!("array_key_exists({key}, get_defined_vars())");
+                    }
+                }
+            }
+            if upper_name == "HASH" && emit_ctx::lookup_udf(name).is_none()
+                && emit_ctx::current_component_method(name).is_none()
+            {
+                if let [Argument::Positional(value)] = args.as_slice() {
+                    if is_native_string(value) {
+                        return format!("md5({})", emit_expr(value, file, diag));
+                    }
+                }
+            }
+            if upper_name == "ISDEFINED" && emit_ctx::in_class() && emit_ctx::lookup_udf(name).is_none() {
+                if let [Argument::Positional(Expression::StringLiteral { value, .. })] = args.as_slice() {
+                    if let Some((scope, path)) = value.split_once('.') {
+                        let component_scope = scope.eq_ignore_ascii_case("variables") || scope.eq_ignore_ascii_case("this");
+                        if component_scope && path.split('.').all(|segment| {
+                            !segment.is_empty() && segment.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        }) {
+                            if let Some(target @ Expression::Variable { .. }) = crate::parser::parse_expression_str(value, file) {
+                                return format!("isset({})", emit_lvalue(&target, file, diag));
+                            }
+                        }
+                    }
+                }
+            }
 
             // Inlined includes keep the include's loc.file — emit that path under PHUSION_APP
             // so Masa `left(getDirectoryFromPath(…), len-13)` still strips `/core/appcfc/`.
@@ -353,15 +638,14 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             }
 
             // Evaluate / DE: fold string-literal CF expressions → readable PHP.
-            if upper_name == "EVALUATE" {
+            if upper_name == "EVALUATE" && emit_ctx::lookup_udf(name).is_none() {
                 return emit_evaluate_call(args, file, diag);
             }
-            if upper_name == "DE" {
+            if upper_name == "DE" && emit_ctx::lookup_udf(name).is_none() {
                 return emit_de_call(args, file, diag);
             }
-            // IIF(c, DE("a"), DE("b")) → ternary with folded bodies
-            if upper_name == "IIF" {
-                if let Some(folded) = try_fold_iif_de(args, file, diag) {
+            if upper_name == "IIF" && emit_ctx::lookup_udf(name).is_none() {
+                if let Some(folded) = try_fold_iif(args, file, diag) {
                     return folded;
                 }
             }
@@ -400,7 +684,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 }
             }
 
-            // CF argumentCollection → lowercase keys then PHP 8 named unpacking.
+            // CF argumentCollection uses PHP named unpacking with normalized keys.
             let only_collection = args.len() == 1
                 && matches!(
                     &args[0],
@@ -461,12 +745,21 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                 );
                 format!("/* UNMAPPED: {}({}) */", name, php_args.join(", "))
             } else if emit_ctx::in_class() {
-                // Canonical lowercase method name (matches FunctionDecl emit).
-                let m = emit_ctx::php_ident(name);
-                if php_args.is_empty() {
-                    format!("$this->{}()", m)
+                let m = emit_ctx::current_component_method(name).unwrap_or_else(|| emit_ctx::php_ident(name));
+                let call_args = emit_native_call_args(args, file, diag);
+                // CF `var tempFunc = this["setX"]; tempFunc(args)` — local callable, not $this->tempfunc().
+                if emit_ctx::is_local(&m)
+                    || emit_ctx::is_formal(&m)
+                    || emit_ctx::local_spelling(name).is_some()
+                {
+                    let sp = emit_ctx::formal_spelling(name)
+                        .or_else(|| emit_ctx::local_spelling(name))
+                        .unwrap_or(m);
+                    format!("${}({})", sp, call_args)
+                } else if emit_ctx::in_static_method() {
+                    format!("self::{}({})", m, call_args)
                 } else {
-                    format!("$this->{}({})", m, php_args.join(", "))
+                    format!("$this->{}({})", m, call_args)
                 }
             } else {
                 // Closure / dynamic callable variable, else a bare function name.
@@ -479,48 +772,109 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             }
         }
 
-        Expression::MethodCall { object, method, args, .. } => {
-            let obj = emit_expr(object, file, diag);
-            // Named CF args → positional values in call order (readable PHP, matches Masa style).
-            let php_args: Vec<String> = args
-                .iter()
-                .map(|a| match a {
-                    Argument::Positional(e) => emit_expr(e, file, diag),
-                    Argument::Named { name: n, value: v } if n.eq_ignore_ascii_case("argumentcollection") => {
-                        format!("...\\Cf\\arg_collection({})", emit_expr(v, file, diag))
+        Expression::MethodCall { object, method, args, null_safe, .. } => {
+            let method_key = emit_ctx::php_ident(method);
+            if !null_safe && args.is_empty() {
+                if let Some(native) = native_page_request_member(object, &method_key) {
+                    return native.to_string();
+                }
+                if matches!(method_key.as_str(), "len" | "length") {
+                    if let Some(length) = emit_static_length(object, true, file, diag) {
+                        return length;
                     }
-                    Argument::Named { value: v, .. } => emit_expr(v, file, diag),
-                })
-                .collect();
+                    if is_native_string(object) {
+                        return format!("\\Cf\\len({})", emit_expr(object, file, diag));
+                    }
+                }
+            }
+            let resolved = exact_component_receiver(object, file)
+                .and_then(|class| emit_ctx::linked_instance_method(&class, method));
+            let linked_method = match object.as_ref() {
+                Expression::Variable { scope: None, name, path, .. }
+                    if path.is_empty() && name.eq_ignore_ascii_case("this") => emit_ctx::current_component_method(method),
+                Expression::New { class_name, dynamic_name: None, .. } => {
+                    let class = emit_ctx::app_type_fqcn(class_name, file);
+                    emit_ctx::component_method(&class, method)
+                }
+                _ => None,
+            };
+            let obj = emit_expr(object, file, diag);
+            let obj = if obj.starts_with("new ") { format!("({})", obj) } else { obj };
+            if !null_safe && method_key == "split" && is_native_string(object)
+                && matches!(args.as_slice(), [Argument::Positional(_)] | [Argument::Positional(_), Argument::Positional(_)])
+            {
+                return format!("\\Cf\\java_string_split({obj}, {})", emit_native_call_args(args, file, diag));
+            }
+            // Lucee evaluates argument expressions even on a null receiver.
+            if let Some(resolved) = resolved.filter(|_| !*null_safe || args.is_empty()) {
+                if let Some(arguments) = resolved.signature.bind(args, file, diag) {
+                    let operator = if *null_safe { "?->" } else { "->" };
+                    return format!("{obj}{operator}{}({arguments})", resolved.name);
+                }
+                // A computed collection or an unproven coercion still requires CF binding.
+                let bag = emit_apply_args_bag(args, file, diag);
+                let dispatch = if *null_safe { "callSafely" } else { "callWithArgs" };
+                return format!("\\Cf\\Member::{dispatch}({obj}, '{}', {bag})", resolved.name);
+            }
+            if !null_safe && args.is_empty() {
+                let native = match object.as_ref() {
+                    Expression::StringLiteral { .. } | Expression::Interpolated { .. } => {
+                        match method_key.as_str() {
+                            "trim" => Some("trim"),
+                            "ltrim" => Some("ltrim"),
+                            "rtrim" => Some("rtrim"),
+                            "lcase" => Some("strtolower"),
+                            "ucase" => Some("strtoupper"),
+                            _ => None,
+                        }
+                    }
+                    Expression::ArrayLiteral { .. } | Expression::StructLiteral { .. }
+                        if matches!(method_key.as_str(), "len" | "count") => Some("count"),
+                    _ => None,
+                };
+                if let Some(native) = native {
+                    return format!("{}({})", native, obj);
+                }
+            }
+            let native_receiver = method_call_is_object_receiver(object, &method_key);
             // `super.method(args)` inside a CFC → PHP `parent::method(args)`.
             if let Expression::Variable { scope: None, name, path, .. } = object.as_ref() {
                 if path.is_empty() && name.eq_ignore_ascii_case("super") && emit_ctx::in_class() {
                     return format!(
                         "parent::{}({})",
-                        emit_ctx::php_ident(method),
-                        php_args.join(", ")
+                        emit_ctx::parent_component_method(method)
+                            .unwrap_or_else(|| emit_ctx::php_declared_ident(method)),
+                        emit_native_call_args(args, file, diag)
                     );
                 }
             }
             // CFC/PHP objects → `$obj->method()`. String/array member fns still need Member::call.
-            if method_call_is_object_receiver(object) {
-                let m = emit_ctx::php_ident(method);
-                if php_args.is_empty() {
-                    format!("{}->{}()", obj, m)
+            if *null_safe && !args.is_empty() && obj != "$this" {
+                let bag = emit_apply_args_bag(args, file, diag);
+                let method = method.replace('\\', "\\\\").replace('\'', "\\'");
+                return format!("\\Cf\\Member::callSafely({} ?? null, '{}', {})", obj, method, bag);
+            }
+            if native_receiver {
+                let (receiver, operator) = if *null_safe {
+                    (format!("({} ?? null)", obj), "?->")
                 } else {
-                    format!("{}->{}({})", obj, m, php_args.join(", "))
-                }
+                    (obj, "->")
+                };
+                let method = linked_method.unwrap_or_else(|| emit_ctx::php_declared_ident(method));
+                let args = emit_native_call_args(args, file, diag);
+                format!("{receiver}{operator}{method}({args})")
             } else {
                 let method_lit = method.replace('\\', "\\\\").replace('\'', "\\'");
-                if php_args.is_empty() {
-                    format!("\\Cf\\Member::call({}, '{}')", obj, method_lit)
+                if *null_safe {
+                    format!("\\Cf\\Member::callSafely({} ?? null, '{}', [])", obj, method_lit)
+                } else if args.iter().any(|arg| matches!(arg, Argument::Named { .. })) {
+                    let args = emit_apply_args_bag(args, file, diag);
+                    format!("\\Cf\\Member::callWithArgs({obj}, '{method_lit}', {args})")
                 } else {
-                    format!(
-                        "\\Cf\\Member::call({}, '{}', {})",
-                        obj,
-                        method_lit,
-                        php_args.join(", ")
-                    )
+                    let args = if args.is_empty() { String::new() } else {
+                        format!(", {}", emit_native_call_args(args, file, diag))
+                    };
+                    format!("\\Cf\\Member::call({}, '{}'{})", obj, method_lit, args)
                 }
             }
         }
@@ -531,47 +885,42 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             format!("\\Cf\\apply(({}), {})", c, bag)
         }
 
-        Expression::FieldAccess { object, field, .. } => {
-            // el.xmlAttributes.id → getAttribute('id')
-            if let Expression::FieldAccess {
-                object: inner,
-                field: mid,
-                ..
-            } = object.as_ref()
-            {
-                if mid.eq_ignore_ascii_case("xmlattributes") {
-                    let el = emit_expr(inner, file, diag);
-                    let a = field.replace('\\', "\\\\").replace('\'', "\\'");
-                    return format!("\\Cf\\xml_attr({}, '{}')", el, a);
+        Expression::FieldAccess { object, field, null_safe, .. } => {
+            let xml_chain = xml_chain || xml_member_helper(field).is_some();
+            if let Expression::New { class_name, dynamic_name: None, args, .. } = object.as_ref() {
+                let class = emit_ctx::app_type_fqcn(class_name, file);
+                if !args.is_empty() || emit_ctx::can_construct_without_init(&class) {
+                    if let Some(property) = emit_ctx::component_property(&class, field) {
+                        let receiver = emit_expr(object, file, diag);
+                        return format!("({receiver})->{property}");
+                    }
                 }
             }
-            let obj = emit_expr(object, file, diag);
-            emit_property_get(&obj, field)
+            if !null_safe && is_xml_constructor(object) {
+                let receiver = emit_expr(object, file, diag);
+                if let Some(helper) = xml_member_helper(field) {
+                    return format!("\\Cf\\{helper}({receiver})");
+                }
+                return format!("\\Cf\\xml_child({receiver}, {})", php_field_literal(field));
+            }
+            let obj = emit_access_expr(object, xml_chain, file, diag);
+            if *null_safe {
+                let tmp = emit_ctx::next_loop_tmp("$__cf_receiver");
+                format!("(({} = ({} ?? null)) === null ? null : {})",
+                    tmp, obj, emit_property_get(&tmp, field, xml_chain))
+            } else {
+                emit_property_get(&obj, field, xml_chain)
+            }
         }
 
         Expression::Subscript { base, index, .. } => {
             // `arguments[n]` / `arguments[name]` → arg_at (1-based or named bag).
-            if let Expression::Variable {
-                scope,
-                name,
-                path,
-                ..
-            } = base.as_ref()
-            {
-                if path.is_empty()
-                    && scope.is_none()
-                    && name.eq_ignore_ascii_case("arguments")
-                {
-                    if let Some(zero) = fold_cf_list_index(index) {
-                        return format!("\\Cf\\arg_at($arguments, {})", zero + 1);
-                    }
-                    let idx = emit_expr(index, file, diag);
-                    return format!("\\Cf\\arg_at($arguments, {})", idx);
-                }
+            if is_bare_arguments(base) {
+                return emit_argument_index(index, false, file, diag);
             }
             // `q.col[row]` — FieldAccess then subscript (query column cell).
-            if let Expression::FieldAccess { object, field, .. } = base.as_ref() {
-                let obj = emit_expr(object, file, diag);
+            if let Expression::FieldAccess { object, field, null_safe: false, .. } = base.as_ref() {
+                let obj = emit_access_expr(object, xml_chain || xml_member_helper(field).is_some(), file, diag);
                 let idx = if let Some(zero) = fold_cf_list_index(index) {
                     (zero + 1).to_string()
                 } else {
@@ -604,13 +953,14 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                             diag,
                         )
                     } else {
-                        emit_expr(
+                        emit_access_expr(
                             &Expression::Variable {
                                 scope: scope.clone(),
                                 name: name.clone(),
                                 path: path[..path.len() - 1].to_vec(),
                                 loc: vloc.clone(),
                             },
+                            xml_chain || xml_member_helper(f).is_some(),
                             file,
                             diag,
                         )
@@ -628,14 +978,23 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                     );
                 }
             }
-            let b = emit_expr(base, file, diag);
-            emit_index_get(&b, index, file, diag)
+            if let Expression::ArrayLiteral { elements, .. } = base.as_ref() {
+                if let Some(index) = fold_cf_list_index(index).filter(|i| *i < elements.len() as i64) {
+                    let array = emit_array_values(elements, file, diag);
+                    return format!("{array}[{index}]");
+                }
+            }
+            let b = emit_access_expr(base, xml_chain, file, diag);
+            emit_chain_index(&b, index, xml_chain, file, diag)
         }
 
         Expression::ArrayLiteral { elements, .. } => {
             // ArrayObject keeps CF reference semantics without PHP by-ref params.
-            let items: Vec<String> = elements.iter().map(|e| emit_expr(e, file, diag)).collect();
-            format!("new \\ArrayObject([{}])", items.join(", "))
+            if elements.is_empty() {
+                "new \\ArrayObject()".to_string()
+            } else {
+                format!("new \\ArrayObject({})", emit_array_values(elements, file, diag))
+            }
         }
 
         Expression::StructLiteral { entries, .. } => {
@@ -668,7 +1027,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
         }
 
         Expression::Ternary { cond, then_expr, else_expr, .. } => {
-            let c = emit_expr(cond, file, diag);
+            let c = emit_condition(cond, file, diag);
             let t = emit_expr(then_expr, file, diag);
             let e = emit_expr(else_expr, file, diag);
             format!("({} ? {} : {})", c, t, e)
@@ -689,8 +1048,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
                             .replace('$', "\\$");
                         format!("\"{}\"", escaped)
                     }
-                    // PHP concat coerces — no `(string)` noise.
-                    InterpolatedPart::Expr(e) => emit_expr(e, file, diag),
+                    InterpolatedPart::Expr(e) => emit_string(e, file, diag),
                 })
                 .collect();
             if segments.len() == 1 {
@@ -700,17 +1058,18 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             }
         }
 
-        Expression::New { class_name, args, .. } => {
-            let php_args: Vec<String> = args
-                .iter()
-                .map(|a| match a {
-                    Argument::Positional(e) => emit_expr(e, file, diag),
-                    Argument::Named { name: n, value: v } => {
-                        format!("{}: {}", n, emit_expr(v, file, diag))
-                    }
-                })
-                .collect();
-            let joined = php_args.join(", ");
+        Expression::New { class_name, dynamic_name, args, .. } => {
+            if let Some(name) = dynamic_name {
+                let class = emit_expr(name, file, diag);
+                return emit_dynamic_new(&class, args, file, diag);
+            }
+            let joined = emit_native_call_args(args, file, diag);
+            if class_name.eq_ignore_ascii_case("query")
+                && !emit_ctx::is_indexed_component(&emit_ctx::app_type_fqcn(class_name, file))
+                && !Path::new(file).with_file_name("Query.cfc").is_file()
+            {
+                return format!("new \\Cf\\QueryCommand({})", joined);
+            }
             // Static dotted/bare names → idiomatic `new \App\…` (autoload loads the CFC).
             // Dynamic names still go through create_object.
             let is_static_name = !class_name.is_empty()
@@ -720,8 +1079,9 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             if is_static_name {
                 let fqcn = crate::codegen::emit_ctx::app_type_fqcn(class_name, file);
                 emit_ctx::cf_use("app");
-                if joined.is_empty() {
-                    format!("new {}()", fqcn)
+                if joined.is_empty() && !emit_ctx::can_construct_without_init(&fqcn) {
+                    emit_ctx::cf_use("date");
+                    format!("\\Cf\\initialize_component(new {}())", fqcn)
                 } else {
                     format!("new {}({})", fqcn, joined)
                 }
@@ -747,7 +1107,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             functions,
             static_body,
             ..
-        } => emit_inline_component(
+        } => emit_ctx::without_current_component(|| emit_inline_component(
             extends.as_deref(),
             implements,
             properties,
@@ -756,7 +1116,7 @@ pub fn emit_expr(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) 
             static_body,
             file,
             diag,
-        ),
+        )),
 
         Expression::Closure { args, body, .. } => emit_closure(args, body, file, diag),
     }
@@ -915,29 +1275,17 @@ pub fn emit_lvalue_expr(
 fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) -> String {
     match expr {
         Expression::Subscript { base, index, .. } => {
-            if let Expression::Variable {
-                scope,
-                name,
-                path,
-                ..
-            } = base.as_ref()
-            {
-                if path.is_empty()
-                    && scope.is_none()
-                    && name.eq_ignore_ascii_case("arguments")
-                {
-                    if let Some(zero) = fold_cf_list_index(index) {
-                        return format!("$arguments[{}]", zero + 1);
-                    }
-                    let idx = emit_expr(index, file, diag);
-                    return format!("$arguments[{}]", idx);
-                }
+            if is_bare_arguments(base) {
+                return emit_argument_index(index, true, file, diag);
             }
-            let b = emit_expr(base, file, diag);
+            let b = emit_lvalue(base, file, diag);
             emit_index_lvalue(&b, index, file, diag)
         }
         Expression::FieldAccess { object, field, .. } => {
-            let obj = emit_expr(object, file, diag);
+            let obj = emit_lvalue(object, file, diag);
+            if obj == "$this" {
+                return format!("$this->{}", emit_ctx::current_component_property(field));
+            }
             let key = emit_ctx::php_struct_key(field);
             format!(
                 "{}['{}']",
@@ -954,13 +1302,13 @@ fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) ->
             // Must not use \\Cf\\Access::property()/\\Cf\\Access::get() — those are rvalues only.
             let scope_str = scope.as_deref().unwrap_or("");
             let mut php =
-                scope_map::map_scope(scope_str, name, file, loc.start_line, loc.start_col, diag);
+                scope_map::map_scope_lvalue(scope_str, name, file, loc.start_line, loc.start_col, diag);
             // Bare `variables.x…` lvalues → `$x…` / `$this->x` (no variables bag).
             if scope.is_none() && name.eq_ignore_ascii_case("variables") && !path.is_empty() {
                 if emit_ctx::in_class() {
                     // First field is the property; deeper path uses ArrayAccess spelling.
                     if let PathSegment::Field(f) = &path[0] {
-                        php = format!("$this->{}", emit_ctx::php_ident(f));
+                        php = format!("$this->{}", emit_ctx::current_component_property(f));
                         for seg in &path[1..] {
                             match seg {
                                 PathSegment::Field(ff) => {
@@ -996,11 +1344,15 @@ fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) ->
                     return php;
                 }
             } else if scope.is_none() && name.eq_ignore_ascii_case("arguments") {
-                php = "$arguments".to_string();
+                php = emit_ctx::arguments_scope_php();
             }
             let args_root = scope.is_none() && name.eq_ignore_ascii_case("arguments");
+            let args_scope = if args_root { emit_ctx::arguments_scope_php() } else { String::new() };
             for seg in path {
                 match seg {
+                    PathSegment::Field(f) if args_root && php == args_scope
+                        && emit_ctx::is_formal(f) =>
+                        php = format!("${}", emit_ctx::formal_spelling(f).unwrap()),
                     PathSegment::Field(f) => {
                         let key = emit_ctx::php_struct_key(f);
                         php.push_str(&format!(
@@ -1008,45 +1360,94 @@ fn emit_lvalue(expr: &Expression, file: &str, diag: &mut DiagnosticCollector) ->
                             key.replace('\\', "\\\\").replace('\'', "\\'")
                         ));
                     }
-                    PathSegment::Index(i) => {
-                        if args_root {
-                            // L-value into arguments[n]: resolve name at runtime via ordered bag.
-                            if let Some(zero) = fold_cf_list_index(i) {
-                                php = format!(
-                                    "$arguments[\\Cf\\arg_name_at($arguments, {})]",
-                                    zero + 1
-                                );
-                            } else {
-                                let idx = emit_expr(i, file, diag);
-                                php = format!("$arguments[\\Cf\\arg_name_at($arguments, {})]", idx);
-                            }
-                        } else {
-                            php = emit_index_lvalue(&php, i, file, diag);
-                        }
-                    }
+                    PathSegment::Index(i) if args_root && php == args_scope =>
+                        php = emit_argument_index(i, true, file, diag),
+                    PathSegment::Index(i) => php = emit_index_lvalue(&php, i, file, diag),
                 }
             }
             php
         }
+        Expression::Variable { scope, name, loc, .. } => scope_map::map_scope_lvalue(
+            scope.as_deref().unwrap_or(""), name, file, loc.start_line, loc.start_col, diag,
+        ),
         other => emit_expr(other, file, diag),
     }
 }
 
-/// Property read: CF XML members → PHP DOM equivalents; else `$obj['field']` /
-/// `$this->field` with transpile-time lowercase keys (no runtime case-fold).
-fn emit_property_get(object: &str, field: &str) -> String {
-    let key = emit_ctx::php_struct_key(field);
-    let esc = key.replace('\\', "\\\\").replace('\'', "\\'");
-    match key.as_str() {
-        "xmlroot" => format!("\\Cf\\xml_root({})", object),
-        "xmlname" => format!("\\Cf\\xml_name({})", object),
-        "xmltext" => format!("\\Cf\\xml_text({})", object),
-        "xmlvalue" => format!("\\Cf\\xml_value({})", object),
-        "xmlattributes" => format!("\\Cf\\xml_attributes({})", object),
-        "xmlchildren" => format!("\\Cf\\xml_children({})", object),
-        _ if object == "$this" => format!("$this->{}", emit_ctx::php_ident(field)),
-        _ => format!("{}['{}']", object, esc),
+fn is_xml_constructor(expr: &Expression) -> bool {
+    if let Expression::FunctionCall { name, .. } = expr {
+        return matches!(name.to_ascii_lowercase().as_str(), "xmlparse" | "xmlnew")
+            && emit_ctx::lookup_udf(name).is_none()
+            && super::page_functions::lookup(name).is_none()
+            && emit_ctx::current_component_method(name).is_none();
     }
+    false
+}
+
+fn xml_member_helper(field: &str) -> Option<&'static str> {
+    Some(match field.to_ascii_lowercase().as_str() {
+        "xmlroot" => "xml_root",
+        "xmlname" => "xml_name",
+        "xmltext" => "xml_text",
+        "xmlvalue" => "xml_value",
+        "xmlattributes" => "xml_attributes",
+        "xmlchildren" => "xml_children",
+        _ => return None,
+    })
+}
+
+fn php_field_literal(field: &str) -> String {
+    format!("'{}'", field.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn emit_chain_index(
+    receiver: &str,
+    index: &Expression,
+    xml_chain: bool,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    if xml_chain {
+        format!("\\Cf\\Access::get({receiver}, {})", emit_expr(index, file, diag))
+    } else {
+        emit_index_get(receiver, index, file, diag)
+    }
+}
+
+fn emit_property_get(object: &str, field: &str, xml_chain: bool) -> String {
+    if object == "$this" && field != "$" {
+        format!("$this->{}", emit_ctx::current_component_property(field))
+    } else if xml_chain {
+        format!("\\Cf\\Access::property({object}, {})", php_field_literal(field))
+    } else {
+        format!("{object}[{}]", php_field_literal(&emit_ctx::php_struct_key(field)))
+    }
+}
+
+/// Direct PHP calls can carry positional arguments followed by named arguments.
+fn emit_native_call_args(args: &[Argument], file: &str, diag: &mut DiagnosticCollector) -> String {
+    if let [Argument::Named { name, value }] = args {
+        if name.eq_ignore_ascii_case("argumentcollection") {
+            return format!("...\\Cf\\arg_collection({})", emit_expr(value, file, diag));
+        }
+    }
+    let mut named = false;
+    let needs_unpack = args.iter().any(|arg| match arg {
+        Argument::Named { name, .. } => {
+            named = true;
+            name.eq_ignore_ascii_case("argumentcollection")
+        }
+        Argument::Positional(_) => named,
+    });
+    if needs_unpack {
+        return format!("...\\Cf\\arg_collection({})", emit_apply_args_bag(args, file, diag));
+    }
+    args.iter().map(|arg| match arg {
+        Argument::Positional(expr) => emit_expr(expr, file, diag),
+        Argument::Named { name, value } => {
+            format!("{}: {}", emit_ctx::php_ident(name), emit_expr(value, file, diag))
+        }
+    }).collect::<Vec<_>>().join(", ")
 }
 
 /// Build `[...]` for `\\Cf\\apply($fn, …)` — positional list or named assoc bag.
@@ -1093,26 +1494,54 @@ fn emit_closure(
     diag: &mut DiagnosticCollector,
 ) -> String {
     let param_names: Vec<String> = args.iter().map(|a| crate::codegen::emit_ctx::php_ident(&a.name)).collect();
-    let use_clause = closure_use_clause(body, &param_names);
+    let captures = closure_captures(body, &param_names);
+    let use_clause = format_closure_uses(&captures);
     let plan = crate::codegen::udf_emit::plan_udf(
         args, body, file, diag, /* relax_required */ false, /* in_class */ false,
     );
     let mut w = crate::codegen::php_writer::PhpWriter::new(file, false);
     w.indent();
-    crate::codegen::udf_emit::emit_prologue(&mut w, args, &plan, file, diag);
-    for s in body {
-        crate::codegen::tag_gen::emit_statement(s, &mut w, file, diag);
-    }
+    emit_ctx::with_formals(param_names, || {
+        for capture in &captures {
+            emit_ctx::note_local(capture);
+        }
+        crate::codegen::udf_emit::emit_prologue(&mut w, args, &plan, file, diag);
+        emit_ctx::with_computed_capture(plan.has_computed_capture, || {
+            emit_ctx::with_in_function(|| {
+                for s in body {
+                    crate::codegen::tag_gen::emit_statement(s, &mut w, file, diag);
+                }
+            });
+        });
+    });
     let (code, _) = w.finish();
     format!("function({}){} {{\n{} }}", plan.signature, use_clause, code)
 }
 
 /// `use (&$a, &$b)` clause for nested closures / nested FunctionDecls.
 pub fn closure_use_clause(body: &[Statement], param_names: &[String]) -> String {
+    format_closure_uses(&closure_captures(body, param_names))
+}
+
+fn closure_captures(body: &[Statement], param_names: &[String]) -> Vec<String> {
     let mut free = Vec::new();
-    collect_free_vars_stmts(body, param_names, &mut free);
+    collect_free_vars_stmts(body, param_names, &mut free, false);
+    if emit_ctx::in_class() {
+        free.retain(|name| emit_ctx::is_formal(name) || emit_ctx::local_spelling(name).is_some());
+    }
     free.sort();
     free.dedup();
+    free
+}
+
+/// A generated PHP callback for a tag still shares the containing CFML frame.
+pub(super) fn same_frame_captures(body: &[Statement]) -> Vec<String> {
+    let mut free = Vec::new();
+    collect_free_vars_stmts(body, &[], &mut free, true);
+    free
+}
+
+pub(super) fn format_closure_uses(free: &[String]) -> String {
     if free.is_empty() {
         String::new()
     } else {
@@ -1126,17 +1555,28 @@ pub fn closure_use_clause(body: &[Statement], param_names: &[String]) -> String 
     }
 }
 
-fn collect_free_vars_stmts(stmts: &[Statement], bound: &[String], out: &mut Vec<String>) {
+fn arguments_scope_capture() -> String {
+    emit_ctx::arguments_scope_php().trim_start_matches('$').to_string()
+}
+
+fn collect_free_vars_stmts(stmts: &[Statement], bound: &[String], out: &mut Vec<String>, same_frame: bool) {
     for s in stmts {
         match s {
             Statement::Set { target, value, .. } => {
-                collect_free_vars_expr(value, bound, out);
-                collect_free_vars_expr(target, bound, out);
+                collect_free_vars_expr(value, bound, out, same_frame);
+                collect_free_vars_expr(target, bound, out, same_frame);
             }
-            Statement::Expr { expr, .. } => collect_free_vars_expr(expr, bound, out),
+            Statement::Param { name_expr, default, min, max, .. } => {
+                for expr in [name_expr, default, min, max].into_iter().flatten() {
+                    collect_free_vars_expr(expr, bound, out, same_frame);
+                }
+            }
+            Statement::Expr { expr, .. } | Statement::Emit { expr, .. } => {
+                collect_free_vars_expr(expr, bound, out, same_frame);
+            }
             Statement::Return { value, .. } | Statement::Return_ { value, .. } => {
                 if let Some(v) = value {
-                    collect_free_vars_expr(v, bound, out);
+                    collect_free_vars_expr(v, bound, out, same_frame);
                 }
             }
             Statement::If {
@@ -1146,14 +1586,14 @@ fn collect_free_vars_stmts(stmts: &[Statement], bound: &[String], out: &mut Vec<
                 else_body,
                 ..
             } => {
-                collect_free_vars_expr(condition, bound, out);
-                collect_free_vars_stmts(consequent, bound, out);
+                collect_free_vars_expr(condition, bound, out, same_frame);
+                collect_free_vars_stmts(consequent, bound, out, same_frame);
                 for a in alternates {
-                    collect_free_vars_expr(&a.condition, bound, out);
-                    collect_free_vars_stmts(&a.body, bound, out);
+                    collect_free_vars_expr(&a.condition, bound, out, same_frame);
+                    collect_free_vars_stmts(&a.body, bound, out, same_frame);
                 }
                 if let Some(eb) = else_body {
-                    collect_free_vars_stmts(eb, bound, out);
+                    collect_free_vars_stmts(eb, bound, out, same_frame);
                 }
             }
             Statement::Switch {
@@ -1162,44 +1602,106 @@ fn collect_free_vars_stmts(stmts: &[Statement], bound: &[String], out: &mut Vec<
                 default,
                 ..
             } => {
-                collect_free_vars_expr(discriminant, bound, out);
+                collect_free_vars_expr(discriminant, bound, out, same_frame);
                 for c in cases {
-                    for val in &c.values {
-                        collect_free_vars_expr(val, bound, out);
+                    if let Some(delimiters) = &c.delimiters {
+                        collect_free_vars_expr(delimiters, bound, out, same_frame);
                     }
-                    collect_free_vars_stmts(&c.body, bound, out);
+                    for val in &c.values {
+                        collect_free_vars_expr(val, bound, out, same_frame);
+                    }
+                    collect_free_vars_stmts(&c.body, bound, out, same_frame);
                 }
                 if let Some(body) = default {
-                    collect_free_vars_stmts(body, bound, out);
+                    collect_free_vars_stmts(body, bound, out, same_frame);
                 }
             }
-            Statement::Loop { body, .. } => collect_free_vars_stmts(body, bound, out),
+            Statement::Loop { body, .. } => collect_free_vars_stmts(body, bound, out, same_frame),
+            // `<cfscript>` inside `<cflock>` is lowered as a transparent Try (no catches).
+            Statement::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                collect_free_vars_stmts(body, bound, out, same_frame);
+                for c in catches {
+                    collect_free_vars_stmts(&c.body, bound, out, same_frame);
+                }
+                if let Some(fb) = finally {
+                    collect_free_vars_stmts(fb, bound, out, same_frame);
+                }
+            }
+            Statement::Lock { body, .. }
+            | Statement::Transaction { body, .. }
+            | Statement::StaticBlock { body, .. } => {
+                collect_free_vars_stmts(body, bound, out, same_frame);
+            }
+            Statement::SaveContent { body, .. }
+            | Statement::Silent { body, .. } => {
+                if let Statement::SaveContent { variable, .. } = s {
+                    collect_free_vars_expr(variable, bound, out, same_frame);
+                }
+                for node in body {
+                    collect_free_vars_template(node, bound, out, same_frame);
+                }
+            }
             _ => {}
         }
     }
 }
 
-fn collect_free_vars_expr(expr: &Expression, bound: &[String], out: &mut Vec<String>) {
+fn collect_free_vars_template(node: &TemplateNode, bound: &[String], out: &mut Vec<String>, same_frame: bool) {
+    match node {
+        TemplateNode::CfTag { stmt, .. } => collect_free_vars_stmts(std::slice::from_ref(stmt), bound, out, same_frame),
+        TemplateNode::ScriptBlock { stmts, .. } => collect_free_vars_stmts(stmts, bound, out, same_frame),
+        TemplateNode::HtmlLiteral { .. } => {}
+    }
+}
+
+fn collect_free_vars_expr(expr: &Expression, bound: &[String], out: &mut Vec<String>, same_frame: bool) {
     match expr {
-        Expression::Variable {
-            scope, name, path, ..
-        } if scope.is_none() => {
-            let n = name.to_lowercase();
-            // Root of `data.value` / `data[1]` must be captured even when path is non-empty.
-            if !bound.iter().any(|b| b == &n) && !out.iter().any(|b| b == &n) {
-                out.push(n);
+        Expression::Variable { scope, name, path, .. } => {
+            let local = match scope.as_deref() {
+                None if name.eq_ignore_ascii_case("arguments") => {
+                    same_frame.then(|| {
+                        let formal = match path.first() {
+                            Some(PathSegment::Field(field)) => emit_ctx::formal_spelling(field),
+                            Some(PathSegment::Index(index)) => argument_formal(index),
+                            None => None,
+                        };
+                        formal.unwrap_or_else(arguments_scope_capture)
+                    })
+                }
+                None => Some(emit_ctx::php_ident(name)),
+                Some(scope) if same_frame && scope.eq_ignore_ascii_case("arguments") => {
+                    Some(emit_ctx::formal_spelling(name).unwrap_or_else(arguments_scope_capture))
+                }
+                Some(scope) if same_frame && scope.eq_ignore_ascii_case("local") => {
+                    Some(emit_ctx::php_ident(name))
+                }
+                _ => None,
+            };
+            if let Some(local) = local {
+                let spelling = emit_ctx::formal_spelling(&local).unwrap_or_else(|| local.clone());
+                if !matches!(local.as_str(), "this" | "super")
+                    && !bound.iter().any(|b| b.eq_ignore_ascii_case(&local))
+                    && !out.contains(&spelling)
+                {
+                    out.push(spelling);
+                }
             }
             for seg in path {
                 if let PathSegment::Index(i) = seg {
-                    collect_free_vars_expr(i, bound, out);
+                    collect_free_vars_expr(i, bound, out, same_frame);
                 }
             }
         }
         Expression::BinaryOp { lhs, rhs, .. } => {
-            collect_free_vars_expr(lhs, bound, out);
-            collect_free_vars_expr(rhs, bound, out);
+            collect_free_vars_expr(lhs, bound, out, same_frame);
+            collect_free_vars_expr(rhs, bound, out, same_frame);
         }
-        Expression::UnaryOp { expr, .. } => collect_free_vars_expr(expr, bound, out),
+        Expression::UnaryOp { expr, .. } => collect_free_vars_expr(expr, bound, out, same_frame),
         Expression::FunctionCall { name, args, .. } => {
             // `callback(v)` inside a closure must capture `$callback` when it's a param.
             let n = name.to_lowercase();
@@ -1212,29 +1714,29 @@ fn collect_free_vars_expr(expr: &Expression, bound: &[String], out: &mut Vec<Str
             for a in args {
                 match a {
                     Argument::Positional(e) | Argument::Named { value: e, .. } => {
-                        collect_free_vars_expr(e, bound, out);
+                        collect_free_vars_expr(e, bound, out, same_frame);
                     }
                 }
             }
         }
         Expression::Subscript { base, index, .. } => {
-            collect_free_vars_expr(base, bound, out);
-            collect_free_vars_expr(index, bound, out);
+            collect_free_vars_expr(base, bound, out, same_frame);
+            collect_free_vars_expr(index, bound, out, same_frame);
         }
-        Expression::FieldAccess { object, .. } => collect_free_vars_expr(object, bound, out),
+        Expression::FieldAccess { object, .. } => collect_free_vars_expr(object, bound, out, same_frame),
         Expression::Ternary {
             cond,
             then_expr,
             else_expr,
             ..
         } => {
-            collect_free_vars_expr(cond, bound, out);
-            collect_free_vars_expr(then_expr, bound, out);
-            collect_free_vars_expr(else_expr, bound, out);
+            collect_free_vars_expr(cond, bound, out, same_frame);
+            collect_free_vars_expr(then_expr, bound, out, same_frame);
+            collect_free_vars_expr(else_expr, bound, out, same_frame);
         }
         Expression::ArrayLiteral { elements, .. } => {
             for e in elements {
-                collect_free_vars_expr(e, bound, out);
+                collect_free_vars_expr(e, bound, out, same_frame);
             }
         }
         Expression::Closure { args, body, .. } => {
@@ -1242,29 +1744,49 @@ fn collect_free_vars_expr(expr: &Expression, bound: &[String], out: &mut Vec<Str
             for a in args {
                 nested_bound.push(crate::codegen::emit_ctx::php_ident(&a.name));
             }
-            collect_free_vars_stmts(body, &nested_bound, out);
+            collect_free_vars_stmts(body, &nested_bound, out, false);
         }
         Expression::StructLiteral { entries, .. } => {
-            for (_, v) in entries {
-                collect_free_vars_expr(v, bound, out);
+            for (key, v) in entries {
+                collect_free_vars_expr(key, bound, out, same_frame);
+                collect_free_vars_expr(v, bound, out, same_frame);
+            }
+        }
+        Expression::Interpolated { parts, .. } => {
+            for part in parts {
+                if let InterpolatedPart::Expr(expr) = part {
+                    collect_free_vars_expr(expr, bound, out, same_frame);
+                }
+            }
+        }
+        Expression::New { dynamic_name, args, .. } => {
+            if let Some(name) = dynamic_name {
+                collect_free_vars_expr(name, bound, out, same_frame);
+            }
+            for argument in args {
+                match argument {
+                    Argument::Positional(expr) | Argument::Named { value: expr, .. } => {
+                        collect_free_vars_expr(expr, bound, out, same_frame);
+                    }
+                }
             }
         }
         Expression::MethodCall { object, args, .. } => {
-            collect_free_vars_expr(object, bound, out);
+            collect_free_vars_expr(object, bound, out, same_frame);
             for a in args {
                 match a {
                     Argument::Positional(e) | Argument::Named { value: e, .. } => {
-                        collect_free_vars_expr(e, bound, out);
+                        collect_free_vars_expr(e, bound, out, same_frame);
                     }
                 }
             }
         }
         Expression::Invoke { callee, args, .. } => {
-            collect_free_vars_expr(callee, bound, out);
+            collect_free_vars_expr(callee, bound, out, same_frame);
             for a in args {
                 match a {
                     Argument::Positional(e) | Argument::Named { value: e, .. } => {
-                        collect_free_vars_expr(e, bound, out);
+                        collect_free_vars_expr(e, bound, out, same_frame);
                     }
                 }
             }
@@ -1295,46 +1817,47 @@ fn string_literal_value(expr: &Expression) -> Option<&str> {
     }
 }
 
-/// At transpile time, rewrite `*.cfm` / `*.cfc` path strings to the converted `.php`
-/// path (uses folder-convert include map when a .cfm/.cfc stem clash produced `.page.php`).
-/// Also rewrites mid-string URL paths like `/index.cfm/site/foo` → `/index.php/site/foo`.
+/// Convert page URLs in expression strings while preserving CF component filenames.
 pub fn rewrite_cf_template_ext(value: &str) -> String {
-    let lower = value.to_lowercase();
-    if !lower.contains(".cfm") && !lower.contains(".cfc") {
+    if !value.to_ascii_lowercase().contains(".cfm") {
         return value.to_string();
     }
-    rewrite_cf_paths_in_text(value)
+    rewrite_cf_paths(value, false)
 }
 
 /// Rewrite every `.cfm`/`.cfc` path segment in markup or URL text (href, SES paths, etc.).
 pub fn rewrite_cf_paths_in_text(value: &str) -> String {
+    rewrite_cf_paths(value, true)
+}
+
+fn rewrite_cf_paths(value: &str, include_components: bool) -> String {
     let chars: Vec<char> = value.chars().collect();
     let mut out = String::with_capacity(value.len());
     let mut i = 0;
+    let mut copied = 0;
     while i < chars.len() {
         if chars[i] == '.' {
-            if let Some(ext_len) = cf_ext_len(&chars, i) {
+            if let Some(ext_len) = cf_ext_len(&chars, i, include_components) {
                 if cf_ext_boundary_ok(&chars, i, ext_len) {
-                    let stem_start = cf_path_stem_start(&chars, i);
+                    let stem_start = cf_path_stem_start(&chars, i).max(copied);
                     let token: String = chars[stem_start..i + ext_len].iter().collect();
-                    out = chars[..stem_start].iter().collect();
+                    out.extend(&chars[copied..stem_start]);
                     out.push_str(&rewrite_one_cf_path(&token));
                     i += ext_len;
+                    copied = i;
                     continue;
                 }
             }
         }
-        out.push(chars[i]);
         i += 1;
     }
+    out.extend(&chars[copied..]);
     out
 }
 
-fn cf_ext_len(chars: &[char], dot: usize) -> Option<usize> {
+fn cf_ext_len(chars: &[char], dot: usize, include_components: bool) -> Option<usize> {
     let rest: String = chars[dot + 1..].iter().take(3).collect::<String>().to_lowercase();
-    if rest.starts_with("cfm") {
-        Some(4)
-    } else if rest.starts_with("cfc") {
+    if rest == "cfm" || (include_components && rest == "cfc") {
         Some(4)
     } else {
         None
@@ -1392,18 +1915,50 @@ fn rewrite_one_cf_path(value: &str) -> String {
     format!("{}.php", &value[..value.len() - 4])
 }
 
-/// Prefer `$obj->method()` for anything that isn't a clear string/list member-fn receiver.
-fn method_call_is_object_receiver(object: &Expression) -> bool {
-    !matches!(
-        object,
+/// Only dispatch at runtime when the receiver could use a CF built-in member.
+/// An exact receiver gives the linker a single implementation and parameter list.
+/// A declared return class alone is sufficient only if it has no subclasses.
+fn exact_component_receiver(expr: &Expression, file: &str) -> Option<String> {
+    match expr {
+        Expression::New { class_name, dynamic_name: None, .. } => {
+            Some(emit_ctx::app_type_fqcn(class_name, file))
+        }
+        Expression::Variable { scope: None, name, path, .. }
+            if path.is_empty() && name.eq_ignore_ascii_case("this") => {
+                emit_ctx::current_component_class().filter(|class| emit_ctx::component_is_final(class))
+            }
+        Expression::MethodCall { object, method, null_safe: false, .. } => {
+            let class = exact_component_receiver(object, file)?;
+            emit_ctx::linked_instance_method(&class, method)?.return_type
+                .filter(|class| emit_ctx::component_is_final(class))
+        }
+        _ => None,
+    }
+}
+
+fn method_call_is_object_receiver(object: &Expression, method: &str) -> bool {
+    match object {
+        Expression::New { .. } | Expression::InlineComponent { .. } => true,
+        Expression::Variable { scope: None, name, path, .. }
+            if path.is_empty() && matches!(name.to_ascii_lowercase().as_str(), "this" | "super") => true,
         Expression::StringLiteral { .. }
             | Expression::NumberLiteral { .. }
             | Expression::BoolLiteral { .. }
             | Expression::NullLiteral { .. }
             | Expression::ArrayLiteral { .. }
             | Expression::StructLiteral { .. }
-            | Expression::Interpolated { .. }
-    )
+            | Expression::Interpolated { .. } => false,
+        _ => !matches!(method,
+            "len" | "length" | "isempty" | "trim" | "ltrim" | "rtrim" | "lcase" | "ucase"
+            | "append" | "prepend" | "map" | "filter" | "each" | "reduce" | "every" | "some"
+            | "keyexists" | "haskey" | "count" | "keyarray" | "keylist" | "find" | "findnocase"
+            | "contains" | "containsnocase" | "delete" | "deletenocase" | "deleteat" | "insertat"
+            | "slice" | "tolist" | "isdefined" | "indexexists" | "listlen" | "listlength" | "listgetat"
+            | "listfirst" | "listlast" | "listappend" | "listprepend" | "listfind" | "listfindnocase"
+            | "listtoarray" | "replace" | "replacenocase" | "left" | "right" | "mid" | "reverse"
+            | "compare" | "comparenocase" | "tostring" | "split"
+        ),
+    }
 }
 
 /// Static `createObject("component", "pkg.Foo")` / `createObject("Foo")` → `new \App\…`.
@@ -1422,6 +1977,14 @@ fn try_fold_create_object(
         }
         _ => {
             let type_s = lit(0)?;
+            if args.len() == 2 && type_s.eq_ignore_ascii_case("java") {
+                let class = lit(1)?;
+                if class.eq_ignore_ascii_case("BCrypt")
+                    || class.eq_ignore_ascii_case("org.mindrot.jbcrypt.BCrypt")
+                {
+                    return Some(format!("new {}()", emit_ctx::cf_class("date", "JavaBCrypt")));
+                }
+            }
             if !type_s.eq_ignore_ascii_case("component") {
                 return None;
             }
@@ -1471,6 +2034,11 @@ fn emit_evaluate_call(
     file: &str,
     diag: &mut DiagnosticCollector,
 ) -> String {
+    if let [Argument::Positional(expr)] = args {
+        if let Some(php) = try_fold_interpolated_new(expr, file, diag) {
+            return php;
+        }
+    }
     let mut folded: Vec<String> = Vec::new();
     let mut all_ok = !args.is_empty();
     for a in args {
@@ -1488,8 +2056,8 @@ fn emit_evaluate_call(
         if folded.len() == 1 {
             return format!("({})", folded[0]);
         }
-        // CF evaluates left→right; return rightmost (PHP comma operator).
-        return format!("({})", folded.join(", "));
+        // Array elements are evaluated in order. The last result is returned.
+        return format!("[{}][{}]", folded.join(", "), folded.len() - 1);
     }
     let php_args: Vec<String> = args
         .iter()
@@ -1498,6 +2066,49 @@ fn emit_evaluate_call(
         })
         .collect();
     format!("\\Cf\\evaluate({})", php_args.join(", "))
+}
+
+/// `Evaluate('new pkg.#name#(arg=value)')` interpolates a class name only.
+/// Lower the constructor arguments in the original PHP scope.
+fn try_fold_interpolated_new(
+    expr: &Expression,
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> Option<String> {
+    let Expression::Interpolated { parts, loc } = expr else { return None };
+    let (InterpolatedPart::Literal(prefix), middle) = parts.split_first()? else { return None };
+    let (suffix, fields) = middle.split_last()?;
+    let InterpolatedPart::Literal(suffix) = suffix else { return None };
+    let (keyword, prefix) = prefix.trim_start().split_once(char::is_whitespace)?;
+    if !keyword.eq_ignore_ascii_case("new") {
+        return None;
+    }
+    let (class_tail, args) = suffix.split_once('(')?;
+    if !args.trim_end().ends_with(')') {
+        return None;
+    }
+    let class_fragment = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'));
+    if !class_fragment(prefix.trim_start()) || !class_fragment(class_tail.trim_end())
+        || fields.iter().any(|part| matches!(part, InterpolatedPart::Literal(s) if !class_fragment(s)))
+    {
+        return None;
+    }
+    let Expression::New { args, .. } = crate::parser::parse_expression_str(&format!("new Component({args}"), file)? else {
+        return None;
+    };
+    let mut class = vec![InterpolatedPart::Literal(prefix.trim_start().to_string())];
+    class.extend_from_slice(fields);
+    class.push(InterpolatedPart::Literal(class_tail.trim_end().to_string()));
+    let class = emit_expr(&Expression::Interpolated { parts: class, loc: loc.clone() }, file, diag);
+    Some(emit_dynamic_new(&class, &args, file, diag))
+}
+
+fn emit_dynamic_new(class: &str, args: &[Argument], file: &str, diag: &mut DiagnosticCollector) -> String {
+    let args_empty = args.is_empty();
+    let args = emit_apply_args_bag(args, file, diag);
+    emit_ctx::cf_use("date");
+    let create = format!("\\Cf\\create_component({}, {})", class, args);
+    if args_empty { format!("\\Cf\\initialize_component({})", create) } else { create }
 }
 
 /// `DE("…")` → delayed wrapper (runtime); literals stay as strings for `\Cf\de`.
@@ -1509,41 +2120,31 @@ fn emit_de_call(args: &[Argument], file: &str, diag: &mut DiagnosticCollector) -
     format!("\\Cf\\de({})", php)
 }
 
-/// Detect `DE("literal")` / `de('literal')` and return the inner string expr.
-fn de_string_literal(expr: &Expression) -> Option<&str> {
-    match expr {
-        Expression::FunctionCall { name, args, .. }
-            if name.eq_ignore_ascii_case("de") =>
-        {
-            match positional_arg(args, 0) {
-                Some(Expression::StringLiteral { value, .. }) => Some(value.as_str()),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// `IIF(c, DE("a"), DE("b"))` → `(cond ? folded_a : folded_b)`.
-fn try_fold_iif_de(
+/// Compile literal IIF branches through the same parser as Evaluate.
+fn try_fold_iif(
     args: &[Argument],
     file: &str,
     diag: &mut DiagnosticCollector,
 ) -> Option<String> {
-    if args.len() < 3 {
+    if args.len() != 3 {
         return None;
     }
     let cond = positional_arg(args, 0)?;
-    let t_expr = positional_arg(args, 1)?;
-    let f_expr = positional_arg(args, 2)?;
-    let t_src = de_string_literal(t_expr)?;
-    let f_src = de_string_literal(f_expr)?;
-    let t_ast = crate::parser::parse_expression_str(t_src, file)?;
-    let f_ast = crate::parser::parse_expression_str(f_src, file)?;
-    let cond_php = emit_expr(cond, file, diag);
-    let t_php = emit_expr(&t_ast, file, diag);
-    let f_php = emit_expr(&f_ast, file, diag);
-    Some(format!("({} ? ({}) : ({}))", cond_php, t_php, f_php))
+    let mut branch = |index| {
+        let expr = positional_arg(args, index)?;
+        if let Expression::FunctionCall { name, args, .. } = expr {
+            if name.eq_ignore_ascii_case("de") && emit_ctx::lookup_udf(name).is_none() {
+                let literal = positional_arg(args, 0)?;
+                string_literal_value(literal)?;
+                return Some(emit_expr(literal, file, diag));
+            }
+        }
+        try_fold_cf_string_expr(expr, file, diag)
+    };
+    let then_expr = branch(1)?;
+    let else_expr = branch(2)?;
+    let condition = emit_condition(cond, file, diag);
+    Some(format!("({} ? {} : {})", condition, then_expr, else_expr))
 }
 
 #[cfg(test)]
@@ -1579,11 +2180,11 @@ mod fold_tests {
     }
 
     #[test]
-    fn member_call_uses_member_dispatcher() {
+    fn string_literal_member_uses_native_function() {
         let php = gen_expr("\"hi\".len()");
         assert!(
-            php.contains("Member::call") && php.contains("'len'"),
-            "member call should use Member::call, got:\n{php}"
+            php.contains("strlen(\"hi\")"),
+            "string length should use strlen, got:\n{php}"
         );
     }
 

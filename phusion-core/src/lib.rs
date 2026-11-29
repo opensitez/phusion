@@ -35,17 +35,46 @@ pub fn transpile_file(
     opts: &Options,
     diag: &mut DiagnosticCollector,
 ) -> Result<(), TranspileError> {
-    let source = std::fs::read_to_string(input_path)?;
-    let file_name = input_path.to_string_lossy();
+    transpile_file_impl(input_path, output_path, opts, diag, true)
+}
 
+fn transpile_file_impl(
+    input_path: &Path,
+    output_path: &Path,
+    opts: &Options,
+    diag: &mut DiagnosticCollector,
+    materialize_runtime: bool,
+) -> Result<(), TranspileError> {
+    let doc = prepare_source(input_path, diag)?;
+    emit_source(&doc, input_path, output_path, opts, diag, materialize_runtime)
+}
+
+fn prepare_source(input_path: &Path, diag: &mut DiagnosticCollector) -> Result<ast::nodes::Document, TranspileError> {
+    let source = std::fs::read_to_string(input_path)?;
+    let mut doc = parser::parse(&source, &input_path.to_string_lossy(), diag)?;
+    if is_component_file(input_path) {
+        codegen::cfc_includes::expand_component_static_includes(&mut doc, input_path, diag);
+    }
+    Ok(doc)
+}
+
+fn is_component_file(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("cfc"))
+}
+
+fn emit_source(
+    doc: &ast::nodes::Document,
+    input_path: &Path,
+    output_path: &Path,
+    opts: &Options,
+    diag: &mut DiagnosticCollector,
+    materialize_runtime: bool,
+) -> Result<(), TranspileError> {
     let mut opts = opts.clone();
     opts.current_output = Some(output_path.to_path_buf());
 
     // Shared mode: ensure the one app-root Cf/ tree exists before emit/require.
-    if !opts.dry_run
-        && !opts.omit_runtime
-        && matches!(opts.runtime_mode, runtime::RuntimeMode::Shared)
-    {
+    if matches!(opts.runtime_mode, runtime::RuntimeMode::Shared) {
         let root = opts
             .app_root
             .clone()
@@ -54,18 +83,12 @@ pub fn transpile_file(
         if opts.app_root.is_none() {
             opts.app_root = Some(root.clone());
         }
-        runtime::materialize(opts.app_root.as_ref().unwrap())?;
+        if materialize_runtime && !opts.dry_run && !opts.omit_runtime {
+            runtime::materialize(opts.app_root.as_ref().unwrap())?;
+        }
     }
 
-    let mut doc = parser::parse(&source, &file_name, diag)?;
-    let is_cfc = input_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cfc"));
-    if is_cfc {
-        codegen::cfc_includes::expand_component_static_includes(&mut doc, input_path, diag);
-    }
-    let (php, source_map) = codegen::generate(&doc, &file_name, &opts, diag);
+    let (php, source_map) = codegen::generate(doc, &input_path.to_string_lossy(), &opts, diag);
 
     if !opts.dry_run {
         if let Some(parent) = output_path.parent() {
@@ -94,7 +117,6 @@ pub fn transpile_dir(
     if opts.app_root.is_none() {
         opts.app_root = Some(output_dir.to_path_buf());
     }
-    codegen::emit_ctx::set_source_root(Some(input_dir.to_path_buf()));
     if matches!(opts.runtime_mode, runtime::RuntimeMode::Inline) {
         opts.runtime_mode = runtime::RuntimeMode::Shared;
     }
@@ -115,13 +137,32 @@ pub fn transpile_dir(
 
     // Territory map: every converted file → its PHP output (disambiguate .cfm/.cfc clashes).
     let outputs = plan_output_paths(input_dir, &walker)?;
+    codegen::emit_ctx::set_source_root(Some(input_dir.to_path_buf()));
+    codegen::emit_ctx::set_output_package(opts.app_root.as_ref().unwrap(), output_dir);
     let include_map = build_include_map(input_dir, &outputs);
-    codegen::emit_ctx::set_include_map(include_map.clone());
+    codegen::emit_ctx::set_include_map(include_map);
+
+    // Component declarations must be known before emitting a caller, regardless of file order.
+    let mut components = std::collections::BTreeMap::new();
+    for (entry, relative_output) in &outputs {
+        if is_component_file(entry) {
+            let doc = prepare_source(entry, diag);
+            if let Ok(doc) = &doc {
+                let class = codegen::emit_ctx::linked_component_class(relative_output);
+                codegen::emit_ctx::index_component_methods(&class, doc);
+            }
+            components.insert(entry, doc);
+        }
+    }
 
     let mut file_failures = 0usize;
     for (entry, rel_php) in &outputs {
         let out = output_dir.join(rel_php);
-        match transpile_file(entry, &out, &opts, diag) {
+        let result = match components.remove(entry) {
+            Some(doc) => doc.and_then(|doc| emit_source(&doc, entry, &out, &opts, diag, false)),
+            None => transpile_file_impl(entry, &out, &opts, diag, false),
+        };
+        match result {
             Ok(()) => {}
             Err(e) => {
                 file_failures += 1;
@@ -148,6 +189,9 @@ pub fn transpile_dir(
         }
     }
 
+    codegen::emit_ctx::clear_component_methods();
+    codegen::emit_ctx::clear_include_map();
+    codegen::emit_ctx::set_source_root(None);
     if !opts.dry_run {
         // Include paths are resolved at transpile time into real PHP paths.
         // Never write config/include_map.php.
@@ -158,7 +202,6 @@ pub fn transpile_dir(
         }
     }
 
-    codegen::emit_ctx::clear_include_map();
     if file_failures > 0 {
         eprintln!(
             "phusion: {file_failures} file(s) failed transpile (stubs written); see diagnostics"

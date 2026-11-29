@@ -112,98 +112,191 @@ final class FileUpload implements \Stringable
     }
 }
 
-/**
- * Multipart HTTP upload (`$_FILES` / `move_uploaded_file`).
- * Returns a result struct (serverFile, fileWasSaved, …).
- */
-function file_upload($filefield, $destination, string $nameconflict = 'error', $accept = null)
+/** Enumerate real multipart uploads, including PHP's parallel arrays for multiple inputs. */
+function uploaded_files(?string $field = null): \Generator
 {
-    $field = (string) $filefield;
-    $destDir = \rtrim((string) $destination, '/\\');
-    $nc = \strtolower($nameconflict);
-    if ($destDir === '') {
-        throw new ExpressionException('file upload: destination required');
+    foreach ($_FILES ?? [] as $name => $entry) {
+        if (!\is_array($entry) || ($field !== null && \strcasecmp((string) $name, $field) !== 0)) {
+            continue;
+        }
+        yield from upload_parts($entry);
     }
-    if (!isset($_FILES[$field]) || !\is_array($_FILES[$field])) {
-        throw new ExpressionException('file upload: form field not found: ' . $field);
+}
+
+function upload_parts(array $entry): \Generator
+{
+    if (\is_array($entry['name'] ?? null)) {
+        foreach ($entry['name'] as $key => $_) {
+            $part = [];
+            foreach ($entry as $attribute => $values) {
+                if (\is_array($values) && \array_key_exists($key, $values)) {
+                    $part[$attribute] = $values[$key];
+                }
+            }
+            yield from upload_parts($part);
+        }
+    } elseif ((int) ($entry['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+        yield $entry;
     }
-    $f = $_FILES[$field];
-    if (!empty($f['error']) && (int) $f['error'] !== UPLOAD_ERR_OK) {
-        throw new ExpressionException('file upload failed with error code ' . (int) $f['error']);
+}
+
+/** Multipart HTTP upload. CF accepts a bare field name or a form.field reference. */
+function file_upload(
+    $filefield,
+    $destination,
+    $nameconflict = 'error',
+    $accept = null,
+    $strict = false,
+    $allowedextensions = null,
+): Struct {
+    $field = \preg_replace('/^form\./i', '', \trim((string) $filefield));
+    foreach (uploaded_files($field === '' ? null : $field) as $entry) {
+        return save_upload($entry, $destination, $nameconflict, $accept, $strict, $allowedextensions);
     }
-    $orig = (string) ($f['name'] ?? 'upload');
-    $tmp = (string) ($f['tmp_name'] ?? '');
+    throw new ExpressionException($field === ''
+        ? 'file upload: no file was uploaded'
+        : 'file upload: form field not found or empty: ' . $field);
+}
+
+function file_upload_all(
+    $destination,
+    $nameconflict = 'error',
+    $accept = null,
+    $strict = false,
+    $allowedextensions = null,
+): \ArrayObject {
+    $out = [];
+    foreach (uploaded_files() as $entry) {
+        $out[] = save_upload($entry, $destination, $nameconflict, $accept, $strict, $allowedextensions);
+    }
+    return new \ArrayObject($out);
+}
+
+function save_upload(
+    array $entry,
+    $destination,
+    $nameconflict,
+    $accept,
+    $strict,
+    $allowedextensions = null,
+): Struct {
+    $error = (int) ($entry['error'] ?? UPLOAD_ERR_NO_FILE);
+    if ($error !== UPLOAD_ERR_OK) {
+        throw new ExpressionException('file upload failed with error code ' . $error);
+    }
+    $tmp = (string) ($entry['tmp_name'] ?? '');
     if ($tmp === '' || !\is_uploaded_file($tmp)) {
         throw new ExpressionException('file upload: invalid temp file');
     }
-    if ($accept !== null && $accept !== '') {
-        $ext = \strtolower(\pathinfo($orig, PATHINFO_EXTENSION));
-        $ok = false;
-        foreach (\preg_split('/\s*,\s*/', (string) $accept) as $pat) {
-            $pat = \ltrim(\strtolower(\trim($pat)), '*.');
-            if ($pat === '' || $pat === $ext || $pat === '*') {
-                $ok = true;
+
+    $original = \basename(\str_replace('\\', '/', (string) ($entry['name'] ?? '')));
+    if ($original === '' || $original === '.' || $original === '..' || \str_contains($original, "\0")) {
+        throw new ExpressionException('file upload: invalid file name');
+    }
+    $extension = \strtolower(\pathinfo($original, PATHINFO_EXTENSION));
+    $mime = \function_exists('mime_content_type') ? @\mime_content_type($tmp) : false;
+    $mime = $mime ?: 'application/octet-stream';
+    check_upload_type($mime, $extension, $accept, $strict, $allowedextensions);
+    $destDir = (string) $destination;
+    if (\trim($destDir) === '') {
+        throw new ExpressionException('file upload: destination required');
+    }
+    if (!\is_dir($destDir) && !@\mkdir($destDir, 0777, true) && !\is_dir($destDir)) {
+        throw new ExpressionException('file upload: cannot create destination');
+    }
+
+    $conflict = \strtolower(\trim((string) ($nameconflict ?? 'error')));
+    if (!\in_array($conflict, ['skip', 'overwrite', 'makeunique', 'error'], true)) {
+        throw new ExpressionException('file upload: invalid name conflict action');
+    }
+    $serverFile = $original;
+    $target = \rtrim($destDir, '/\\') . DIRECTORY_SEPARATOR . $serverFile;
+    $existed = \file_exists($target) || \is_link($target);
+    $saved = true;
+    $reserved = false;
+    if ($conflict === 'overwrite') {
+        if (\is_link($target) || \is_dir($target)) {
+            throw new ExpressionException('file upload: destination is not a regular file');
+        }
+    } else {
+        // Reserve unused paths exclusively to avoid competing uploads overwriting one another.
+        for ($suffix = 1; ; ++$suffix) {
+            $reservation = @\fopen($target, 'xb');
+            if ($reservation !== false) {
+                \fclose($reservation);
+                $reserved = true;
                 break;
             }
-        }
-        if (!$ok) {
-            throw new ExpressionException('file upload: extension not accepted');
+            if (!\file_exists($target) && !\is_link($target)) {
+                throw new ExpressionException('file upload: cannot reserve destination');
+            }
+            $existed = true;
+            if ($conflict === 'skip') {
+                $saved = false;
+                break;
+            }
+            if ($conflict === 'error') {
+                throw new ExpressionException('file upload: file already exists');
+            }
+            $serverFile = \pathinfo($original, PATHINFO_FILENAME) . '_' . $suffix;
+            if ($extension !== '') {
+                $serverFile .= '.' . \pathinfo($original, PATHINFO_EXTENSION);
+            }
+            $target = \rtrim($destDir, '/\\') . DIRECTORY_SEPARATOR . $serverFile;
         }
     }
-    if (!\is_dir($destDir)) {
-        @\mkdir($destDir, 0777, true);
-    }
-    $serverFile = $orig;
-    $target = $destDir . DIRECTORY_SEPARATOR . $serverFile;
-    if (\file_exists($target)) {
-        if ($nc === 'error') {
-            throw new ExpressionException('file upload: file already exists');
+    if ($saved && !@\move_uploaded_file($tmp, $target)) {
+        if ($reserved) {
+            @\unlink($target);
         }
-        if ($nc === 'skip') {
-            return new Struct([
-                'filewassaved' => false,
-                'fileexisted' => true,
-                'serverfile' => $serverFile,
-                'serverdirectory' => $destDir,
-                'clientfile' => $orig,
-                'filesize' => (int) ($f['size'] ?? 0),
-                'contenttype' => (string) ($f['type'] ?? ''),
-            ]);
-        }
-        if ($nc === 'makeunique') {
-            $base = \pathinfo($orig, PATHINFO_FILENAME);
-            $ext = \pathinfo($orig, PATHINFO_EXTENSION);
-            $i = 1;
-            do {
-                $serverFile = $base . '_' . $i . ($ext !== '' ? '.' . $ext : '');
-                $target = $destDir . DIRECTORY_SEPARATOR . $serverFile;
-                $i++;
-            } while (\file_exists($target));
-        }
-        // overwrite — fall through
+        throw new ExpressionException('file upload: could not move uploaded file');
     }
-    if (!@\move_uploaded_file($tmp, $target)) {
-        throw new ExpressionException('file upload: move_uploaded_file failed');
-    }
+
+    [$contentType, $contentSubType] = \array_pad(\explode('/', $mime, 2), 2, '');
     return new Struct([
-        'filewassaved' => true,
-        'fileexisted' => false,
+        'filewassaved' => $saved,
+        'fileexisted' => $existed,
+        'filewasoverwritten' => $saved && $existed && $conflict === 'overwrite',
+        'filewasrenamed' => $saved && $serverFile !== $original,
         'serverfile' => $serverFile,
+        'serverfilename' => \pathinfo($serverFile, PATHINFO_FILENAME),
+        'serverfileext' => \pathinfo($serverFile, PATHINFO_EXTENSION),
         'serverdirectory' => $destDir,
-        'clientfile' => $orig,
-        'clientfileext' => \strtolower((string) \pathinfo($orig, PATHINFO_EXTENSION)),
-        'filesize' => (int) ($f['size'] ?? 0),
-        'contenttype' => (string) ($f['type'] ?? ''),
+        'clientfile' => $original,
+        'clientfilename' => \pathinfo($original, PATHINFO_FILENAME),
+        'clientfileext' => $extension,
+        'filesize' => (int) ($entry['size'] ?? 0),
+        'contenttype' => $contentType,
+        'contentsubtype' => $contentSubType,
     ]);
 }
 
-function file_upload_all($destination, string $nameconflict = 'error', $accept = null)
+function check_upload_type(string $mime, string $extension, $accept, $strict, $allowedextensions): void
 {
-    $out = [];
-    foreach (\array_keys($_FILES ?? []) as $field) {
-        $out[$field] = file_upload($field, $destination, $nameconflict, $accept);
+    $exts = list_items(\strtolower((string) $allowedextensions));
+    if ($exts !== [] && !\in_array('*', $exts, true)) {
+        $exts = \array_map(static fn($ext) => \ltrim(\trim($ext), '.'), $exts);
+        if (!\in_array($extension, $exts, true)) {
+            throw new ExpressionException('file upload: extension not accepted');
+        }
     }
-    return new Struct($out);
+    $filters = list_items(\strtolower(\trim((string) $accept)));
+    if ($filters === []) {
+        return;
+    }
+    foreach ($filters as $filter) {
+        $filter = \trim($filter);
+        if ($filter === '*' || $filter === '*/*' || $filter === $mime) {
+            return;
+        }
+        if (\str_ends_with($filter, '/*') && \str_starts_with($mime, \substr($filter, 0, -1))) {
+            return;
+        }
+        if (!to_bool($strict) && \ltrim($filter, '*.') === $extension) {
+            return;
+        }
+    }
+    throw new ExpressionException('file upload: MIME type or extension not accepted');
 }
 
 /** `<cfzip action="zip|unzip|list|delete|read">` via ZipArchive. */

@@ -34,24 +34,8 @@ pub fn lower_expr(pair: Pair<Rule>, file: &str) -> Expression {
         Rule::expr_postfix => lower_postfix(pair, file),
         Rule::expr_primary => lower_primary(pair, file),
         Rule::literal => lower_literal(pair, file),
-        // script_tag_attr_value / similar may surface bare string rules
-        Rule::string_literal_dq | Rule::string_literal_sq => {
-            let l = loc(&pair, file);
-            let raw = pair.as_str();
-            let quote = if pair.as_rule() == Rule::string_literal_dq { '"' } else { '\'' };
-            let outer_start = pair.as_span().start();
-            if let Some(child) = pair.into_inner().next() {
-                lower_interpolated_attr(child, raw, outer_start, quote, file, l)
-            } else {
-                let content = &raw[1..raw.len() - 1];
-                let value = if quote == '"' {
-                    content.replace("\"\"", "\"").replace("##", "#")
-                } else {
-                    content.replace("''", "'").replace("##", "#")
-                };
-                Expression::StringLiteral { value, loc: l }
-            }
-        }
+        Rule::string_literal_dq | Rule::string_literal_sq => lower_quoted_string(pair, file),
+        Rule::interpolation => lower_expr(pair.into_inner().next().unwrap(), file),
         Rule::function_call => lower_function_call(pair, file),
         Rule::inline_component_expression => {
             let mut diag = DiagnosticCollector::new();
@@ -75,17 +59,17 @@ pub fn lower_expr(pair: Pair<Rule>, file: &str) -> Expression {
 }
 
 fn loc(pair: &Pair<Rule>, file: &str) -> SourceLocation {
-    let span = pair.as_span();
-    let (sl, sc) = span.start_pos().line_col();
-    let (el, ec) = span.end_pos().line_col();
-    SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32)
+    super::source_location(pair.as_span(), file)
 }
 
 // ─── Ternary ──────────────────────────────────────────────────────────────────
 
 fn lower_ternary(pair: Pair<Rule>, file: &str) -> Expression {
     let l = loc(&pair, file);
-    let mut children: Vec<Pair<Rule>> = pair.into_inner().collect();
+    let mut children: Vec<Pair<Rule>> = pair
+        .into_inner()
+        .filter(|child| child.as_rule() != Rule::line_comment)
+        .collect();
     if children.len() == 1 {
         return lower_expr(children.remove(0), file);
     }
@@ -184,14 +168,15 @@ fn parse_compare_op(s: &str) -> BinaryOperator {
     if raw == "!==" {
         return BinaryOperator::NotIdentical;
     }
-    match raw.to_uppercase().as_str() {
-        "EQ" | "IS" | "==" => BinaryOperator::Eq,
-        "NEQ" | "!=" => BinaryOperator::Neq,
+    let normalized = raw.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    match normalized.as_str() {
+        "EQ" | "IS" | "==" | "EQUAL" => BinaryOperator::Eq,
+        "NEQ" | "!=" | "NOT EQUAL" => BinaryOperator::Neq,
         "IS NOT" => BinaryOperator::IsNot,
-        "LT" | "<" => BinaryOperator::Lt,
-        "LTE" | "<=" => BinaryOperator::Lte,
-        "GT" | ">" => BinaryOperator::Gt,
-        "GTE" | ">=" => BinaryOperator::Gte,
+        "LT" | "<" | "LESS THAN" => BinaryOperator::Lt,
+        "LTE" | "LE" | "<=" | "LESS THAN OR EQUAL TO" => BinaryOperator::Lte,
+        "GT" | ">" | "GREATER THAN" => BinaryOperator::Gt,
+        "GTE" | "GE" | ">=" | "GREATER THAN OR EQUAL TO" => BinaryOperator::Gte,
         "CONTAINS" => BinaryOperator::Contains,
         "DOES NOT CONTAIN" => BinaryOperator::NotContains,
         _ => BinaryOperator::Eq,
@@ -327,6 +312,7 @@ fn apply_postfix(base: Expression, op: Pair<Rule>, file: &str, l: SourceLocation
             Expression::FieldAccess {
                 object: Box::new(base),
                 field,
+                null_safe: false,
                 loc: l,
             }
         }
@@ -347,6 +333,7 @@ fn apply_postfix(base: Expression, op: Pair<Rule>, file: &str, l: SourceLocation
                 object: Box::new(base),
                 method,
                 args,
+                null_safe: false,
                 loc: l,
             }
         }
@@ -373,40 +360,22 @@ fn apply_postfix(base: Expression, op: Pair<Rule>, file: &str, l: SourceLocation
         }
         Rule::safe_field_access => {
             let field = op.into_inner().next().unwrap().as_str().to_string();
-            // Lower to: is_null(base) ? null : base[field]
-            Expression::Ternary {
-                cond: Box::new(Expression::FunctionCall {
-                    name: "IsNull".to_string(),
-                    args: vec![Argument::Positional(base.clone())],
-                    loc: l.clone(),
-                }),
-                then_expr: Box::new(Expression::NullLiteral { loc: l.clone() }),
-                else_expr: Box::new(Expression::FieldAccess {
-                    object: Box::new(base),
-                    field,
-                    loc: l.clone(),
-                }),
+            Expression::FieldAccess {
+                object: Box::new(base),
+                field,
+                null_safe: true,
                 loc: l,
             }
         }
         Rule::safe_method_call => {
             let mut inner = op.into_inner();
             let method = inner.next().unwrap().as_str().to_string();
-            let args_pair = inner.next().unwrap();
-            let args = lower_arg_list(args_pair, file);
-            Expression::Ternary {
-                cond: Box::new(Expression::FunctionCall {
-                    name: "IsNull".to_string(),
-                    args: vec![Argument::Positional(base.clone())],
-                    loc: l.clone(),
-                }),
-                then_expr: Box::new(Expression::NullLiteral { loc: l.clone() }),
-                else_expr: Box::new(Expression::MethodCall {
-                    object: Box::new(base),
-                    method,
-                    args,
-                    loc: l.clone(),
-                }),
+            let args = lower_arg_list(inner.next().unwrap(), file);
+            Expression::MethodCall {
+                object: Box::new(base),
+                method,
+                args,
+                null_safe: true,
                 loc: l,
             }
         }
@@ -462,16 +431,7 @@ fn lower_struct_literal(pair: Pair<Rule>, file: &str) -> Expression {
             let mut parts = entry.into_inner();
             let key_pair = parts.next().unwrap();
             let key = match key_pair.as_rule() {
-                Rule::string_literal_dq => {
-                    let raw = key_pair.as_str();
-                    let val = raw[1..raw.len() - 1].replace("\"\"", "\"").replace("##", "#");
-                    Expression::StringLiteral { value: val, loc: el }
-                }
-                Rule::string_literal_sq => {
-                    let raw = key_pair.as_str();
-                    let val = raw[1..raw.len() - 1].replace("''", "'").replace("##", "#");
-                    Expression::StringLiteral { value: val, loc: el }
-                }
+                Rule::string_literal_dq | Rule::string_literal_sq => lower_quoted_string(key_pair, file),
                 _ => Expression::StringLiteral {
                     value: key_pair.as_str().to_string(),
                     loc: el,
@@ -504,28 +464,7 @@ fn lower_literal(pair: Pair<Rule>, file: &str) -> Expression {
             Expression::BoolLiteral { value: v, loc: l }
         }
         Rule::null_literal => Expression::NullLiteral { loc: l },
-        Rule::string_literal_dq => {
-            let raw = inner.as_str();
-            let outer_start = inner.as_span().start();
-            if let Some(child) = inner.into_inner().next() {
-                lower_interpolated_attr(child, raw, outer_start, '"', file, l)
-            } else {
-                let content = &raw[1..raw.len() - 1];
-                let value = content.replace("\"\"", "\"").replace("##", "#");
-                Expression::StringLiteral { value, loc: l }
-            }
-        }
-        Rule::string_literal_sq => {
-            let raw = inner.as_str();
-            let outer_start = inner.as_span().start();
-            if let Some(child) = inner.into_inner().next() {
-                lower_interpolated_attr(child, raw, outer_start, '\'', file, l)
-            } else {
-                let content = &raw[1..raw.len() - 1];
-                let value = content.replace("''", "'").replace("##", "#");
-                Expression::StringLiteral { value, loc: l }
-            }
-        }
+        Rule::string_literal_dq | Rule::string_literal_sq => lower_quoted_string(inner, file),
         Rule::odbc_date_literal => lower_odbc_date_literal(inner, file),
         _ => Expression::NullLiteral { loc: l },
     }
@@ -615,23 +554,18 @@ fn lower_function_call(pair: Pair<Rule>, file: &str) -> Expression {
 
 fn lower_new(pair: Pair<Rule>, file: &str) -> Expression {
     let l = loc(&pair, file);
-    let inner: Vec<Pair<Rule>> = pair.into_inner().collect();
-    let class_name = inner
-        .iter()
-        .find(|p| {
-            matches!(
-                p.as_rule(),
-                Rule::new_component_path | Rule::scoped_name | Rule::identifier
-            )
-        })
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_default();
-    let args = inner
-        .into_iter()
-        .find(|p| p.as_rule() == Rule::arg_list)
-        .map(|p| lower_arg_list(p, file))
-        .unwrap_or_default();
-    Expression::New { class_name, args, loc: l }
+    let mut inner = pair.into_inner().filter(|p| p.as_rule() != Rule::kw_new_a);
+    let name = inner.next().unwrap();
+    let (class_name, dynamic_name) = if name.as_rule() == Rule::new_component_path {
+        (name.as_str().to_string(), None)
+    } else {
+        match lower_expr(name, file) {
+            Expression::StringLiteral { value, .. } => (value, None),
+            expr => (String::new(), Some(Box::new(expr))),
+        }
+    };
+    let args = lower_arg_list(inner.next().unwrap(), file);
+    Expression::New { class_name, dynamic_name, args, loc: l }
 }
 
 /// Lucee: `new component [extends="…"] { function … }`
@@ -734,12 +668,12 @@ pub fn lower_attribute_list(pair: Pair<Rule>, file: &str) -> Vec<(String, Option
     let mut out = Vec::new();
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::attribute => out.push(lower_attribute(child, file)),
+            Rule::attribute | Rule::prop_attr => out.push(lower_attribute(child, file)),
             // `prop_name_attr` = name=… (required first attr of script property form).
             Rule::prop_name_attr => {
                 let val = child
                     .into_inner()
-                    .find(|p| p.as_rule() == Rule::attr_value)
+                    .find(|p| p.as_rule() == Rule::prop_attr_value)
                     .map(|v| lower_attr_value(v, file));
                 out.push(("name".to_string(), val));
             }
@@ -759,24 +693,11 @@ fn lower_attribute(pair: Pair<Rule>, file: &str) -> (String, Option<Expression>)
 fn lower_attr_value(pair: Pair<Rule>, file: &str) -> Expression {
     let l = loc(&pair, file);
     let raw = pair.as_str();
-    let outer_start = pair.as_span().start();
-
     let inner = pair.into_inner().next();
     match inner {
-        None => {
-            // Plain quoted string with no children — the whole thing is a string
-            let content = strip_attr_quotes(raw);
-            Expression::StringLiteral { value: content.replace("##", "#"), loc: l }
-        }
+        None => Expression::StringLiteral { value: raw.to_string(), loc: l },
         Some(child) => match child.as_rule() {
-            Rule::expression => lower_expr(child, file),
-            Rule::attr_interp_dq => {
-                lower_interpolated_attr(child, raw, outer_start, '"', file, l)
-            }
-            Rule::attr_interp_sq => {
-                lower_interpolated_attr(child, raw, outer_start, '\'', file, l)
-            }
-            Rule::attr_value_bare => {
+            Rule::attr_value_bare | Rule::prop_attr_value_bare => {
                 let raw = child.as_str();
                 if let Ok(n) = raw.parse::<f64>() {
                     Expression::NumberLiteral { value: n, loc: l }
@@ -795,144 +716,31 @@ fn lower_attr_value(pair: Pair<Rule>, file: &str) -> Expression {
     }
 }
 
-fn unescape_attr_lit(s: &str, quote_char: char) -> String {
-    let s = s.replace("##", "#");
-    if quote_char == '"' {
-        s.replace("\"\"", "\"")
-    } else {
-        s.replace("''", "'")
-    }
-}
+/// Lower the literal and interpolation tokens identified inside the quotes.
+fn lower_quoted_string(pair: Pair<Rule>, file: &str) -> Expression {
+    let loc = loc(&pair, file);
+    let parts: Vec<_> = pair
+        .into_inner()
+        .map(|part| match part.as_rule() {
+            Rule::interpolation => InterpolatedPart::Expr(Box::new(lower_expr(part, file))),
+            Rule::attr_lit_dq => InterpolatedPart::Literal(
+                part.as_str().replace("##", "#").replace("\"\"", "\""),
+            ),
+            Rule::attr_lit_sq => InterpolatedPart::Literal(
+                part.as_str().replace("##", "#").replace("''", "'"),
+            ),
+            _ => unreachable!("unexpected token in quoted string"),
+        })
+        .collect();
 
-fn lower_interpolated_attr(
-    pair: Pair<Rule>,
-    raw_outer: &str,
-    outer_start: usize,
-    quote_char: char,
-    file: &str,
-    l: SourceLocation,
-) -> Expression {
-    let inner_str = if raw_outer.len() >= 2 {
-        &raw_outer[1..raw_outer.len() - 1]
-    } else {
-        ""
-    };
-    let content_base = outer_start + 1;
-    let mut cursor = 0usize;
-    let mut parts: Vec<InterpolatedPart> = Vec::new();
-
-    for p in pair.into_inner() {
-        if p.as_rule() == Rule::interpolation {
-            let rel_start = p.as_span().start().saturating_sub(content_base);
-            let rel_end = p.as_span().end().saturating_sub(content_base);
-            if rel_start > cursor && rel_start <= inner_str.len() {
-                let lit = unescape_attr_lit(&inner_str[cursor..rel_start], quote_char);
-                if !lit.is_empty() {
-                    parts.push(InterpolatedPart::Literal(lit));
-                }
-            }
-            let expr_pair = p.into_inner().next().unwrap();
-            parts.push(InterpolatedPart::Expr(Box::new(lower_expr(expr_pair, file))));
-            cursor = rel_end.min(inner_str.len());
-        }
-    }
-
-    if cursor < inner_str.len() {
-        let lit = unescape_attr_lit(&inner_str[cursor..], quote_char);
-        if !lit.is_empty() {
-            parts.push(InterpolatedPart::Literal(lit));
-        }
-    }
-
-    if parts.is_empty() {
-        return Expression::StringLiteral { value: String::new(), loc: l };
-    }
-    if parts.len() == 1 {
-        return match parts.into_iter().next().unwrap() {
-            InterpolatedPart::Expr(e) => *e,
-            InterpolatedPart::Literal(s) => Expression::StringLiteral { value: s, loc: l },
+    if parts.len() <= 1 {
+        return match parts.into_iter().next() {
+            Some(InterpolatedPart::Expr(expr)) => *expr,
+            Some(InterpolatedPart::Literal(value)) => Expression::StringLiteral { value, loc },
+            None => Expression::StringLiteral { value: String::new(), loc },
         };
     }
-    Expression::Interpolated { parts, loc: l }
-}
-
-fn strip_attr_quotes(s: &str) -> String {
-    let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-/// Lower an `interpolated_text` rule (the body of `<cfoutput>`) to a list of TemplateNodes,
-/// preserving whitespace gaps using `body_raw` and `body_base` from `<cfoutput>`.
-pub fn lower_interpolated_text_with_span(
-    pair: Pair<Rule>,
-    body_raw: &str,
-    body_base: usize,
-    file: &str,
-    diag: &mut DiagnosticCollector,
-) -> Vec<TemplateNode> {
-    let l_default = loc(&pair, file);
-    let mut cursor = 0usize;
-    let mut nodes: Vec<TemplateNode> = Vec::new();
-
-    for part in pair.into_inner() {
-        if part.as_rule() != Rule::interpolated_part {
-            continue;
-        }
-        let l = loc(&part, file);
-        let inner = part.into_inner().next().unwrap();
-        match inner.as_rule() {
-            Rule::interpolation | Rule::cf_tag => {
-                let rel_start = inner.as_span().start().saturating_sub(body_base);
-                let rel_end = inner.as_span().end().saturating_sub(body_base);
-                if rel_start > cursor && rel_start <= body_raw.len() {
-                    let text = body_raw[cursor..rel_start].replace("##", "#");
-                    if !text.is_empty() {
-                        nodes.push(TemplateNode::HtmlLiteral { text, loc: l.clone() });
-                    }
-                }
-                if inner.as_rule() == Rule::interpolation {
-                    let expr_pair = inner.into_inner().next().unwrap();
-                    let expr = lower_expr(expr_pair, file);
-                    nodes.push(TemplateNode::CfTag {
-                        stmt: Box::new(Statement::Expr { expr, loc: l.clone() }),
-                        loc: l,
-                    });
-                } else {
-                    let stmt = crate::parser::tag_parser::lower_tag(inner, file, diag);
-                    nodes.push(TemplateNode::CfTag {
-                        stmt: Box::new(stmt),
-                        loc: l,
-                    });
-                }
-                cursor = rel_end.min(body_raw.len());
-            }
-            _ => {}
-        }
-    }
-
-    if cursor < body_raw.len() {
-        let text = body_raw[cursor..].replace("##", "#");
-        if !text.is_empty() {
-            nodes.push(TemplateNode::HtmlLiteral { text, loc: l_default });
-        }
-    }
-
-    nodes
-}
-
-/// Lower an `interpolated_text` rule directly.
-pub fn lower_interpolated_text(
-    pair: Pair<Rule>,
-    file: &str,
-    diag: &mut DiagnosticCollector,
-) -> Vec<TemplateNode> {
-    let raw = pair.as_str().to_string();
-    let base = pair.as_span().start();
-    lower_interpolated_text_with_span(pair, &raw, base, file, diag)
+    Expression::Interpolated { parts, loc }
 }
 
 /// `function(a, b) { ... }` expression form.

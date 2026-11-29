@@ -7,11 +7,10 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
     let result = match upper.as_str() {
         // ─── Array Functions ──────────────────────────────────────────────────
         "ARRAYNEW" => {
-            // ArrayNew(1) → ArrayObject list (n-dimensional beyond 1 is a stub)
-            if args.get(0).map(|a| a.trim()) == Some("1") {
-                "new \\ArrayObject([])".to_string()
+            if args.is_empty() || args[0] == "1" {
+                "new \\ArrayObject()".to_string()
             } else {
-                format!("/* ArrayNew({}) stub */ new \\ArrayObject([])", args.join(", "))
+                format!("\\Cf\\array_new({})", get(args, 0))
             }
         }
         "ARRAYAPPEND" => {
@@ -339,10 +338,11 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "YESNOFORMAT" => format!("\\Cf\\yes_no_format({})", get(args, 0)),
         "TRUEFALSEFORMAT" => format!("\\Cf\\true_false_format({})", get(args, 0)),
-        "DECIMALFORMAT" => format!("\\Cf\\number_format({}, '_.__')", get(args, 0)),
+        "DECIMALFORMAT" => format!("number_format({}, 2)", get(args, 0)),
         "PRECISIONEVALUATE" => format!("\\Cf\\precision_evaluate({})", get(args, 0)),
         "ISVALID" => format!("\\Cf\\is_valid({}, {})", get(args, 0), get(args, 1)),
-        "CREATEUUID" => "strtoupper(sprintf('%04X%04X-%04X-%04X-%04X-%04X%04X%04X', random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0x0fff) | 0x4000, random_int(0, 0x3fff) | 0x8000, random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff)))".to_string(),
+        // Adobe CREATEUUID is 35 chars: 8-4-4-16 (not RFC 4122 36-char UUID).
+        "CREATEUUID" => "strtoupper(sprintf('%04X%04X-%04X-%04X-%04X%04X%04X%04X', random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff), random_int(0, 0xffff)))".to_string(),
         "GETBASETAGLIST" => "\\Cf\\get_base_tag_list()".to_string(),
         "GETBASETAGDATA" => format!("\\Cf\\get_base_tag_data({})", args.join(", ")),
         "GETTEMPDIRECTORY" => "\\Cf\\get_temp_directory()".to_string(),
@@ -388,42 +388,24 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             format!("\\Cf\\file_move({}, {})", get(args, 0), get(args, 1))
         }
         "FILEINFO" | "GETFILEINFO" => format!("\\Cf\\file_info({})", get(args, 0)),
-        // fileUpload(destination, filefield [, accept, nameconflict]) — CF arg order varies;
-        // map common: fileUpload(filefield, destination) and named-arg form via apply.
-        "FILEUPLOAD" => {
-            if args.len() >= 4 {
-                format!(
-                    "\\Cf\\file_upload({}, {}, {}, {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 3),
-                    get(args, 2)
-                )
-            } else if args.len() >= 3 {
-                format!(
-                    "\\Cf\\file_upload({}, {}, 'error', {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2)
-                )
-            } else {
-                format!(
-                    "\\Cf\\file_upload({}, {}, 'error', null)",
-                    get(args, 0),
-                    get(args, 1)
-                )
+        "FILEUPLOAD" | "FILEUPLOADALL" => {
+            let param_names = builtin_param_names(&upper).unwrap();
+            let mut named: Vec<_> = param_names
+                .iter()
+                .zip(args)
+                .filter(|(_, value)| value.as_str() != "null")
+                .map(|(param, value)| format!("{}: {}", param, value))
+                .collect();
+            let single = upper == "FILEUPLOAD";
+            if single && args.get(1).is_none_or(|field| field == "null") {
+                named.push("filefield: null".to_string());
             }
-        }
-        "FILEUPLOADALL" => {
-            if args.len() >= 2 {
-                format!(
-                    "\\Cf\\file_upload_all({}, {})",
-                    get(args, 0),
-                    get(args, 1)
-                )
-            } else {
-                format!("\\Cf\\file_upload_all({}, 'error', null)", get(args, 0))
+            let strict_index = if single { 4 } else { 3 };
+            if args.get(strict_index).is_none_or(|strict| strict == "null") {
+                named.push("strict: true".to_string());
             }
+            let helper = if single { "file_upload" } else { "file_upload_all" };
+            format!("\\Cf\\{}({})", helper, named.join(", "))
         }
         "DIRECTORYEXISTS" => format!("\\Cf\\directory_exists({})", get(args, 0)),
         "DIRECTORYCREATE" => {
@@ -482,30 +464,8 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "OBJECTSAVE" => format!("\\Cf\\object_save({}, {})", get(args, 0), get(args, 1)),
         "OBJECTLOAD" => format!("\\Cf\\object_load({})", get(args, 0)),
         "OBJECTEQUALS" => format!("\\Cf\\object_equals({}, {})", get(args, 0), get(args, 1)),
-        "ENCRYPTBINARY" => {
-            if args.len() > 2 {
-                format!(
-                    "\\Cf\\encrypt_binary({}, {}, {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2)
-                )
-            } else {
-                format!("\\Cf\\encrypt_binary({}, {})", get(args, 0), get(args, 1))
-            }
-        }
-        "DECRYPTBINARY" => {
-            if args.len() > 2 {
-                format!(
-                    "\\Cf\\decrypt_binary({}, {}, {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2)
-                )
-            } else {
-                format!("\\Cf\\decrypt_binary({}, {})", get(args, 0), get(args, 1))
-            }
-        }
+        "ENCRYPTBINARY" => format!("\\Cf\\encrypt_binary({})", args.join(", ")),
+        "DECRYPTBINARY" => format!("\\Cf\\decrypt_binary({})", args.join(", ")),
         "ASTYPE" => format!("\\Cf\\as_type({}, {})", get(args, 0), get(args, 1)),
         "ISTIMESPAN" => format!("\\Cf\\is_timespan({})", get(args, 0)),
         "ISXMLROOT" => format!("\\Cf\\is_xml_root({})", get(args, 0)),
@@ -618,7 +578,6 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "CHARSETENCODE" => format!("\\Cf\\charset_encode({}, {})", get(args, 0), get(args, 1)),
         "CHARSETDECODE" => format!("\\Cf\\charset_decode({}, {})", get(args, 0), get(args, 1)),
         "DOLLARFORMAT" => format!("'$' . number_format({}, 2)", get(args, 0)),
-        "DECIMALFORMAT" => format!("number_format({}, 2)", get(args, 0)),
         "FORMATBASEN" => format!("base_convert({}, 10, {})", get(args, 0), get(args, 1)),
         "INPUTBASEN" => format!("base_convert({}, {}, 10)", get(args, 0), get(args, 1)),
         "JSFORMAT" | "JSSTRINGFORMAT" => format!("\\Cf\\js_string_format({})", get(args, 0)),
@@ -878,10 +837,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
 
         // ─── List Functions ───────────────────────────────────────────────────
-        "LISTAPPEND" => {
-            let delim = if args.len() > 2 { get(args, 2) } else { "\",\"".to_string() };
-            format!("implode({1}, array_merge(explode({1}, {0}), [{2}]))", get(args, 0), delim, get(args, 1))
-        }
+        "LISTAPPEND" => format!(r"\Cf\list_append({})", args.join(", ")),
         "LISTLEN" | "LISTLENGTH" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
             format!("count(explode({}, {}))", delim, get(args, 0))
@@ -891,32 +847,18 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             // CF is 1-based
             format!("explode({}, {})[{} - 1]", delim, get(args, 0), get(args, 1))
         }
-        // Returns bool (truthy like CF's non-zero find) — plain in_array, not a Cf helper.
-        "LISTFIND" => {
-            let delim = if args.len() > 2 {
-                get(args, 2)
-            } else {
-                "\",\"".to_string()
-            };
-            format!(
-                "in_array({}, explode({}, {}), true)",
-                get(args, 1),
-                delim,
-                get(args, 0)
-            )
-        }
-        "LISTFINDNOCASE" => {
-            let delim = if args.len() > 2 {
-                get(args, 2)
-            } else {
-                "\",\"".to_string()
-            };
-            format!(
-                "in_array(strtolower({}), array_map('strtolower', explode({}, {})), true)",
-                get(args, 1),
-                delim,
-                get(args, 0)
-            )
+        "LISTFIND" | "LISTFINDNOCASE" => {
+            let mut params = vec![get(args, 0), get(args, 1)];
+            if let Some(delim) = args.get(2).filter(|s| s.as_str() != "null") {
+                params.push(delim.clone());
+            }
+            if upper == "LISTFINDNOCASE" {
+                params.push("nocase: true".into());
+            }
+            if let Some(include_empty) = args.get(3) {
+                params.push(format!("includeEmptyFields: {}", include_empty));
+            }
+            format!("\\Cf\\list_find({})", params.join(", "))
         }
         "LISTCONTAINS" => {
             if args.len() > 2 {
@@ -1160,39 +1102,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("\\Cf\\list_sort({})", get(args, 0))
             }
         }
-        "LISTTOARRAY" => {
-            let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
-            // Third arg includeEmptyFields: default false in CF (skip empties)
-            if args.len() > 2 {
-                format!(
-                    "(({}) ? explode({}, {}) : array_values(array_filter(explode({}, {}), function($p) {{ return $p !== ''; }})))",
-                    get(args, 2),
-                    delim,
-                    get(args, 0),
-                    delim,
-                    get(args, 0)
-                )
-            } else {
-                format!(
-                    "array_values(array_filter(explode({}, {}), function($p) {{ return $p !== ''; }}))",
-                    delim,
-                    get(args, 0)
-                )
-            }
-        }
-        "LISTFIRST" => {
-            let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
-            format!("explode({}, {})[0]", delim, get(args, 0))
-        }
-        "LISTLAST" => {
-            let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
-            // listLast(path, ".") → pathinfo extension (common Masa/CGI pattern).
-            if delim.trim() == "\".\"" || delim.trim() == "'.'" {
-                format!("pathinfo({}, PATHINFO_EXTENSION)", get(args, 0))
-            } else {
-                format!("end(explode({}, {}))", delim, get(args, 0))
-            }
-        }
+        "LISTTOARRAY" => format!(r"\Cf\list_to_array({})", args.join(", ")),
+        "LISTFIRST" => format!(r"\Cf\list_first({})", args.join(", ")),
+        "LISTLAST" => format!(r"\Cf\list_last({})", args.join(", ")),
         "LISTREST" => {
             let delim = if args.len() > 1 { get(args, 1) } else { "\",\"".to_string() };
             format!("implode({1}, array_slice(explode({1}, {0}), 1))", get(args, 0), delim)
@@ -1232,7 +1144,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "QUERYEXECUTE" => {
             if args.len() >= 3 {
                 format!(
-                    "\\Cf\\query_execute({}, {}, {})",
+                    "\\Cf\\query_execute({}, {}, {}, get_defined_vars())",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
@@ -1439,7 +1351,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
             let st = get(args, 0);
             let key = get(args, 1);
             // `structKeyExists(arguments, "entry")` → `$entry !== null` (omit vs passed).
-            if st == "$arguments" {
+            if st == crate::codegen::emit_ctx::arguments_scope_php() {
                 if let Some(name) = php_string_literal_contents(&key) {
                     let id = crate::codegen::emit_ctx::php_ident(name);
                     if crate::codegen::emit_ctx::is_formal(&id) {
@@ -1449,14 +1361,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                     }
                 }
             }
-            // Literal keys lowercased at transpile; dynamic keys rely on Struct CI / plain lowercase bags.
-            if let Some(name) = php_string_literal_contents(&key) {
-                let k = crate::codegen::emit_ctx::php_struct_key(name);
-                let esc = k.replace('\\', "\\\\").replace('\'', "\\'");
-                format!("isset({}['{}'])", st, esc)
-            } else {
-                format!("isset({}[{}])", st, key)
-            }
+            // Always runtime helper — CF also accepts components (method/property exists).
+            // `isset($obj['x'])` fatals on non-ArrayAccess objects.
+            format!("\\Cf\\struct_key_exists({}, {})", st, key)
         }
         "STRUCTKEYLIST" => {
             let delim = if args.len() > 1 {
@@ -1547,20 +1454,51 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "DUPLICATE" => format!("\\Cf\\duplicate({})", get(args, 0)),
 
         // ─── Type-Check Functions ─────────────────────────────────────────────
+        "ISARRAY" if args.len() > 1 => {
+            format!("\\Cf\\array_has_dimension({}, {})", get(args, 0), get(args, 1))
+        }
         "ISARRAY" => format!("\\Cf\\is_list({})", get(args, 0)),
         "ISSTRUCT" => format!("\\Cf\\is_structish({})", get(args, 0)),
         "ISNUMERIC" => format!("is_numeric({})", get(args, 0)),
         // ISBOOLEAN mapped below via is_boolean_cf
         "ISSIMPLEVALUE" => format!("(!is_array({}) && !is_object({}))", get(args, 0), get(args, 0)),
         "ISDEFINED" => {
+            // `isDefined("Arguments.foo")` with declared formal → `$foo !== null`.
+            let first_arg = get(args, 0);
+            let first_trim = first_arg.trim();
+            if let Some(path) = first_trim
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    first_trim
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+            {
+                if let Some(rest) = path
+                    .strip_prefix("Arguments.")
+                    .or_else(|| path.strip_prefix("arguments."))
+                {
+                    let ident = crate::codegen::emit_ctx::php_ident(rest);
+                    if crate::codegen::emit_ctx::is_formal(&ident) {
+                        return Some(format!("(${} !== null)", ident));
+                    }
+                }
+            }
             // Pass caller locals so bare / dotted names like onApplicationStart and
             // sessionData.mura.showTrace resolve (CF isDefined looks in variables scope).
-            format!("\\Cf\\is_defined({}, \\get_defined_vars())", get(args, 0))
+            let scope = crate::codegen::emit_ctx::arguments_scope_php();
+            if scope == "$arguments" {
+                format!("\\Cf\\is_defined({}, \\get_defined_vars())", get(args, 0))
+            } else {
+                format!("\\Cf\\is_defined({}, \\get_defined_vars(), {scope} ?? [])", get(args, 0))
+            }
         }
         "ISNULL" => format!("is_null({})", get(args, 0)),
         "ISOBJECT" => format!("is_object({})", get(args, 0)),
         "ISQUERY" => format!("\\Cf\\is_query({})", get(args, 0)),
         "ISCUSTOMFUNCTION" => format!("is_callable({})", get(args, 0)),
+        "ISCLOSURE" => format!("({} instanceof \\Closure)", get(args, 0)),
         "ARGUMENTCOUNT" => "\\func_num_args()".to_string(),
         "INVOKE" => {
             if args.len() >= 3 {
@@ -1586,6 +1524,9 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
 
         // ─── Encoding / security helpers ──────────────────────────────────────
+        "ESAPIENCODE" => {
+            format!("\\Cf\\esapi_encode({}, {})", get(args, 0), get(args, 1))
+        },
         "ENCODEFORHTML" => format!("\\Cf\\encode_for_html({})", get(args, 0)),
         "ENCODEFORHTMLATTRIBUTE" => format!(
             "\\Cf\\encode_for_html_attribute({})",
@@ -1593,11 +1534,11 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         ),
         "ENCODEFORJAVASCRIPT" | "ENCODEFORJS" => {
             format!("\\Cf\\encode_for_javascript({})", get(args, 0))
-        }
+        },
         "ENCODEFORURL" => format!("rawurlencode((string)({}))", get(args, 0)),
         "ENCODEFORXML" | "ENCODEFORXMLATTRIBUTE" => {
             format!("\\Cf\\encode_for_xml({})", get(args, 0))
-        }
+        },
         "ENCODEFORCSS" => format!("\\Cf\\encode_for_css({})", get(args, 0)),
         "ENCODEFORXPATH" => format!("\\Cf\\encode_for_xpath({})", get(args, 0)),
         "ENCODEFORLDAP" => format!("\\Cf\\encode_for_ldap({})", get(args, 0)),
@@ -1682,14 +1623,11 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         "CACHEGETALLIDS" => "\\Cf\\Cache::getAllIds()".to_string(),
 
         // ─── File streaming ───────────────────────────────────────────────────
-        "FILEOPEN" => {
-            if args.len() > 1 {
-                format!("\\Cf\\file_open({}, {})", get(args, 0), get(args, 1))
-            } else {
-                format!("\\Cf\\file_open({})", get(args, 0))
-            }
-        }
+        "FILEOPEN" => format!("\\Cf\\file_open({})", args.join(", ")),
         "FILEREADLINE" => format!("\\Cf\\file_read_line({})", get(args, 0)),
+        "FILEWRITELINE" => format!("\\Cf\\file_write_line({}, {})", get(args, 0), get(args, 1)),
+        "FILESEEK" => format!("\\Cf\\file_seek({}, {})", get(args, 0), get(args, 1)),
+        "FILESKIPBYTES" => format!("\\Cf\\file_skip_bytes({}, {})", get(args, 0), get(args, 1)),
         "FILECLOSE" => format!("\\Cf\\file_close({})", get(args, 0)),
         "FILEISEOF" => format!("\\Cf\\file_is_eof({})", get(args, 0)),
 
@@ -1720,7 +1658,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
                 format!("\\Cf\\location({})", get(args, 0))
             }
         }
-        "ECHO" => format!("echo {}", get(args, 0)),
+        "ECHO" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
         "ABORT" => {
             if args.is_empty() {
                 "\\Cf\\cf_abort()".to_string()
@@ -1792,7 +1730,7 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 
         // ─── Utility Functions ────────────────────────────────────────────────
         "WRITELOG" => format!("error_log({})", get(args, 0)),
-        "WRITEOUTPUT" => format!("echo {}", get(args, 0)),
+        "WRITEOUTPUT" => format!("echo \\Cf\\Value::string({})", get(args, 0)),
         "SERIALIZEJSON" => {
             if args.len() > 1 {
                 format!(
@@ -1859,55 +1797,24 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
         }
         "TOBASE64" => format!("base64_encode({})", get(args, 0)),
         "TOBINARY" => format!("new \\Cf\\Binary(base64_decode({}))", get(args, 0)),
-        // CF: hash(string [, algorithm [, encoding]]) — default algorithm MD5.
-        // PHP: hash(algo, data).
+        // CF: Hash(string [, algorithm [, encoding]]) — default MD5 / CFMX_COMPAT.
+        // Emit \\Cf\\hash_cf so blank / CF algo names never hit PHP hash() ValueError.
         "HASH" => {
             if args.len() <= 1 {
-                format!("hash('md5', {})", get(args, 0))
+                format!("\\Cf\\hash_cf({})", get(args, 0))
+            } else if args.len() == 2 {
+                format!("\\Cf\\hash_cf({}, {})", get(args, 0), get(args, 1))
             } else {
-                format!("hash({}, {})", get(args, 1), get(args, 0))
-            }
-        }
-        "ENCRYPT" => {
-            if args.len() > 3 {
                 format!(
-                    "\\Cf\\encrypt({}, {}, {}, {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2),
-                    get(args, 3)
-                )
-            } else if args.len() > 2 {
-                format!(
-                    "\\Cf\\encrypt({}, {}, {})",
+                    "\\Cf\\hash_cf({}, {}, {})",
                     get(args, 0),
                     get(args, 1),
                     get(args, 2)
                 )
-            } else {
-                format!("\\Cf\\encrypt({}, {})", get(args, 0), get(args, 1))
             }
         }
-        "DECRYPT" => {
-            if args.len() > 3 {
-                format!(
-                    "\\Cf\\decrypt({}, {}, {}, {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2),
-                    get(args, 3)
-                )
-            } else if args.len() > 2 {
-                format!(
-                    "\\Cf\\decrypt({}, {}, {})",
-                    get(args, 0),
-                    get(args, 1),
-                    get(args, 2)
-                )
-            } else {
-                format!("\\Cf\\decrypt({}, {})", get(args, 0), get(args, 1))
-            }
-        }
+        "ENCRYPT" => format!("\\Cf\\encrypt({})", args.join(", ")),
+        "DECRYPT" => format!("\\Cf\\decrypt({})", args.join(", ")),
         "GENERATESECRETKEY" => {
             if args.len() > 1 {
                 format!(
@@ -2643,6 +2550,18 @@ pub fn map_function(name: &str, args: &[String]) -> Option<String> {
 /// CF named-parameter order for builtins (lowercase names).
 fn builtin_param_names(name: &str) -> Option<&'static [&'static str]> {
     Some(match name.to_uppercase().as_str() {
+        "ARRAYNEW" => &["dimension"],
+        "FILEOPEN" => &["file", "mode", "charset", "seekable"],
+        "FILEREAD" => &["file", "charset"],
+        "FILEWRITE" => &["file", "data", "charset"],
+        "FILEREADLINE" | "FILECLOSE" | "FILEISEOF" => &["file"],
+        "FILEWRITELINE" => &["file", "text"],
+        "FILESEEK" => &["file", "pos"],
+        "FILESKIPBYTES" => &["file", "len"],
+        "FILEUPLOAD" => &["destination", "filefield", "accept", "nameconflict", "strict", "allowedextensions"],
+        "FILEUPLOADALL" => &["destination", "accept", "nameconflict", "strict"],
+        "ENCRYPT" | "DECRYPT" => &["string", "key", "algorithm", "encoding", "ivorsalt", "iterations"],
+        "ENCRYPTBINARY" | "DECRYPTBINARY" => &["bytes", "key", "algorithm", "ivorsalt", "iterations"],
         "ARRAYAPPEND" => &["array", "value", "merge"],
         "ARRAYPREPEND" => &["array", "value"],
         "ARRAYLEN" | "ARRAYLENGTH" => &["array"],
@@ -2669,20 +2588,26 @@ fn builtin_param_names(name: &str) -> Option<&'static [&'static str]> {
         "LSDATEFORMAT" | "LSTIMEFORMAT" | "LSDATETIMEFORMAT" => &["date", "mask"],
         "LSNUMBERFORMAT" | "LSCURRENCYFORMAT" | "LSEUROCURRENCYFORMAT" => &["number", "type"],
         "LISTFIRST" | "LISTLAST" | "LISTLEN" => &["list", "delimiters"],
+        "LISTAPPEND" => &["list", "value", "delimiter", "includeemptyfields"],
+        "LISTTOARRAY" => &["list", "delimiter", "includeemptyfields", "multicharacterdelimiter"],
+        "LISTFIND" | "LISTFINDNOCASE" => &["list", "value", "delimiters", "includeemptyfields"],
         "LISTGETAT" | "LISTSETAT" => &["list", "position", "value", "delimiters"],
         "MID" => &["string", "start", "count"],
         "LEFT" | "RIGHT" => &["string", "count"],
         "REPLACE" | "REPLACENOCASE" => &["string", "substring1", "substring2", "scope"],
         "REFIND" | "REFINDNOCASE" => &["reg_expression", "string", "start", "returnsubexpressions"],
         "REREPLACE" | "REREPLACENOCASE" => &["string", "reg_expression", "substring", "scope"],
-        "UCASE" | "LCASE" | "TRIM" | "LEN" | "REVERSE" => &["string"],
+        "UCASE" | "LCASE" | "TRIM" | "REVERSE" => &["string"],
+        "LEN" | "LENGTH" => &["value"],
+        "SERIALIZEJSON" => &["data", "queryformat"],
         "VAL" | "ASC" | "CHR" | "SGN" | "SIGN" | "ABS" | "SQR" | "SQRT" | "LOG" | "LOG10"
         | "EXP" | "INT" | "FIX" | "SIN" | "COS" | "TAN" => &["number"],
         "MAX" | "MIN" => &["number1", "number2"],
         "NUMBERFORMAT" => &["number", "mask"],
         "YESNOFORMAT" | "TRUEFALSEFORMAT" | "DECIMALFORMAT" => &["value"],
         "ISDEFINED" => &["variable"],
-        "ISARRAY" | "ISSTRUCT" | "ISQUERY" | "ISBOOLEAN" | "ISNUMERIC" | "ISDATE" | "ISBINARY"
+        "ISARRAY" => &["value", "dimension"],
+        "ISSTRUCT" | "ISQUERY" | "ISBOOLEAN" | "ISNUMERIC" | "ISDATE" | "ISBINARY"
         | "ISNULL" | "ISOBJECT" | "ISCUSTOMFUNCTION" | "ISCLOSURE" => &["value"],
         "TOBINARY" | "TOBASE64" => &["data"],
         "INVOKE" => &["name", "arguments"],
@@ -2710,6 +2635,24 @@ pub fn resolve_named_args(name: &str, named: &[(String, String)]) -> Option<Vec<
         } else {
             // Aliases
             let alias = match (name.to_uppercase().as_str(), key.as_str()) {
+                ("ARRAYNEW", "dimensions") => Some(0),
+                ("ISARRAY", "object") => Some(0),
+                ("ISARRAY", "number") => Some(1),
+                ("LEN" | "LENGTH", "string" | "object") => Some(0),
+                ("SERIALIZEJSON", "var") => Some(0),
+                ("SERIALIZEJSON", "serializequerybycolumns") => Some(1),
+                ("LISTFIND" | "LISTFINDNOCASE", "delimiter") => Some(2),
+                ("LISTTOARRAY", "delimiters") => Some(1),
+                ("LISTAPPEND", "delimiters") => Some(2),
+                ("FILEOPEN" | "FILEREAD" | "FILEWRITE", "filepath") => Some(0),
+                ("FILEREAD" | "FILEWRITE" | "FILEREADLINE" | "FILEWRITELINE" | "FILECLOSE"
+                    | "FILEISEOF" | "FILESEEK" | "FILESKIPBYTES", "fileobj" | "fileobject") => Some(0),
+                ("FILEREAD", "buffersize") => Some(1),
+                ("FILEWRITELINE", "data") => Some(1),
+                ("ENCRYPT" | "DECRYPT", "iv_salt" | "ivsalt") => Some(4),
+                ("ENCRYPTBINARY" | "DECRYPTBINARY", "iv_salt" | "ivsalt") => Some(3),
+                ("DECRYPT", "encryptedstring" | "encrypted_string") => Some(0),
+                ("ENCRYPTBINARY" | "DECRYPTBINARY", "binary") => Some(0),
                 ("ARRAYAPPEND", "element") => Some(1usize),
                 ("DATEADD", "datepart") => Some(0),
                 ("STRUCTKEYEXISTS", "key") => Some(1),
@@ -2783,6 +2726,7 @@ pub fn is_known_cf_builtin(name: &str) -> bool {
             | "SETPROFILESTRING" | "GETPROFILESECTIONS" | "GETBUILTINFUNCTION"
         // ── file streaming / upload ──
         | "FILEOPEN" | "FILEREAD" | "FILEREADLINE" | "FILEWRITE" | "FILEAPPEND"
+            | "FILEWRITELINE" | "FILESEEK" | "FILESKIPBYTES"
             | "FILECLOSE" | "FILEISEOF" | "FILEEXISTS" | "FILECOPY" | "FILEMOVE"
             | "FILEDELETE" | "FILEUPLOAD" | "FILEUPLOADALL" | "FILEINFO"
             | "FILESETACCESSMODE" | "FILESETATTRIBUTE" | "FILESETLASTMODIFIED"
@@ -2958,7 +2902,7 @@ fn isdefined_root_php(root_cf: &str) -> String {
         "application" => "$application".to_string(),
         "request" => "$request".to_string(),
         "cgi" | "server" => "$_SERVER".to_string(),
-        "arguments" => "$arguments".to_string(),
+        "arguments" => crate::codegen::emit_ctx::arguments_scope_php(),
         "local" => "$local".to_string(),
         "attributes" => "$attributes".to_string(),
         "variables" => "$variables".to_string(),
@@ -2987,6 +2931,41 @@ mod tests {
     fn array_append() {
         let r = map_function("ArrayAppend", &["$arr".to_string(), "$val".to_string()]);
         assert_eq!(r, Some("\\Cf\\array_append($arr, $val)".to_string()));
+    }
+
+    #[test]
+    fn list_last_slash_uses_basename() {
+        let r = map_function("ListLast", &["$path".to_string(), "\"/\"".to_string()]);
+        assert_eq!(
+            r,
+            Some("basename(rtrim(str_replace('\\\\', '/', (string)($path)), '/'))".to_string())
+        );
+        assert!(
+            !r.as_ref().unwrap().contains("end(explode"),
+            "end(explode(...)) is invalid PHP (by-ref)"
+        );
+        assert!(
+            !r.as_ref().unwrap().contains("\\Cf\\list_last"),
+            "should not emit Cf\\list_last helper"
+        );
+    }
+
+    #[test]
+    fn list_last_dot_uses_pathinfo() {
+        let r = map_function("ListLast", &["$path".to_string(), "\".\"".to_string()]);
+        assert_eq!(
+            r,
+            Some("pathinfo($path, PATHINFO_EXTENSION)".to_string())
+        );
+    }
+
+    #[test]
+    fn list_first_skips_empty_segments() {
+        let r = map_function("ListFirst", &["$list".to_string(), "\",\"".to_string()]);
+        let s = r.expect("ListFirst maps");
+        assert!(s.contains("array_filter"));
+        assert!(s.contains("explode"));
+        assert!(!s.contains("\\Cf\\list_first"));
     }
 
     #[test]

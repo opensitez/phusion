@@ -2,16 +2,111 @@
 /** Cf runtime group: array — source of truth; embedded into phusion. */
 namespace Cf;
 
+/** An explicitly dimensioned CF array, stored with native PHP offsets. */
+final class DimensionedArray extends \ArrayObject
+{
+    public function __construct(private int $dimension)
+    {
+        parent::__construct([]);
+    }
+
+    public function getDimension(): int
+    {
+        return $this->dimension;
+    }
+
+    public function offsetGet(mixed $key): mixed
+    {
+        $key = self::position($key);
+        if (!parent::offsetExists($key)) {
+            if ($this->dimension === 1) {
+                throw new ExpressionException('Array index out of range');
+            }
+            $this->fillThrough($key);
+        }
+        return parent::offsetGet($key);
+    }
+
+    public function offsetSet(mixed $key, mixed $value): void
+    {
+        $key = $key === null ? $this->count() : self::position($key);
+        $this->checkElement($value);
+        $this->fillThrough($key - 1);
+        parent::offsetSet($key, $value);
+    }
+
+    public function exchangeArray(array|object $array): array
+    {
+        $items = \array_values(as_array($array));
+        foreach ($items as $key => $value) {
+            if ($value === null && $this->dimension > 1) {
+                $items[$key] = $this->emptyElement();
+            } else {
+                $this->checkElement($value);
+            }
+        }
+        return parent::exchangeArray($items);
+    }
+
+    private static function position(mixed $key): int
+    {
+        if (!(\is_int($key) || (\is_string($key) && \preg_match('/^\d+$/D', $key))) || (int) $key < 0) {
+            throw new ExpressionException('Invalid array index');
+        }
+        return (int) $key;
+    }
+
+    private function checkElement(mixed $value): void
+    {
+        if ($this->dimension > 1 && !array_has_dimension($value, $this->dimension - 1)) {
+            throw new ExpressionException('Expected an array with ' . ($this->dimension - 1) . ' dimensions');
+        }
+    }
+
+    private function fillThrough(int $key): void
+    {
+        for ($i = $this->count(); $i <= $key; ++$i) {
+            parent::offsetSet($i, $this->emptyElement());
+        }
+    }
+
+    private function emptyElement(): mixed
+    {
+        return $this->dimension === 1 ? null : new self($this->dimension - 1);
+    }
+}
+
+function array_new($dimension = 1): \ArrayObject
+{
+    if (!\is_numeric($dimension) || (int) $dimension > 3) {
+        throw new ExpressionException('Array dimension must be between 1 and 3');
+    }
+    $dimension = (int) $dimension;
+    return $dimension <= 1 ? new \ArrayObject([]) : new DimensionedArray($dimension);
+}
+
+function array_has_dimension($array, $dimension): bool
+{
+    if ($array instanceof DimensionedArray) {
+        return $array->getDimension() === (int) $dimension;
+    }
+    return (int) $dimension === 1 && is_list($array);
+}
+
 /** Length of CF array / binary (byte string). */
 function array_len($arr)
 {
+    if ($arr === null || $arr === false || $arr === '') {
+        return 0;
+    }
     if ($arr instanceof Binary) {
         return \strlen($arr->bytes);
     }
     if (\is_string($arr)) {
         return \strlen($arr);
     }
-    return \count(as_array($arr));
+    $a = as_array($arr);
+    return \is_countable($a) ? \count($a) : 0;
 }
 function array_sort($arr, $sort = 'text', $order = 'asc') { $data = as_array($arr); $sort = \strtolower((string)$sort); $desc = \strtolower((string)$order) === 'desc'; if ($sort === 'numeric') { \usort($data, function($x,$y){ return ((float)$x <=> (float)$y); }); } elseif ($sort === 'textnocase') { \usort($data, function($x,$y){ return \strcasecmp((string)$x,(string)$y); }); } else { \usort($data, function($x,$y){ return \strcmp((string)$x,(string)$y); }); } if ($desc) $data = array_reverse($data); if ($arr instanceof \ArrayObject) { $arr->exchangeArray($data); } else { foreach ($data as $i => $v) { $arr[$i] = $v; } \array_splice($arr, \count($data)); } return true; }
 /** Positions are PHP 0-based (codegen folds CF 1-based literals / emits `pos - 1`). */

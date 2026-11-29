@@ -220,15 +220,32 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
         return self::$instance;
     }
 
+    /** CF application scope keys are case-insensitive. */
+    private static function resolveKey(string $key): string
+    {
+        $data = self::$scopes[self::$current] ?? [];
+        if (\array_key_exists($key, $data)) {
+            return $key;
+        }
+        foreach ($data as $k => $_) {
+            if (\is_string($k) && \strcasecmp($k, $key) === 0) {
+                return $k;
+            }
+        }
+        return $key;
+    }
+
     public static function get(string $key, $default = null)
     {
         $data = &self::$scopes[self::$current];
-        return \array_key_exists($key, $data) ? $data[$key] : $default;
+        $k = self::resolveKey($key);
+        return \array_key_exists($k, $data) ? $data[$k] : $default;
     }
 
     public static function set(string $key, $value): void
     {
-        self::$scopes[self::$current][$key] = $value;
+        $k = self::resolveKey($key);
+        self::$scopes[self::$current][$k] = $value;
         self::persist();
     }
 
@@ -275,7 +292,9 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
 
     public function offsetExists($offset): bool
     {
-        return \array_key_exists($offset, self::$scopes[self::$current] ?? []);
+        $data = self::$scopes[self::$current] ?? [];
+        $k = self::resolveKey((string) $offset);
+        return \array_key_exists($k, $data);
     }
 
     #[\ReturnTypeWillChange]
@@ -284,21 +303,24 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
         if (!isset(self::$scopes[self::$current])) {
             self::$scopes[self::$current] = [];
         }
-        if (!\array_key_exists($offset, self::$scopes[self::$current])) {
-            self::$scopes[self::$current][$offset] = null;
+        $k = self::resolveKey((string) $offset);
+        if (!\array_key_exists($k, self::$scopes[self::$current])) {
+            self::$scopes[self::$current][$k] = null;
         }
-        return self::$scopes[self::$current][$offset];
+        return self::$scopes[self::$current][$k];
     }
 
     public function offsetSet($offset, $value): void
     {
-        self::$scopes[self::$current][$offset] = $value;
+        $k = self::resolveKey((string) $offset);
+        self::$scopes[self::$current][$k] = $value;
         self::persist();
     }
 
     public function offsetUnset($offset): void
     {
-        unset(self::$scopes[self::$current][$offset]);
+        $k = self::resolveKey((string) $offset);
+        unset(self::$scopes[self::$current][$k]);
         self::persist();
     }
 
@@ -481,38 +503,58 @@ final class Request implements \ArrayAccess, \IteratorAggregate, \Countable
         self::$instance = null;
     }
 
+    /** CF request scope keys are case-insensitive. */
+    private static function resolveKey(string $key): string
+    {
+        if (\array_key_exists($key, self::$data)) {
+            return $key;
+        }
+        foreach (self::$data as $k => $_) {
+            if (\is_string($k) && \strcasecmp($k, $key) === 0) {
+                return $k;
+            }
+        }
+        return $key;
+    }
+
     public static function get(string $key, $default = null)
     {
-        return \array_key_exists($key, self::$data) ? self::$data[$key] : $default;
+        $k = self::resolveKey($key);
+        return \array_key_exists($k, self::$data) ? self::$data[$k] : $default;
     }
 
     public static function set(string $key, $value): void
     {
-        self::$data[$key] = $value;
+        $k = self::resolveKey($key);
+        self::$data[$k] = $value;
     }
 
     public function offsetExists($offset): bool
     {
-        return \array_key_exists($offset, self::$data);
+        $k = self::resolveKey((string) $offset);
+        return \array_key_exists($k, self::$data);
     }
 
     #[\ReturnTypeWillChange]
     public function &offsetGet($offset)
     {
-        if (!\array_key_exists($offset, self::$data)) {
-            self::$data[$offset] = null;
+        $k = self::resolveKey((string) $offset);
+        if (!\array_key_exists($k, self::$data)) {
+            self::$data[$k] = null;
         }
-        return self::$data[$offset];
+        return self::$data[$k];
     }
 
     public function offsetSet($offset, $value): void
     {
-        self::$data[$offset] = $value;
+        $k = self::resolveKey((string) $offset);
+        self::$data[$k] = $value;
     }
 
     public function offsetUnset($offset): void
     {
-        unset(self::$data[$offset]);
+        $k = self::resolveKey((string) $offset);
+        unset(self::$data[$k]);
     }
 
     public function getIterator(): \Traversable
@@ -648,6 +690,10 @@ final class Kernel
     /** Idempotent boot from a page/script — generated files call this once after bootstrap. */
     public static function ensure($startDir = null)
     {
+        // dbUpdates/*.php call ensure() after require bootstrap — no-op while applying schema.
+        if (!empty($GLOBALS['PHUSION_SKIP_KERNEL_ENSURE'])) {
+            return self::$hooks;
+        }
         if (self::$booting) {
             return self::$hooks;
         }
@@ -749,20 +795,17 @@ final class Kernel
             self::$webRoot = $GLOBALS['web_root'];
             $web = self::$webRoot;
             $start = $startDir ?: $root;
-            // Prefer the app-root Application.php over nested config/core copies.
-            $path = null;
-            foreach (['Application.php', 'application.php'] as $f) {
-                $cand = \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . $f;
-                if (\is_file($cand)) {
-                    $path = $cand;
-                    break;
-                }
-            }
-            if ($path === null) {
-                $path = find_application($start, $web);
-            }
+            // CF: Application.cfc nearest the requested template wins (admin/ vs site root).
+            // Walk up from startDir first; fall back to app-root Application.php.
+            $path = find_application($start, $web);
             if ($path === null && \strcasecmp(norm_path($start), norm_path($root)) !== 0) {
-                $path = find_application($root, $web);
+                foreach (['Application.php', 'application.php'] as $f) {
+                    $cand = \rtrim((string) $root, '/\\') . DIRECTORY_SEPARATOR . $f;
+                    if (\is_file($cand)) {
+                        $path = $cand;
+                        break;
+                    }
+                }
             }
             // CF cgi.* is always defined; normalize before Application::__construct
             // reads PATH_INFO / HTTP_USER_AGENT / HTTPS.
@@ -795,6 +838,8 @@ final class Kernel
         $startDir = \is_file($targetPath) ? \dirname($targetPath) : (\is_dir(\dirname($targetPath)) ? \dirname($targetPath) : $appRoot);
         $GLOBALS['web_root'] = $GLOBALS['web_root'] ?? $appRoot;
         $app = self::boot($appRoot, $startDir);
+        // The entry template can call ensure() while a hook is still running.
+        self::$lifecycleDone = true;
         ensure_component_autoload();
         $appName = (string) (self::$appName ?: ($GLOBALS['app_name'] ?? 'default'));
         try {
@@ -966,6 +1011,8 @@ function component_roots()
 
 function resolve_component_path($name)
 {
+    static $filesByRoot = [];
+
     $name = \str_replace(['\\', '/'], '.', (string) $name);
     $parts = \array_values(\array_filter(\explode('.', $name), function ($p) {
         return $p !== '';
@@ -974,12 +1021,12 @@ function resolve_component_path($name)
         return null;
     }
     $leaf = \end($parts);
-    // Prefer Stem.php; also Stem.class.php when a same-name .cfm claimed Stem.php.
+    // A same-name page owns Stem.php when a component has Stem.class.php.
     $relVariants = [
-        \implode('/', $parts) . '.php',
         \implode('/', $parts) . '.class.php',
+        \implode('/', $parts) . '.php',
     ];
-    $baseVariants = [$leaf . '.php', $leaf . '.class.php'];
+    $baseVariants = [$leaf . '.class.php', $leaf . '.php'];
 
     $roots = component_roots();
     // Prefix dotted name with each CF mapping (mura.bean.X → /mura/bean/X under mapping).
@@ -1000,8 +1047,8 @@ function resolve_component_path($name)
             if ($log !== '' && \stripos(\implode('.', $parts), $log . '.') === 0) {
                 $rest = \array_slice($parts, \count(\explode('.', $log)));
                 if ($rest) {
-                    $relVariants[] = \implode('/', $rest) . '.php';
                     $relVariants[] = \implode('/', $rest) . '.class.php';
+                    $relVariants[] = \implode('/', $rest) . '.php';
                 }
             }
         }
@@ -1025,19 +1072,32 @@ function resolve_component_path($name)
         if (!\is_dir($root)) {
             continue;
         }
-        try {
-            $it = new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS);
-            $rit = new \RecursiveIteratorIterator($it);
-            foreach ($rit as $f) {
-                $fn = $f->getFilename();
-                foreach ($baseVariants as $base) {
-                    if (\strcasecmp($fn, $base) === 0) {
-                        return $f->getPathname();
+        // Reuse the recursive search within this request. Keep the first
+        // matching file in traversal order, including when both suffixes exist.
+        if (!isset($filesByRoot[$root])) {
+            $files = [];
+            try {
+                $directory = new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS);
+                foreach (new \RecursiveIteratorIterator($directory) as $file) {
+                    $filename = \strtolower($file->getFilename());
+                    if (\str_ends_with($filename, '.php') && !isset($files[$filename])) {
+                        $files[$filename] = [$file->getPathname(), \count($files)];
                     }
                 }
+            } catch (\Throwable $e) {
+                // Keep matches found before an unreadable directory.
             }
-        } catch (\Throwable $e) {
-            // ignore unreadable roots
+            $filesByRoot[$root] = $files;
+        }
+        $first = null;
+        foreach ($baseVariants as $base) {
+            $match = $filesByRoot[$root][\strtolower($base)] ?? null;
+            if ($match !== null && ($first === null || $match[1] < $first[1])) {
+                $first = $match;
+            }
+        }
+        if ($first !== null && \is_file($first[0])) {
+            return $first[0];
         }
     }
     return null;
@@ -1055,20 +1115,55 @@ function ensure_component_autoload(): void
         if ($class === '' || \stripos($class, 'App\\') !== 0) {
             return;
         }
+        if (\class_exists($class, false) || \interface_exists($class, false)) {
+            return;
+        }
         $dotted = \str_replace('\\', '.', $class);
         // App.components.Greeter → try components.Greeter and Greeter
         $candidates = [$dotted];
         if (\stripos($dotted, 'App.') === 0) {
             $candidates[] = \substr($dotted, 4);
         }
+        // Mapping-style: App\mura\IniFile → also try under core\mura (physical mapping).
+        if (\preg_match('/^App\\\\([^\\\\]+)\\\\(.+)$/', $class, $m)) {
+            $candidates[] = $m[1] . '.' . \str_replace('\\', '.', $m[2]);
+            $candidates[] = 'core.' . $m[1] . '.' . \str_replace('\\', '.', $m[2]);
+            $candidates[] = 'core.setup.inc.' . $m[1] . '.' . \str_replace('\\', '.', $m[2]);
+        }
         $leaf = \strrchr($dotted, '.');
         if ($leaf !== false) {
             $candidates[] = \substr($leaf, 1);
         }
+        $candidates = \array_values(\array_unique($candidates));
         foreach ($candidates as $cand) {
-            if (load_component($cand)) {
+            if (!load_component($cand)) {
+                continue;
+            }
+            if (\class_exists($class, false) || \interface_exists($class, false)) {
                 return;
             }
+            // File loaded under a different FQCN (App\core\mura\X vs App\mura\X).
+            $resolved = find_class($cand);
+            if (\is_string($resolved) && $resolved !== '' && $resolved !== $class
+                && (\class_exists($resolved, false) || \interface_exists($resolved, false))) {
+                if (!\class_exists($class, false) && !\interface_exists($class, false)) {
+                    \class_alias($resolved, $class);
+                }
+                return;
+            }
+            // Also try App\core\… when request was App\mapping\…
+            if (\preg_match('/^App\\\\([^\\\\]+)\\\\(.+)$/', $class, $m)) {
+                foreach ([
+                    'App\\core\\' . $m[1] . '\\' . $m[2],
+                    'App\\core\\setup\\inc\\' . $m[1] . '\\' . $m[2],
+                ] as $alt) {
+                    if (\class_exists($alt, false) || \interface_exists($alt, false)) {
+                        \class_alias($alt, $class);
+                        return;
+                    }
+                }
+            }
+            return;
         }
     });
 }
@@ -1988,36 +2083,62 @@ function cf_name_to_fqcn($name): string
     return 'App\\' . \implode('\\', $parts);
 }
 
+/** True for PHP extension / internal classes (not App\ components). */
+function is_php_builtin_class(string $class): bool
+{
+    try {
+        $rc = new \ReflectionClass($class);
+        return $rc->isInternal();
+    } catch (\Throwable $e) {
+        return false;
+    }
+}
+
 function find_class($name)
 {
     $fqcn = cf_name_to_fqcn($name);
-    if (\class_exists($fqcn, false) || \interface_exists($fqcn, false)) {
+    if ((\class_exists($fqcn, false) || \interface_exists($fqcn, false)) && !is_php_builtin_class($fqcn)) {
         return $fqcn;
     }
     $declared = \array_merge(\get_declared_classes(), \get_declared_interfaces());
     foreach ($declared as $c) {
-        if (\strcasecmp($c, $fqcn) === 0) {
+        if (\strcasecmp($c, $fqcn) === 0 && !is_php_builtin_class($c)) {
             return $c;
         }
     }
-    // Leaf name match: App\components\Counter ↔ createObject("Counter")
+    // Leaf name match: App\components\Counter ↔ createObject("Counter").
+    // Never pick PHP builtins (ResourceBundle, Query, DateTime, …) — CF components
+    // live under App\ and collide case-insensitively with extension classes.
     $parts = \explode('.', \str_replace(['\\', '/'], '.', (string) $name));
     $want = \end($parts);
-    if (\class_exists($want, false) || \interface_exists($want, false)) {
-        return $want;
-    }
+    $appPref = [];
+    $other = [];
     foreach ($declared as $c) {
-        if (\strcasecmp($c, $want) === 0) {
-            return $c;
-        }
-        if (\strcasecmp($c, 'App\\' . $want) === 0) {
-            return $c;
+        if (is_php_builtin_class($c)) {
+            continue;
         }
         $leaf = \strrchr($c, '\\');
         $leaf = $leaf === false ? $c : \substr($leaf, 1);
-        if (\strcasecmp($leaf, $want) === 0) {
-            return $c;
+        if (\strcasecmp($leaf, $want) !== 0 && \strcasecmp($c, $want) !== 0 && \strcasecmp($c, 'App\\' . $want) !== 0) {
+            continue;
         }
+        if (\stripos($c, 'App\\') === 0) {
+            $appPref[] = $c;
+        } else {
+            $other[] = $c;
+        }
+    }
+    if ($appPref !== []) {
+        // Prefer App\core\… when both App\mura\X and App\core\mura\X exist.
+        foreach ($appPref as $c) {
+            if (\stripos($c, 'App\\core\\') === 0) {
+                return $c;
+            }
+        }
+        return $appPref[0];
+    }
+    if ($other !== []) {
+        return $other[0];
     }
     return $fqcn;
 }
@@ -2045,15 +2166,17 @@ function is_instance_of($obj, $type): bool
 
 function resolve_application_class($path): ?string
 {
-    foreach (['App\\Application', 'Application'] as $cls) {
-        if (\class_exists($cls, false)) {
-            return $cls;
-        }
-    }
+    $path = norm_path($path);
     $base = \pathinfo($path, PATHINFO_FILENAME);
-    foreach (\get_declared_classes() as $c) {
-        if (\strcasecmp($c, $base) === 0 || \strcasecmp($c, 'App\\' . $base) === 0) {
-            return $c;
+    foreach (\get_declared_classes() as $class) {
+        $separator = \strrpos($class, '\\');
+        $shortName = $separator === false ? $class : \substr($class, $separator + 1);
+        if (\strcasecmp($shortName, $base) !== 0) {
+            continue;
+        }
+        $declaration = (new \ReflectionClass($class))->getFileName();
+        if ($declaration !== false && norm_path($declaration) === $path) {
+            return $class;
         }
     }
     return null;
@@ -2509,6 +2632,11 @@ final class PageContext
 /** Minimal request facade used by PageContext. */
 final class PageRequest
 {
+    public function getScheme(): string
+    {
+        return request_is_secure() ? 'https' : 'http';
+    }
+
     public function getHeader(string $name): string
     {
         $key = 'HTTP_' . \strtoupper(\str_replace('-', '_', $name));

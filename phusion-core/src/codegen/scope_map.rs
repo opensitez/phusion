@@ -1,6 +1,8 @@
 use crate::codegen::emit_ctx;
 use crate::diagnostics::{codes, DiagnosticCollector};
 
+const SERVER_OS: &str = "['name' => \\PHP_OS, 'arch' => \\php_uname('m'), 'version' => \\php_uname('r')]";
+
 /// Bare identifier that is a CF scope root (`url`, `form`, …) → PHP bag expression.
 fn bare_scope_root(name: &str) -> Option<&'static str> {
     match name.to_lowercase().as_str() {
@@ -11,7 +13,10 @@ fn bare_scope_root(name: &str) -> Option<&'static str> {
         "application" => Some("$application"),
         "request" => Some("$request"),
         "cgi" => Some("$_SERVER"),
-        "arguments" => Some("$arguments"),
+        "server" => Some(concat!(
+            "['coldfusion' => \\Cf\\server_coldfusion(), 'lucee' => \\Cf\\server_lucee(), ",
+            "'os' => ['name' => \\PHP_OS, 'arch' => \\php_uname('m'), 'version' => \\php_uname('r')]]"
+        )),
         "local" => Some("$local"),
         "attributes" => Some("$attributes"),
         "caller" => Some("$caller"),
@@ -19,6 +24,11 @@ fn bare_scope_root(name: &str) -> Option<&'static str> {
         "client" => Some("\\Cf\\ClientScope::bag()"),
         _ => None,
     }
+}
+
+pub(super) fn is_scope_root(name: &str) -> bool {
+    bare_scope_root(name).is_some()
+        || matches!(name, "variables" | "arguments" | "this" | "super" | "cfcatch")
 }
 
 /// Known CGI/server variable names that map directly to `$_SERVER`.
@@ -50,7 +60,7 @@ fn map_server_product(name: &str) -> Option<&'static str> {
     match name.to_lowercase().as_str() {
         "coldfusion" => Some("\\Cf\\server_coldfusion()"),
         "lucee" => Some("\\Cf\\server_lucee()"),
-        "os" => Some("['name' => \\PHP_OS, 'arch' => \\php_uname('m')]"),
+        "os" => Some(SERVER_OS),
         _ => None,
     }
 }
@@ -78,10 +88,37 @@ pub fn map_scope(
     col: u32,
     diag: &mut DiagnosticCollector,
 ) -> String {
+    map_access(scope, name, file, line, col, diag, false)
+}
+
+pub fn map_scope_lvalue(
+    scope: &str,
+    name: &str,
+    file: &str,
+    line: u32,
+    col: u32,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    map_access(scope, name, file, line, col, diag, true)
+}
+
+fn map_access(
+    scope: &str,
+    name: &str,
+    file: &str,
+    line: u32,
+    col: u32,
+    diag: &mut DiagnosticCollector,
+    write: bool,
+) -> String {
     match scope.to_lowercase().as_str() {
         // Bare `this` / `super` in a CFC are the instance / parent.
         "" if emit_ctx::in_class() && name.eq_ignore_ascii_case("this") => "$this".to_string(),
         "" if emit_ctx::in_class() && name.eq_ignore_ascii_case("super") => "$this".to_string(),
+        "" if name.eq_ignore_ascii_case("arguments") => emit_ctx::arguments_scope_php(),
+        "" if !write && emit_ctx::in_class() && name.eq_ignore_ascii_case("variables") => {
+            "get_object_vars($this)".to_string()
+        }
         // Bare CF scope root (`structKeyExists(url, …)`, `isDefined("form")`, scan(url)) —
         // never `$this->url` / `$this->form`.
         "" if bare_scope_root(name).is_some() => bare_scope_root(name).unwrap().to_string(),
@@ -93,29 +130,36 @@ pub fn map_scope(
                 format!("${}", sp)
             } else if name.eq_ignore_ascii_case("local") {
                 "$local".to_string()
+            } else if !write && emit_ctx::has_computed_capture() && !emit_ctx::in_static_method() {
+                let local = emit_ctx::php_ident(name);
+                let args = emit_ctx::arguments_scope_php();
+                let property = emit_ctx::current_component_property(name);
+                format!("(${local} ?? {args}['{local}'] ?? $this->{property})")
             } else {
-                format!("$this->{}", emit_ctx::php_ident(name))
+                format!("$this->{}", emit_ctx::current_component_property(name))
             }
         }
         // CFC constructor / init body: real instance properties.
         "" if emit_ctx::in_class() => {
-            format!("$this->{}", emit_ctx::php_ident(name))
+            format!("$this->{}", emit_ctx::current_component_property(name))
         }
         // Page: plain PHP variables — never $GLOBALS.
         "" => format!("${}", emit_ctx::php_ident(name)),
         // CFC `variables.x` / page `variables.x` → real property / plain var.
         "variables" if emit_ctx::in_class() => {
-            format!("$this->{}", emit_ctx::php_ident(name))
+            format!("$this->{}", emit_ctx::current_component_property(name))
         }
         "variables" => format!("${}", emit_ctx::php_ident(name)),
         // `local.foo` / `var foo` → plain `$foo` (PHP function scope is already local).
         "local" => format!("${}", emit_ctx::php_ident(name)),
         // Declared formals → real PHP `$configBean` (not `$arguments['configBean']`).
         "arguments" => {
-            if let Some(sp) = emit_ctx::formal_spelling(name) {
+            if name.is_empty() {
+                emit_ctx::arguments_scope_php()
+            } else if let Some(sp) = emit_ctx::formal_spelling(name) {
                 format!("${}", sp)
             } else {
-                format!("$arguments['{}']", name.to_lowercase())
+                format!("{}['{}']", emit_ctx::arguments_scope_php(), name.to_lowercase())
             }
         }
 
@@ -127,7 +171,7 @@ pub fn map_scope(
         "form" => format!("$_POST['{}']", name.to_lowercase()),
         "cookie" => format!("$_COOKIE['{}']", name.to_lowercase()),
         // `this.foo` → real PHP property (source spelling).
-        "this" => format!("$this->{}", emit_ctx::php_ident(name)),
+        "this" => format!("$this->{}", emit_ctx::current_component_property(name)),
 
         // Lucee/Adobe `static.foo` → native PHP static property.
         "static" => format!("self::${}", emit_ctx::php_ident(name)),
@@ -157,8 +201,8 @@ pub fn map_scope(
         "cgi" => {
             // Boot already normalizes .cfm→.php on SCRIPT_NAME / PATH_INFO.
             // Missing CGI keys are empty strings in CF — never warn/notice on unset.
-            if let Some(sv) = lookup_server_var(name) {
-                format!("($_SERVER['{}'] ?? '')", sv)
+            let key = if let Some(sv) = lookup_server_var(name) {
+                sv.to_owned()
             } else {
                 diag.warning(
                     codes::W004,
@@ -167,7 +211,12 @@ pub fn map_scope(
                     col,
                     &format!("Unknown CGI variable: cgi.{}", name),
                 );
-                format!("($_SERVER['{}'] ?? '')", name.to_uppercase())
+                name.to_uppercase()
+            };
+            if write {
+                format!("$_SERVER['{key}']")
+            } else {
+                format!("($_SERVER['{key}'] ?? '')")
             }
         }
 
@@ -187,7 +236,7 @@ pub fn map_scope(
                 &format!("Unknown scope '{}' for variable '{}'", unknown, name),
             );
             let base = if emit_ctx::in_class() {
-                format!("$this->{}", emit_ctx::php_ident(unknown))
+                format!("$this->{}", emit_ctx::current_component_property(unknown))
             } else {
                 format!("${}", emit_ctx::php_ident(unknown))
             };
@@ -219,6 +268,14 @@ mod tests {
     #[test]
     fn variables_scope() {
         assert_eq!(map("variables", "x"), "$x");
+    }
+
+    #[test]
+    fn bare_component_variables_reads_native_properties() {
+        emit_ctx::with_in_class(true, || {
+            assert_eq!(map("", "variables"), "get_object_vars($this)");
+            assert_eq!(map("variables", "x"), "$this->x");
+        });
     }
 
     #[test]

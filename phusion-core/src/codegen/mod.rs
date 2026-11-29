@@ -1,7 +1,9 @@
 pub mod cfc_includes;
+mod call_signature;
 pub mod emit_ctx;
 pub mod expr_gen;
 pub mod fn_map;
+mod page_functions;
 pub mod pdo_dsn;
 pub mod php_writer;
 pub mod scope_map;
@@ -49,24 +51,36 @@ pub fn generate(
             if !opts.omit_runtime {
                 w.writeln("\\Cf\\Kernel::ensure(__DIR__);", None);
                 // Only bind scope locals the page actually reads.
-                let stmts = template_statements(nodes);
-                if udf_emit::body_uses_named_scope(&stmts, "application") {
+                if udf_emit::template_uses_named_scope(nodes, "application") {
                     w.writeln("$application = \\Cf\\ApplicationScope::bag();", None);
                 }
-                if udf_emit::body_uses_named_scope(&stmts, "request") {
+                if udf_emit::template_uses_named_scope(nodes, "request") {
                     w.writeln("$request = \\Cf\\Request::bag();", None);
                 }
                 w.blank_line();
             }
-            for node in nodes {
-                emit_template_node(node, &mut w, file_name, diag);
-            }
+            page_functions::with_page_functions(nodes, || {
+                for node in nodes {
+                    emit_template_node(node, &mut w, file_name, diag);
+                }
+            });
             if wrap_global && !opts.omit_runtime {
                 w.writeln("}", None);
             }
         }
         Document::Component { decl, .. } => {
+            let source_path = std::path::Path::new(file_name);
+            if source_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cfc")) {
+                let source_name = source_path.file_name().unwrap().to_string_lossy();
+                w.writeln(
+                    &format!("// Phusion component: {}", serde_json::to_string(&source_name).unwrap()),
+                    None,
+                );
+            }
             let ns = emit_ctx::app_namespace_for_file(file_name);
+            let stem = source_path.file_stem()
+                .and_then(|s| s.to_str()).unwrap_or_default();
+            let class = format!("\\{}\\{}", ns, emit_ctx::php_component_ident(stem));
             let use_shared = matches!(opts.runtime_mode, crate::runtime::RuntimeMode::Shared)
                 || opts.app_root.is_some();
             if use_shared {
@@ -77,7 +91,9 @@ pub fn generate(
                     emit_cf_runtime_shared(&mut w, opts);
                     w.blank_line();
                 }
-                tag_gen::emit_statement(decl, &mut w, file_name, diag);
+                emit_ctx::with_component_methods(class, doc, || {
+                    tag_gen::emit_statement(decl, &mut w, file_name, diag);
+                });
             } else {
                 // Inline: paste Cf into this file as its own braced namespace, then the
                 // component namespace. CF_RUNTIME_LOADED makes a second paste (e.g. page
@@ -87,7 +103,9 @@ pub fn generate(
                     w.blank_line();
                 }
                 w.writeln(&format!("namespace {} {{", ns), None);
-                tag_gen::emit_statement(decl, &mut w, file_name, diag);
+                emit_ctx::with_component_methods(class, doc, || {
+                    tag_gen::emit_statement(decl, &mut w, file_name, diag);
+                });
                 w.writeln("}", None);
             }
         }
@@ -133,19 +151,6 @@ fn emit_cf_runtime_shared(w: &mut PhpWriter, opts: &Options) {
     }
 }
 
-
-/// Flatten template nodes to statements for scope-usage analysis.
-fn template_statements(nodes: &[TemplateNode]) -> Vec<Statement> {
-    let mut out = Vec::new();
-    for n in nodes {
-        match n {
-            TemplateNode::CfTag { stmt, .. } => out.push(stmt.as_ref().clone()),
-            TemplateNode::ScriptBlock { stmts, .. } => out.extend(stmts.iter().cloned()),
-            TemplateNode::HtmlLiteral { .. } => {}
-        }
-    }
-    out
-}
 
 fn emit_template_node(node: &TemplateNode, w: &mut PhpWriter, file: &str, diag: &mut DiagnosticCollector) {
     match node {

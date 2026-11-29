@@ -27,6 +27,7 @@ pub struct UdfEmitPlan {
     pub needs_local: bool,
     pub needs_application: bool,
     pub needs_request: bool,
+    pub has_computed_capture: bool,
 }
 
 /// Build the emit plan for a function/closure/method.
@@ -34,42 +35,45 @@ pub struct UdfEmitPlan {
 /// Real PHP formals — no `ArgOmit`, no `args_finish` / `arg_has` soup.
 /// `$arguments` is only materialized when the body reads the CF `arguments` scope.
 ///
-/// * `relax_required` — unused for signatures (kept for call-site compat); required
-///   params stay required PHP formals so the code mirrors the CFML.
-/// * `in_class` — unused for bag decisions (kept for call-site compat).
+/// Keep overridable CFC methods compatible with CF's loose inheritance.
 pub fn plan_udf(
     args: &[ArgumentDecl],
     body: &[Statement],
     file: &str,
     diag: &mut DiagnosticCollector,
-    _relax_required: bool,
-    _in_class: bool,
+    relax_required: bool,
+    in_class: bool,
 ) -> UdfEmitPlan {
     // Formals must be registered so `arguments.foo` detection can see them.
     let formal_names: Vec<String> = args
         .iter()
         .map(|a| crate::codegen::emit_ctx::php_ident(&a.name))
         .collect();
-    emit_ctx::set_formals(formal_names);
-    let uses_arguments_scope = body_uses_arguments_scope(body);
-    emit_ctx::clear_formals();
-
-    let needs_arguments_bag = uses_arguments_scope;
-    // Only capture extras when the body inspects the arguments scope.
-    let needs_variadic = uses_arguments_scope;
+    let (needs_arguments_bag, uses_variadic, arguments_scope) = emit_ctx::with_formals(formal_names, || {
+        (body_needs_arguments_bag(body), body_needs_variadic(body), emit_ctx::arguments_scope_php())
+    });
+    let relaxed_class_signature = in_class && relax_required;
+    let has_computed_capture = body_has_computed_capture(body);
+    let needs_variadic = uses_variadic || relaxed_class_signature || has_computed_capture;
 
     let mut params = Vec::new();
     let mut finish = Vec::new();
+    // PHP forbids required formals after optional ones; once any param is optional,
+    // all following must be too (CF allows mixed order freely).
+    let mut force_optional = relax_required;
 
     for a in args {
         let pname = crate::codegen::emit_ctx::php_ident(&a.name);
-        finish.push(format!("'{}' => ${}", pname, pname));
-        // Never relax — emit `$configBean` / `$configBean = null` like normal PHP.
-        params.push(emit_formal(a, file, diag, false));
+        let key = if a.name == "$" { "$" } else { &pname };
+        finish.push(format!("'{key}' => &${pname}"));
+        params.push(emit_formal(a, file, diag, force_optional, in_class, relaxed_class_signature));
+        if a.default.is_some() || !a.required || force_optional {
+            force_optional = true;
+        }
     }
 
     if needs_variadic {
-        params.push("...$arguments".to_string());
+        params.push(format!("...{arguments_scope}"));
     }
 
     UdfEmitPlan {
@@ -79,9 +83,63 @@ pub fn plan_udf(
         needs_variadic,
         // `$local` bag only when the body treats `local` as a struct (rare).
         needs_local: body_uses_local_bag(body),
-        needs_application: body_uses_named_scope(body, "application"),
-        needs_request: body_uses_named_scope(body, "request"),
+        needs_application: body_or_defaults_use_named_scope(body, args, "application"),
+        needs_request: body_or_defaults_use_named_scope(body, args, "request"),
+        has_computed_capture,
     }
+}
+
+fn body_has_computed_capture(body: &[Statement]) -> bool {
+    #[derive(Default)]
+    struct CaptureFinder(bool);
+
+    impl Visitor for CaptureFinder {
+        fn visit_statement(&mut self, stmt: &Statement) {
+            match stmt {
+                Statement::SaveContent { variable, .. }
+                    if !matches!(variable, Expression::StringLiteral { .. }) => self.0 = true,
+                Statement::FunctionDecl { .. } => {}
+                _ if !self.0 => walk_statement(self, stmt),
+                _ => {}
+            }
+        }
+
+        fn visit_expression(&mut self, expr: &Expression) {
+            if !self.0 && !matches!(expr, Expression::Closure { .. }) {
+                walk_expression(self, expr);
+            }
+        }
+    }
+
+    let mut finder = CaptureFinder::default();
+    body.iter().any(|stmt| {
+        finder.visit_statement(stmt);
+        finder.0
+    })
+}
+
+/// Body statements or non-constant argument defaults reference `request` / `application`.
+fn body_or_defaults_use_named_scope(body: &[Statement], args: &[ArgumentDecl], scope: &str) -> bool {
+    if body_uses_named_scope(body, scope) {
+        return true;
+    }
+    for a in args {
+        if let Some(d) = &a.default {
+            if expr_uses_named_scope(d, scope) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn expr_uses_named_scope(expr: &Expression, scope: &str) -> bool {
+    let mut v = NamedScopeFinder {
+        scope: scope.to_string(),
+        found: false,
+    };
+    v.visit_expression(expr);
+    v.found
 }
 
 /// One PHP formal: `#[MetaAttr(...)] ?string $name = null`
@@ -90,15 +148,25 @@ fn emit_formal(
     file: &str,
     diag: &mut DiagnosticCollector,
     relax_required: bool,
+    in_class: bool,
+    relaxed_class_signature: bool,
 ) -> String {
     let pname = crate::codegen::emit_ctx::php_ident(&a.name);
-    let native = a
-        .type_hint
-        .as_deref()
-        .map(|t| php_type_hint(t, file))
-        .filter(|t| !t.is_empty());
+    // CFC inheritance is CF-loose; PHP LSP rejects child `string $x` overriding
+    // parent `$x = null` (and the reverse tighten). Skip native param types in classes.
+    let native = if relaxed_class_signature {
+        None
+    } else {
+        a.type_hint
+            .as_deref()
+            .map(|t| php_type_hint(t, file))
+            // PHP treats most nonempty strings as true, including CF's "no".
+            .filter(|t| !t.is_empty() && t != "void" && !(in_class && t == "bool"))
+    };
 
     // PHP-first defaults: const on the signature; otherwise null (omit ≡ null).
+    // In CFC methods, always default formals so overrides stay compatible across
+    // the hierarchy (child must not make a parent-optional param required).
     let (default_rhs, optional) = if let Some(d) = &a.default {
         if default_is_php_constant(d) {
             let dv = emit_typed_default(d, a.type_hint.as_deref(), file, diag);
@@ -132,12 +200,27 @@ fn emit_formal(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("any") && native.is_none());
-    let meta = param_meta_attr(a.hint.as_deref(), cf_only_type, false, &a.extra)
+    let meta = meta_attr(a.hint.as_deref(), cf_only_type, false, &a.extra, false)
         .map(|s| format!("{} ", s))
         .unwrap_or_default();
 
-    let _ = relax_required;
     format!("{}{}{}", meta, ty, core)
+}
+
+/// A generated constructor is also used for createObject(), which skips init.
+/// Its formals are optional even when the CF init method requires them.
+pub(super) fn native_constructor_params(
+    args: &[ArgumentDecl],
+    file: &str,
+    diag: &mut DiagnosticCollector,
+) -> String {
+    args.iter().map(|arg| emit_formal(arg, file, diag, true, true, false))
+        .collect::<Vec<_>>().join(", ")
+}
+
+pub(super) fn can_forward_init_formals(args: &[ArgumentDecl], body: &[Statement]) -> bool {
+    let names = args.iter().map(|arg| emit_ctx::php_ident(&arg.name)).collect();
+    emit_ctx::with_formals(names, || !body_needs_arguments_bag(body))
 }
 
 /// Prologue: only what the body needs — `$local`, `$arguments`, non-constant defaults.
@@ -149,6 +232,13 @@ pub fn emit_prologue(
     file: &str,
     diag: &mut DiagnosticCollector,
 ) {
+    if plan.needs_application {
+        w.writeln("$application = \\Cf\\ApplicationScope::bag();", None);
+    }
+    if plan.needs_request {
+        w.writeln("$request = \\Cf\\Request::bag();", None);
+    }
+
     if plan.needs_local {
         w.writeln("$local = [];", None);
     }
@@ -168,22 +258,76 @@ pub fn emit_prologue(
     }
 
     if plan.needs_arguments_bag {
-        if plan.needs_variadic {
-            // Named formals first; trailing `$arguments` are positional extras.
-            w.writeln(
-                &format!(
-                    "$arguments = {} + $arguments;",
-                    plan.formals_map
-                ),
-                None,
-            );
-        } else {
-            w.writeln(
-                &format!("$arguments = {};", plan.formals_map),
-                None,
-            );
+        let scope = emit_ctx::arguments_scope_php();
+        let extras = if plan.needs_variadic { format!(" + {scope}") } else { String::new() };
+        w.writeln(&format!("{scope} = {}{extras};", plan.formals_map), None);
+    }
+}
+
+/// Identify output written directly by a body. Captured and silent bodies own their buffers.
+pub fn body_writes_output(body: &[Statement]) -> bool {
+    #[derive(Default)]
+    struct OutputFinder(bool);
+
+    impl Visitor for OutputFinder {
+        fn visit_statement(&mut self, stmt: &Statement) {
+            match stmt {
+                Statement::Emit { .. } | Statement::Output { .. } | Statement::Include { .. }
+                | Statement::Module { .. } | Statement::Dump { .. } | Statement::Content { .. } => {
+                    self.0 = true;
+                }
+                Statement::FunctionDecl { .. } | Statement::SaveContent { .. }
+                | Statement::Silent { .. } => {}
+                _ if !self.0 => walk_statement(self, stmt),
+                _ => {}
+            }
+        }
+
+        fn visit_expression(&mut self, expr: &Expression) {
+            if let Expression::FunctionCall { name, .. } = expr {
+                if matches!(name.to_ascii_lowercase().as_str(), "writeoutput" | "echo" | "writedump") {
+                    self.0 = true;
+                    return;
+                }
+            }
+            if !self.0 && !matches!(expr, Expression::Closure { .. } | Expression::InlineComponent { .. }) {
+                walk_expression(self, expr);
+            }
         }
     }
+
+    let mut finder = OutputFinder::default();
+    for stmt in body {
+        finder.visit_statement(stmt);
+    }
+    finder.0
+}
+
+/// Emit native PHP return types when each return has the compatible shape.
+pub fn body_conflicts_with_return_type(body: &[Statement], php_type: &str) -> bool {
+    struct ReturnShape {
+        is_void: bool,
+        conflict: bool,
+    }
+    impl Visitor for ReturnShape {
+        fn visit_statement(&mut self, stmt: &Statement) {
+            match stmt {
+                Statement::Return { value, .. } | Statement::Return_ { value, .. } => {
+                    self.conflict |= value.is_some() == self.is_void;
+                }
+                Statement::FunctionDecl { .. } | Statement::ComponentDecl { .. } => {}
+                _ if !self.conflict => walk_statement(self, stmt),
+                _ => {}
+            }
+        }
+
+        fn visit_expression(&mut self, _expr: &Expression) {}
+    }
+    let mut shape = ReturnShape { is_void: php_type == "void", conflict: false };
+    for stmt in body {
+        shape.visit_statement(stmt);
+    }
+    shape.conflict
 }
 
 // ─── arguments-scope detection ───────────────────────────────────────────────
@@ -197,11 +341,16 @@ impl Visitor for ArgumentsScopeFinder {
         if self.found {
             return;
         }
-        // `structKeyExists(arguments, "formal")` folds to `$formal !== null` — no bag.
+        if let Expression::Subscript { base, index, .. } = expr {
+            if expr_gen::is_bare_arguments(base) && expr_gen::argument_formal(index).is_some() {
+                return;
+            }
+        }
+        // `structKeyExists(arguments, "formal")` / `isDefined("Arguments.formal")`
+        // fold to `$formal !== null` — no bag.
         if let Expression::FunctionCall { name, args, .. } = expr {
-            if name.eq_ignore_ascii_case("structkeyexists")
-                || name.eq_ignore_ascii_case("structhaskey")
-            {
+            let n = name.to_lowercase();
+            if n == "structkeyexists" || n == "structhaskey" {
                 if args.len() >= 2 {
                     let a0 = match &args[0] {
                         Argument::Positional(e) | Argument::Named { value: e, .. } => e,
@@ -209,10 +358,9 @@ impl Visitor for ArgumentsScopeFinder {
                     let a1 = match &args[1] {
                         Argument::Positional(e) | Argument::Named { value: e, .. } => e,
                     };
-                    if is_bare_arguments(a0) {
+                    if expr_gen::is_bare_arguments(a0) {
                         if let Expression::StringLiteral { value, .. } = a1 {
                             if emit_ctx::is_formal(&emit_ctx::php_ident(value)) {
-                                // Skip walking these args; still walk extras if any.
                                 for a in args.iter().skip(2) {
                                     match a {
                                         Argument::Positional(e)
@@ -227,6 +375,25 @@ impl Visitor for ArgumentsScopeFinder {
                     }
                 }
             }
+            if n == "isdefined" {
+                if let Some(Argument::Positional(Expression::StringLiteral { value, .. })
+                    | Argument::Named {
+                        value: Expression::StringLiteral { value, .. },
+                        ..
+                    }) = args.first()
+                {
+                    if let Some(rest) = value
+                        .strip_prefix("Arguments.")
+                        .or_else(|| value.strip_prefix("arguments."))
+                    {
+                        if emit_ctx::is_formal(&emit_ctx::php_ident(rest)) {
+                            return;
+                        }
+                        self.found = true;
+                        return;
+                    }
+                }
+            }
         }
         if is_arguments_var(expr) {
             self.found = true;
@@ -236,32 +403,26 @@ impl Visitor for ArgumentsScopeFinder {
     }
 
     fn visit_statement(&mut self, stmt: &Statement) {
-        if self.found {
-            return;
+        if let Some((scope, path)) = query_name_reference(stmt).and_then(|name| name.split_once('.')) {
+            let first = path.split('.').next().unwrap_or("");
+            if scope.eq_ignore_ascii_case("arguments") && !emit_ctx::is_formal(first) {
+                self.found = true;
+            }
         }
-        walk_statement(self, stmt);
+        if !self.found {
+            walk_statement(self, stmt);
+        }
     }
 }
 
-fn is_bare_arguments(expr: &Expression) -> bool {
-    matches!(
-        expr,
-        Expression::Variable {
-            scope: None,
-            name,
-            path,
-            ..
-        } if name.eq_ignore_ascii_case("arguments") && path.is_empty()
-    ) || matches!(
-        expr,
-        Expression::Variable {
-            scope: Some(s),
-            name,
-            path,
-            ..
-        } if s.eq_ignore_ascii_case("arguments") && name.is_empty() && path.is_empty()
-    )
+fn query_name_reference(stmt: &Statement) -> Option<&str> {
+    match stmt {
+        Statement::Loop { kind: LoopKind::Query { source: QueryLoopSource::Named(name), .. }, .. }
+        | Statement::Output { query: Some(name), .. } => Some(name.trim()),
+        _ => None,
+    }
 }
+
 
 fn is_arguments_var(expr: &Expression) -> bool {
     // Only the bag itself / dynamic indexes / non-formal keys need `$arguments`.
@@ -278,8 +439,7 @@ fn is_arguments_var(expr: &Expression) -> bool {
                 true
             } else {
                 // `arguments.formal…` — formal root, even with deeper path
-                !emit_ctx::is_formal(&emit_ctx::php_ident(name))
-                    || path.iter().any(|p| matches!(p, PathSegment::Index(_)))
+                !emit_ctx::is_formal(name)
             }
         }
         Expression::Variable {
@@ -292,13 +452,8 @@ fn is_arguments_var(expr: &Expression) -> bool {
                 true
             } else {
                 match &path[0] {
-                    PathSegment::Field(f) => {
-                        !emit_ctx::is_formal(&emit_ctx::php_ident(f))
-                            || path[1..]
-                                .iter()
-                                .any(|p| matches!(p, PathSegment::Index(_)))
-                    }
-                    PathSegment::Index(_) => true,
+                    PathSegment::Field(f) => !emit_ctx::is_formal(f),
+                    PathSegment::Index(index) => expr_gen::argument_formal(index).is_none(),
                 }
             }
         }
@@ -307,6 +462,12 @@ fn is_arguments_var(expr: &Expression) -> bool {
 }
 
 pub fn body_uses_arguments_scope(body: &[Statement]) -> bool {
+    body_needs_arguments_bag(body)
+}
+
+/// True when the body needs an `$arguments` map (dynamic keys, bag ops) — not for
+/// known-formal access or `argumentCollection=Arguments` forwarding.
+fn body_needs_arguments_bag(body: &[Statement]) -> bool {
     let mut v = ArgumentsScopeFinder { found: false };
     for s in body {
         v.visit_statement(s);
@@ -317,6 +478,104 @@ pub fn body_uses_arguments_scope(body: &[Statement]) -> bool {
     false
 }
 
+/// True when callers may pass undeclared extras that must land in `...$arguments`.
+/// Known formals + ArgumentCollection forward do **not** need a variadic.
+fn body_needs_variadic(body: &[Statement]) -> bool {
+    struct ExtrasFinder {
+        found: bool,
+    }
+    impl Visitor for ExtrasFinder {
+        fn visit_expression(&mut self, expr: &Expression) {
+            if self.found {
+                return;
+            }
+            match expr {
+                // `arguments[i]` / `arguments[dyn]` — positional/dynamic extras.
+                Expression::Variable {
+                    scope: Some(s),
+                    name,
+                    path,
+                    ..
+                } if s.eq_ignore_ascii_case("arguments")
+                    && name.is_empty()
+                    && path.iter().any(|p| matches!(p, PathSegment::Index(_))) =>
+                {
+                    self.found = true;
+                }
+                Expression::Variable {
+                    scope: None,
+                    name,
+                    path,
+                    ..
+                } if name.eq_ignore_ascii_case("arguments")
+                    && path.iter().any(|p| matches!(p, PathSegment::Index(_))) =>
+                {
+                    self.found = true;
+                }
+                // Non-formal `arguments.foo` — undeclared key.
+                Expression::Variable {
+                    scope: Some(s),
+                    name,
+                    path,
+                    ..
+                } if s.eq_ignore_ascii_case("arguments") && !name.is_empty() => {
+                    if !emit_ctx::is_formal(&emit_ctx::php_ident(name))
+                        || path.iter().any(|p| matches!(p, PathSegment::Index(_)))
+                    {
+                        self.found = true;
+                    } else {
+                        walk_expression(self, expr);
+                    }
+                }
+                Expression::Variable {
+                    scope: None,
+                    name,
+                    path,
+                    ..
+                } if name.eq_ignore_ascii_case("arguments") && !path.is_empty() => {
+                    if let PathSegment::Field(f) = &path[0] {
+                        if !emit_ctx::is_formal(&emit_ctx::php_ident(f))
+                            || path[1..]
+                                .iter()
+                                .any(|p| matches!(p, PathSegment::Index(_)))
+                        {
+                            self.found = true;
+                            return;
+                        }
+                    } else {
+                        self.found = true;
+                        return;
+                    }
+                    walk_expression(self, expr);
+                }
+                // Bare `arguments` as a value (duplicate/serialize/…) needs extras capture.
+                // Skip when it's only ArgumentCollection forward (handled by bag finder).
+                _ => walk_expression(self, expr),
+            }
+        }
+        fn visit_statement(&mut self, stmt: &Statement) {
+            if self.found {
+                return;
+            }
+            walk_statement(self, stmt);
+        }
+    }
+    // Variadic only if the bag is needed for something beyond formals forward.
+    if !body_needs_arguments_bag(body) {
+        return false;
+    }
+    let mut v = ExtrasFinder { found: false };
+    for s in body {
+        v.visit_statement(s);
+        if v.found {
+            return true;
+        }
+    }
+    // Bag needed (e.g. structKeyList(arguments)) but no dynamic extras → still
+    // allow undeclared named extras via variadic so the bag stays complete.
+    true
+}
+
 struct NamedScopeFinder {
     scope: String,
     found: bool,
@@ -324,7 +583,8 @@ struct NamedScopeFinder {
 
 impl Visitor for NamedScopeFinder {
     fn visit_expression(&mut self, expr: &Expression) {
-        if self.found {
+        // Closures bind their own scopes when called.
+        if self.found || matches!(expr, Expression::Closure { .. }) {
             return;
         }
         if let Expression::Variable {
@@ -352,8 +612,36 @@ impl Visitor for NamedScopeFinder {
     }
 
     fn visit_statement(&mut self, stmt: &Statement) {
-        if self.found {
+        // A declaration does not read its body or evaluate default expressions here.
+        if self.found || matches!(stmt, Statement::FunctionDecl { .. } | Statement::ComponentDecl { .. }) {
             return;
+        }
+        if let Some((root, _)) = query_name_reference(stmt).and_then(|name| name.split_once('.')) {
+            if root.eq_ignore_ascii_case(&self.scope) {
+                self.found = true;
+                return;
+            }
+        }
+        if matches!(self.scope.as_str(), "application" | "request") {
+            // Includes run in the caller's PHP scope and may use these bags.
+            if matches!(stmt, Statement::Include { .. }) {
+                self.found = true;
+                return;
+            }
+            if let Statement::Param { name, name_expr, .. } = stmt {
+                let path = match name_expr {
+                    Some(Expression::Interpolated { parts, .. }) => match parts.first() {
+                        Some(InterpolatedPart::Literal(prefix)) => prefix.as_str(),
+                        _ => "",
+                    },
+                    Some(_) => "",
+                    None => name.as_str(),
+                };
+                if path.split_once('.').is_some_and(|(root, _)| root.eq_ignore_ascii_case(&self.scope)) {
+                    self.found = true;
+                    return;
+                }
+            }
         }
         // `var x = …` / `<cfset var …>` writes the local scope.
         if self.scope.eq_ignore_ascii_case("local") {
@@ -387,6 +675,17 @@ pub fn body_uses_named_scope(body: &[Statement], scope: &str) -> bool {
     for s in body {
         v.visit_statement(s);
         if v.found {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn template_uses_named_scope(nodes: &[TemplateNode], scope: &str) -> bool {
+    let mut finder = NamedScopeFinder { scope: scope.to_owned(), found: false };
+    for node in nodes {
+        finder.visit_template_node(node);
+        if finder.found {
             return true;
         }
     }
@@ -545,13 +844,17 @@ fn php_single_quoted(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-fn param_meta_attr(
+pub(super) fn meta_attr(
     hint: Option<&str>,
     cf_type: Option<&str>,
     required: bool,
     extra: &BTreeMap<String, String>,
+    declared_properties: bool,
 ) -> Option<String> {
     let mut parts = Vec::new();
+    if declared_properties {
+        parts.push("declaredProperties: true".into());
+    }
     if let Some(h) = hint.filter(|s| !s.is_empty()) {
         parts.push(format!("hint: {}", php_single_quoted(h)));
     }

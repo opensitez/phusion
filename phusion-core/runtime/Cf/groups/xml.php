@@ -41,9 +41,12 @@ function dom_load_xml($xml): \DOMDocument
     $doc = new \DOMDocument('1.0', 'UTF-8');
     $doc->preserveWhiteSpace = true;
     $prev = \libxml_use_internal_errors(true);
-    $ok = @$doc->loadXML($xml, LIBXML_NONET);
-    \libxml_clear_errors();
-    \libxml_use_internal_errors($prev);
+    try {
+        $ok = @$doc->loadXML($xml, LIBXML_NONET);
+    } finally {
+        \libxml_clear_errors();
+        \libxml_use_internal_errors($prev);
+    }
     if (!$ok || !$doc->documentElement) {
         throw new ExpressionException('Unable to parse XML document');
     }
@@ -188,14 +191,17 @@ function xml_children($node): \ArrayObject
 }
 
 /**
- * First child element with this name (CF `doc.library` / `el.book`).
+ * Child element with this name (CF `doc.library` / `el.book[2]`).
  * Native DOM has no property-by-tag-name — this is the PHP equivalent.
  */
-function xml_child(\DOMNode $node, string $name): ?\DOMElement
+function xml_child(\DOMNode $node, string $name, int $position = 1): ?\DOMElement
 {
+    if ($position < 1) {
+        throw new ExpressionException('XML child indexes start at 1');
+    }
     if ($node instanceof \DOMDocument) {
         $el = $node->documentElement;
-        if ($el && (\strcasecmp($el->nodeName, $name) === 0 || \strcasecmp($el->localName, $name) === 0)) {
+        if ($position === 1 && $el && (\strcasecmp($el->nodeName, $name) === 0 || \strcasecmp($el->localName, $name) === 0)) {
             return $el;
         }
         return null;
@@ -205,7 +211,8 @@ function xml_child(\DOMNode $node, string $name): ?\DOMElement
             if ($child->nodeType !== XML_ELEMENT_NODE) {
                 continue;
             }
-            if (\strcasecmp($child->nodeName, $name) === 0 || \strcasecmp($child->localName, $name) === 0) {
+            $matches = \strcasecmp($child->nodeName, $name) === 0 || \strcasecmp($child->localName, $name) === 0;
+            if ($matches && --$position === 0) {
                 return $child;
             }
         }
@@ -218,24 +225,21 @@ function xml_child(\DOMNode $node, string $name): ?\DOMElement
  *
  * @return mixed
  */
-function xml_get(\DOMNode $node, string $name)
+function xml_get(\DOMNode $node, string $name, $index = null)
 {
-    switch (\strtolower($name)) {
-        case 'xmlroot':
-            return xml_root($node);
-        case 'xmlname':
-            return xml_name($node);
-        case 'xmltext':
-            return xml_text($node);
-        case 'xmlvalue':
-            return xml_value($node);
-        case 'xmlattributes':
-            return xml_attributes($node);
-        case 'xmlchildren':
-            return xml_children($node);
-        default:
-            return xml_child($node, $name);
+    $member = match (\strtolower($name)) {
+        'xmlroot' => xml_root($node),
+        'xmlname' => xml_name($node),
+        'xmltext' => xml_text($node),
+        'xmlvalue' => xml_value($node),
+        'xmlattributes' => xml_attributes($node),
+        'xmlchildren' => xml_children($node),
+        default => null,
+    };
+    if ($member === null) {
+        return xml_child($node, $name, (int) ($index ?? 1));
     }
+    return $index === null ? $member : Access::get($member, $index);
 }
 
 /** @deprecated */

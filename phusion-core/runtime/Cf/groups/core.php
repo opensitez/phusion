@@ -58,17 +58,66 @@ final class Value
 
     public static function equals($a, $b): bool
     {
-        if (\is_string($a) && \is_string($b)) {
-            return \strcasecmp($a, $b) === 0;
+        return self::compare($a, $b) === 0;
+    }
+
+    public static function compare($a, $b): int
+    {
+        if ($a instanceof QueryColumn) {
+            $a = $a->currentValue();
         }
-        // CF coerces "true"/"false"/"yes"/"no" when compared to a boolean.
-        if (\is_bool($a) && \is_string($b)) {
-            return $a === self::toBool($b);
+        if ($b instanceof QueryColumn) {
+            $b = $b->currentValue();
         }
-        if (\is_bool($b) && \is_string($a)) {
-            return $b === self::toBool($a);
+        $aNumber = self::comparisonNumber($a);
+        $bNumber = self::comparisonNumber($b);
+        if ($aNumber !== null && $bNumber !== null) {
+            return $aNumber <=> $bNumber;
         }
-        return $a == $b;
+        if ((\is_scalar($a) || $a === null) && (\is_scalar($b) || $b === null)) {
+            $left = $aNumber ?? self::string($a);
+            $right = $bNumber ?? self::string($b);
+            return \strcasecmp((string) $left, (string) $right);
+        }
+        return $a <=> $b;
+    }
+
+    private static function comparisonNumber($value): int|float|null
+    {
+        if (\is_numeric($value)) {
+            return $value + 0;
+        }
+        if (\is_bool($value)) {
+            return (int) $value;
+        }
+        if (\is_string($value)) {
+            return match (\strtolower(\trim($value))) {
+                'true', 'yes' => 1,
+                'false', 'no' => 0,
+                default => null,
+            };
+        }
+        return null;
+    }
+
+    public static function contains($text, $substring): bool
+    {
+        return \stripos(self::string($text), self::string($substring)) !== false;
+    }
+
+    public static function switchListMatches($subject, $case, $delimiters): bool
+    {
+        $subject = self::string($subject);
+        $case = self::string($case);
+        if ($case === '') {
+            return $subject === '';
+        }
+        foreach (list_items($case, self::string($delimiters)) as $entry) {
+            if (\strcasecmp($subject, $entry) === 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static function notEquals($a, $b): bool
@@ -79,7 +128,10 @@ final class Value
     /** Strict CF boolean (used in conditions); rejects structs/arrays. */
     public static function asBool($v): bool
     {
-        if (\is_array($v) || $v instanceof \ArrayObject || $v instanceof \stdClass) {
+        if ($v instanceof QueryColumn) {
+            return self::asBool($v->currentValue());
+        }
+        if (\is_array($v) || \is_object($v)) {
             throw new ExpressionException('Complex object types cannot be converted to a boolean');
         }
         if (\is_bool($v)) {
@@ -105,7 +157,7 @@ final class Value
             if (\is_numeric($v)) {
                 return ((float) $v) != 0.0;
             }
-            return true;
+            throw new ExpressionException('String cannot be converted to a boolean: ' . $v);
         }
         return (bool) $v;
     }
@@ -439,7 +491,7 @@ function js_string_format($s)
     ]);
 }
 
-function list_items($list, $delims = ',')
+function list_items($list, $delims = ',', bool $includeEmptyFields = false)
 {
     if ($list === null || $list === '') {
         return [];
@@ -456,11 +508,50 @@ function list_items($list, $delims = ',')
         foreach ($chars as $c) {
             $class .= \preg_quote($c, '/');
         }
-        $parts = \preg_split('/[' . $class . ']/', (string) $list);
+        $parts = \preg_split('/[' . $class . ']/u', (string) $list);
+    }
+    if ($includeEmptyFields) {
+        return $parts;
     }
     return \array_values(\array_filter($parts, function ($p) {
         return $p !== '';
     }));
+}
+
+function list_to_array($list, $delimiter = ',', $includeEmptyFields = false, $multiCharacterDelimiter = false): \ArrayObject
+{
+    $list = Value::string($list);
+    $delimiter = Value::string($delimiter ?? ',');
+    $keepEmpty = to_bool($includeEmptyFields);
+    if ($list === '') {
+        return new \ArrayObject($keepEmpty ? [''] : []);
+    }
+    if ($delimiter === '') {
+        $parts = \preg_split('//u', $list, -1, $keepEmpty ? 0 : PREG_SPLIT_NO_EMPTY);
+        return new \ArrayObject($parts);
+    }
+    if (!to_bool($multiCharacterDelimiter)) {
+        return new \ArrayObject(list_items($list, $delimiter, $keepEmpty));
+    }
+    $parts = \explode($delimiter, $list);
+    return new \ArrayObject($keepEmpty ? $parts : \array_values(\array_filter($parts, static fn($part) => $part !== '')));
+}
+
+/** CF listFirst; empty segments skipped (getDirectoryFromPath trailing `/`). */
+function list_first($list, $delim = ',')
+{
+    $parts = list_items($list, $delim);
+    return $parts[0] ?? '';
+}
+
+/** CF listLast; empty segments skipped (getDirectoryFromPath trailing `/`). */
+function list_last($list, $delim = ',')
+{
+    $parts = list_items($list, $delim);
+    if ($parts === []) {
+        return '';
+    }
+    return $parts[\count($parts) - 1];
 }
 
 function number_format($n, $mask = '0.00')
@@ -485,6 +576,20 @@ function precision_evaluate($expr)
 function is_valid($type, $value)
 {
     $type = \strtolower((string) $type);
+    if ($type === 'xml') {
+        if ($value instanceof \DOMNode) {
+            return true;
+        }
+        if (!\is_string($value) || \trim($value) === '') {
+            return false;
+        }
+        try {
+            dom_load_xml($value);
+            return true;
+        } catch (ExpressionException | \ValueError $e) {
+            return false;
+        }
+    }
     $value = (string) $value;
     switch ($type) {
         case 'email':
@@ -495,11 +600,9 @@ function is_valid($type, $value)
         case 'url':
             return filter_var($value, FILTER_VALIDATE_URL) !== false;
         case 'uuid':
-            return (bool) \preg_match('/^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/', $value);
+            return (bool) \preg_match('/\A[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{16}\z/i', $value);
         case 'guid':
-            // CF GUID: hyphenated UUID or 32 hex digits.
-            return is_valid('uuid', $value)
-                || (bool) \preg_match('/^[0-9A-Fa-f]{32}$/', $value);
+            return (bool) \preg_match('/\A[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}\z/i', $value);
         case 'variablename':
             return (bool) \preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $value);
         case 'regex':
@@ -601,6 +704,9 @@ function rereplace($str, $pat, $repl, $scope = 'all', $nocase = false)
 {
     $flags = ($nocase ? 'i' : '') . 'u';
     $limit = (\strtolower((string) $scope) === 'one') ? 1 : -1;
+    if (\is_object($str) || \is_array($str)) {
+        $str = Value::string($str);
+    }
     return \preg_replace('/' . \str_replace('/', '\/', (string) $pat) . '/' . $flags, (string) $repl, (string) $str, $limit);
 }
 function rematch($pat, $str, $nocase = false)
@@ -647,16 +753,40 @@ function list_contains($list, $substr, $delim = ',')
     }
     return 0;
 }
-function list_find($list, $item, $delim = ',', $nocase = false)
+function list_find($list, $item, $delim = ',', $nocase = false, $includeEmptyFields = false): int
 {
-    $parts = list_items($list, $delim);
+    $list = Value::string($list);
+    $item = Value::string($item);
+    // An explicitly empty delimiter treats the entire input as one item.
+    $parts = $delim === '' && $list !== ''
+        ? [$list]
+        : list_items($list, $delim ?? ',', to_bool($includeEmptyFields));
+    $lowercase = \function_exists('mb_strtolower') ? '\\mb_strtolower' : '\\strtolower';
+    if ($nocase) {
+        $item = $lowercase($item);
+    }
     foreach ($parts as $i => $p) {
-        if ($nocase ? \strcasecmp((string) $p, (string) $item) === 0 : (string) $p === (string) $item) {
+        if (($nocase ? $lowercase($p) : $p) === $item) {
             return $i + 1;
         }
     }
     return 0;
 }
+function list_append($list, $value, $delimiter = ',', $includeEmptyFields = false): string
+{
+    $list = Value::string($list);
+    $delimiter = Value::string($delimiter ?? ',');
+    if ($delimiter === '') {
+        return $list;
+    }
+    $value = Value::string($value);
+    if ($list === '') {
+        return $value;
+    }
+    // Lucee preserves separators in both inputs, regardless of includeEmptyFields.
+    return $list . \mb_substr($delimiter, 0, 1, 'UTF-8') . $value;
+}
+
 function list_prepend($list, $item, $delim = ',')
 {
     $list = (string) $list;
@@ -831,6 +961,22 @@ function for_in($c)
     if (\is_array($c) && !\array_is_list($c)) {
         return \array_keys($c);
     }
+    // CF `cfloop collection="#component#"` — public method / injected callable names.
+    if (\is_object($c) && !($c instanceof \Traversable) && !($c instanceof \ArrayObject)) {
+        $keys = [];
+        foreach (\get_class_methods($c) as $m) {
+            if (\str_starts_with($m, '__')) {
+                continue;
+            }
+            $keys[] = $m;
+        }
+        foreach (\get_object_vars($c) as $k => $v) {
+            if (\is_callable($v) && !\in_array((string) $k, $keys, true)) {
+                $keys[] = (string) $k;
+            }
+        }
+        return $keys;
+    }
     return $c;
 }
 
@@ -838,11 +984,16 @@ function for_in($c)
 function arg_collection($bag): array
 {
     $src = as_array($bag);
-    $out = [];
+    $positional = [];
+    $named = [];
     foreach ($src as $k => $v) {
-        $out[\is_string($k) ? \strtolower($k) : $k] = $v;
+        if (\is_int($k)) {
+            $positional[] = $v;
+        } else {
+            $named[$k === '$' ? '__dollar' : \strtolower($k)] = $v;
+        }
     }
-    return $out;
+    return $positional + $named;
 }
 
 /**
@@ -1131,9 +1282,12 @@ function coerce_param_value($value, string $type)
     }
 }
 
-/** Name (string key) of the n-th arguments entry (for l-values). */
+/** Lookup an arguments lvalue by numeric position or case-insensitive name. */
 function arg_name_at($arguments, $n): string
 {
+    if (\is_string($n) && !\preg_match('/^[+-]?\d+$/', \trim($n))) {
+        return \strtolower($n);
+    }
     $n = (int) $n;
     if ($n < 1) {
         throw new ExpressionException('Array index less than 1 is not valid');
@@ -1199,6 +1353,81 @@ function coerce_callable_args(callable $callable, array $args): array
 
     $isList = $args === [] || \array_keys($args) === \range(0, \count($args) - 1);
     $out = $args;
+
+    // CF argument name `$` → PHP formal `__dollar` (not a legal PHP variable name).
+    if (!$isList && \array_key_exists('$', $out) && !\array_key_exists('__dollar', $out)) {
+        $out['__dollar'] = $out['$'];
+        unset($out['$']);
+    }
+
+    // CF invoke(argumentCollection={prop: v}) often uses the bean property name
+    // (e.g. query) while the method formal differs (e.g. $rs). Remap unmatched
+    // named values positionally onto remaining formals. Leftover named keys stay
+    // for `...$arguments` so CF `arguments.event` still works when only `$` was declared.
+    if (!$isList) {
+        $matched = [];
+        $unmatchedPos = [];
+        $unmatchedNamed = [];
+        $hasVariadic = false;
+        foreach ($params as $p) {
+            if ($p->isVariadic()) {
+                $hasVariadic = true;
+                break;
+            }
+        }
+        foreach ($out as $k => $v) {
+            $found = false;
+            if (\is_string($k)) {
+                foreach ($params as $p) {
+                    if ($p->isVariadic()) {
+                        continue;
+                    }
+                    if (\strcasecmp($k, $p->getName()) === 0) {
+                        $matched[$p->getName()] = $v;
+                        $found = true;
+                        break;
+                    }
+                }
+            }
+            if (!$found) {
+                if (\is_string($k)) {
+                    $unmatchedNamed[\strtolower($k)] = $v;
+                    $unmatchedPos[] = $v;
+                } else {
+                    $unmatchedPos[] = $v;
+                }
+            }
+        }
+        if ($unmatchedPos !== [] || $unmatchedNamed !== []) {
+            $ui = 0;
+            foreach ($params as $p) {
+                if ($p->isVariadic()) {
+                    break;
+                }
+                $n = $p->getName();
+                $has = false;
+                foreach ($matched as $mk => $_) {
+                    if (\strcasecmp((string) $mk, $n) === 0) {
+                        $has = true;
+                        break;
+                    }
+                }
+                if (!$has && \array_key_exists($ui, $unmatchedPos)) {
+                    $matched[$n] = $unmatchedPos[$ui];
+                    $ui++;
+                }
+            }
+            if ($hasVariadic) {
+                foreach ($unmatchedNamed as $nk => $nv) {
+                    if (!\array_key_exists($nk, $matched)) {
+                        $matched[$nk] = $nv;
+                    }
+                }
+            }
+            $isList = false;
+        }
+        $out = $matched;
+    }
 
     foreach ($params as $i => $p) {
         if ($p->isVariadic()) {
@@ -1467,6 +1696,9 @@ function get_temp_directory(): string
 
 function file_write($path, $data, $charset = null): bool
 {
+    if ($path instanceof FileStream) {
+        return file_stream_write($path, $data);
+    }
     $path = (string) $path;
     $dir = \dirname($path);
     if ($dir !== '' && $dir !== '.' && !\is_dir($dir)) {
@@ -1487,8 +1719,11 @@ function file_append($path, $data, $charset = null): bool
     return \file_put_contents($path, $bytes, FILE_APPEND) !== false;
 }
 
-function file_read($path, $charset = null): string
+function file_read($path, $charset = null): string|Binary
 {
+    if ($path instanceof FileStream) {
+        return file_stream_read($path, $charset);
+    }
     $raw = \file_get_contents((string) $path);
     if ($raw === false) {
         throw new ExpressionException('Unable to read file: ' . $path);
@@ -1511,7 +1746,22 @@ function file_read_binary($path): string
 
 function file_exists_cf($path): bool
 {
-    return \is_file((string) $path) || \is_dir((string) $path);
+    $path = (string) $path;
+    if ($path === '') {
+        return false;
+    }
+    if (\is_file($path) || \is_dir($path)) {
+        return true;
+    }
+    // Transpiled apps: CF logical *.cfc/*.cfm may exist only as *.php on disk.
+    if (\preg_match('/\.cfc$/i', $path) && \is_file(\substr($path, 0, -4) . '.class.php')) {
+        return true;
+    }
+    $php = (string) \preg_replace('/\.(cfm|cfc)$/i', '.php', $path);
+    if ($php !== $path && (\is_file($php) || \is_dir($php))) {
+        return true;
+    }
+    return false;
 }
 
 function file_delete($path): bool
@@ -1677,7 +1927,16 @@ function get_local_host_ip(): string
 
 function get_context_root(): string
 {
-    return (string) ($_SERVER['CONTEXT_PREFIX'] ?? $_SERVER['SCRIPT_NAME'] ?? '/');
+    // CF getPageContext().getRequest().getContextPath():
+    // - servlet subpath when present (CONTEXT_PREFIX)
+    // - "" at host/app root (NOT "/" — FW1 does replace(SCRIPT_NAME, getContextRoot(), '')
+    //   and len("/") is truthy, which would strip every slash from the script path)
+    // Never SCRIPT_NAME — that prepended "/.../index.php" onto settings.ini `context`.
+    $prefix = $_SERVER['CONTEXT_PREFIX'] ?? null;
+    if (\is_string($prefix) && $prefix !== '' && $prefix !== '/') {
+        return $prefix;
+    }
+    return '';
 }
 
 /** Adobe serialize() — PHP serialize (not WDDX). */
@@ -1929,7 +2188,10 @@ function directory_list($path, $recurse = false, $listInfo = 'path', $filter = '
     $listInfo = \strtolower((string) $listInfo);
     $filter = (string) $filter;
     $entries = [];
-    directory_list_collect($path, $path, $recurse, $filter, $entries);
+    $pattern = $filter === ''
+        ? null
+        : '/^' . \str_replace(['\\*', '\\?'], ['.*', '.'], \preg_quote($filter, '/')) . '$/i';
+    directory_list_collect($path, $recurse, $pattern, \str_ends_with(\strtolower($filter), '.cfc'), $entries);
     $sortKey = \strtolower((string) $sort);
     \usort($entries, static function ($a, $b) use ($sortKey) {
         $ka = $a[$sortKey] ?? $a['name'];
@@ -1959,7 +2221,7 @@ function directory_list($path, $recurse = false, $listInfo = 'path', $filter = '
     return query_new('name,size,type,directory,datelastmodified', 'varchar,bigint,varchar,varchar,varchar', $rows);
 }
 
-function directory_list_collect(string $root, string $dir, bool $recurse, string $filter, array &$out): void
+function directory_list_collect(string $dir, bool $recurse, ?string $pattern, bool $components, array &$out): void
 {
     $items = @\scandir($dir);
     if ($items === false) {
@@ -1971,29 +2233,48 @@ function directory_list_collect(string $root, string $dir, bool $recurse, string
         }
         $full = $dir . DIRECTORY_SEPARATOR . $item;
         $isDir = \is_dir($full);
-        if ($filter !== '') {
-            // Simple CF-style wildcard (*, ?) against the basename.
-            $rx = '/^' . \str_replace(['\\*', '\\?'], ['.*', '.'], \preg_quote($filter, '/')) . '$/i';
-            if (!\preg_match($rx, $item)) {
-                if ($isDir && $recurse) {
-                    directory_list_collect($root, $full, true, $filter, $out);
-                }
-                continue;
+        $name = $item;
+        if ($components && !$isDir && \str_ends_with(\strtolower($item), '.php')) {
+            // Component filters operate on CF names. Page and hand-written PHP
+            // files have no component header, including pages with the same name.
+            $logical = compiled_component_name($full);
+            if ($logical !== null && !\is_file($dir . DIRECTORY_SEPARATOR . $logical)) {
+                $name = $logical;
             }
+        }
+        if ($isDir && $recurse) {
+            directory_list_collect($full, true, $pattern, $components, $out);
+        }
+        if ($pattern !== null && !\preg_match($pattern, $name)) {
+            continue;
         }
         $mtime = @\filemtime($full);
         $out[] = [
-            'name' => $item,
-            'path' => $full,
+            'name' => $name,
+            'path' => $dir . DIRECTORY_SEPARATOR . $name,
             'directory' => $dir,
             'size' => $isDir ? 0 : (int) @\filesize($full),
             'type' => $isDir ? 'Dir' : 'File',
             'datelastmodified' => $mtime ? \date('Y-m-d H:i:s', $mtime) : '',
         ];
-        if ($isDir && $recurse) {
-            directory_list_collect($root, $full, true, $filter, $out);
-        }
     }
+}
+
+function compiled_component_name(string $path): ?string
+{
+    $prefix = "<?php\n\n// Phusion component: ";
+    $header = @\file_get_contents($path, false, null, 0, 2048);
+    if ($header === false || !\str_starts_with($header, $prefix)) {
+        return null;
+    }
+    $end = \strpos($header, "\n", \strlen($prefix));
+    if ($end === false) {
+        return null;
+    }
+    $name = \json_decode(\substr($header, \strlen($prefix), $end - \strlen($prefix)));
+    return \is_string($name) && \basename($name) === $name && \str_ends_with(\strtolower($name), '.cfc')
+        ? $name
+        : null;
 }
 
 /**
@@ -2029,16 +2310,10 @@ function get_file_from_path($path): string
 function get_directory_from_path($path): string
 {
     $path = (string) $path;
-    if ($path === '') {
-        return '';
-    }
-    // CF keeps the trailing separator when the path ends with a file name.
-    $dir = \dirname($path);
-    if ($dir === '/' || $dir === '\\' || $dir === '.') {
-        return $dir === '.' ? '' : $dir . (\str_contains($path, '\\') ? '\\' : '/');
-    }
-    $sep = \str_contains($path, '\\') && !\str_contains($path, '/') ? '\\' : '/';
-    return \rtrim($dir, '/\\') . $sep;
+    $forward = \strrpos($path, '/');
+    $backward = \strrpos($path, '\\');
+    $separator = \max($forward === false ? -1 : $forward, $backward === false ? -1 : $backward);
+    return $separator < 0 ? DIRECTORY_SEPARATOR : \substr($path, 0, $separator + 1);
 }
 
 function file_to_bytes($data, $charset = null): string
@@ -2228,7 +2503,39 @@ function normalize_request_cf_extensions(): void
             $_SERVER[$k] = normalize_cf_ext_in_path($_SERVER[$k]);
         }
     }
+    // CF form/url/cookie scopes are case-insensitive; transpile emits lowercase
+    // keys (setupSubmitButton → setupsubmitbutton). Normalize once per request.
+    normalize_superglobal_key_case();
     normalize_cgi_secure_vars();
+}
+
+/** Lowercase string keys in $_GET / $_POST / $_COOKIE (CF scope semantics). */
+function normalize_superglobal_key_case(): void
+{
+    foreach (['_GET', '_POST', '_COOKIE'] as $g) {
+        if (!isset($GLOBALS[$g]) || !\is_array($GLOBALS[$g])) {
+            continue;
+        }
+        $src = $GLOBALS[$g];
+        $out = [];
+        foreach ($src as $k => $v) {
+            $nk = \is_string($k) ? \strtolower($k) : $k;
+            // First wins if duplicates differ only by case (rare).
+            if (!\array_key_exists($nk, $out)) {
+                $out[$nk] = $v;
+            }
+            // PHP looks up its session cookie by exact name, including CFAPP_ names set after boot.
+            if ($g === '_COOKIE' && \is_string($k)
+                && ($k === \session_name() || \str_starts_with($k, 'CFAPP_'))) {
+                $out[$k] = $v;
+            }
+        }
+        $GLOBALS[$g] = $out;
+    }
+    // Keep the real superglobals in sync (PHP may copy-on-write $GLOBALS).
+    $_GET = $GLOBALS['_GET'];
+    $_POST = $GLOBALS['_POST'];
+    $_COOKIE = $GLOBALS['_COOKIE'];
 }
 
 /** CF `server.coldfusion` product struct (enough for Masa productname checks). */
@@ -2311,42 +2618,21 @@ function chr_cf($n): string
 }
 
 /** Prepare CF values for json_encode (lists → arrays, structs → objects). */
-function json_ready($v)
+function json_ready($v, $queryFormat = null, bool $preserveQueryColumnCase = false)
 {
-    if (\is_object($v) && \is_a($v, __NAMESPACE__.'\\Struct')) {
-        $out = [];
-        foreach ($v as $k => $sv) {
-            $out[(string) $k] = json_ready($sv);
-        }
-        // Empty PHP arrays encode as `[]`; CF empty structs must be `{}`.
-        return $out === [] ? new \stdClass() : (object) $out;
+    if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($v)) {
+        return query_json_shape($v, $queryFormat, $preserveQueryColumnCase);
     }
-    if ($v instanceof \ArrayObject) {
-        $copy = $v->getArrayCopy();
-        if (\array_is_list($copy)) {
-            return \array_map(__NAMESPACE__.'\\json_ready', $copy);
-        }
-        if ($copy === []) {
-            return [];
-        }
-        $out = [];
-        foreach ($copy as $k => $sv) {
-            $out[(string) $k] = json_ready($sv);
-        }
-        return (object) $out;
+    $isStruct = $v instanceof Struct;
+    if ($isStruct || $v instanceof \ArrayObject) {
+        $v = $v->getArrayCopy();
     }
     if (\is_array($v)) {
-        if (\array_is_list($v)) {
-            return \array_map(__NAMESPACE__.'\\json_ready', $v);
-        }
-        if ($v === []) {
-            return new \stdClass();
-        }
         $out = [];
         foreach ($v as $k => $sv) {
-            $out[(string) $k] = json_ready($sv);
+            $out[$k] = json_ready($sv, $queryFormat, $preserveQueryColumnCase);
         }
-        return (object) $out;
+        return !$isStruct && \array_is_list($v) ? $out : (object) $out;
     }
     if ($v instanceof \DateTimeInterface) {
         return $v->format('Y-m-d\\TH:i:s.vO');
@@ -2361,29 +2647,16 @@ function json_ready($v)
  */
 function serialize_json($v, $queryFormat = null): string
 {
-    if ($queryFormat === null && \class_exists(__NAMESPACE__.'\\Config', false)) {
-        $ser = Config::get('serialization');
-        if (\is_array($ser) || $ser instanceof \ArrayAccess) {
-            $ser = as_array($ser);
-            foreach ($ser as $sk => $sv) {
-                if (\strcasecmp((string) $sk, 'serializeQueryAs') === 0
-                    || \strcasecmp((string) $sk, 'serializequeryas') === 0) {
-                    $queryFormat = $sv;
-                    break;
-                }
-            }
-        }
-    }
-    if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($v)) {
-        $ready = query_json_shape($v, $queryFormat);
-    } else {
-        $ready = json_ready($v);
-    }
-    $flags = JSON_UNESCAPED_UNICODE;
-    if (\defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
-        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
-    }
-    $json = \json_encode($ready, $flags);
+    $settings = \class_exists(__NAMESPACE__.'\\Config', false)
+        ? as_array(Config::get('serialization'))
+        : null;
+    $settings = \is_array($settings) ? \array_change_key_case($settings, CASE_LOWER) : [];
+    $ready = json_ready(
+        $v,
+        $queryFormat ?? $settings['serializequeryas'] ?? null,
+        to_bool($settings['preservecaseforquerycolumn'] ?? false),
+    );
+    $json = \json_encode($ready, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     return $json === false ? 'null' : $json;
 }
 
@@ -2603,7 +2876,7 @@ function wddx_deserialize($s)
  *
  * @param array<string,mixed>|null $locals Caller locals from get_defined_vars()
  */
-function is_defined($variable, ?array $locals = null): bool
+function is_defined($variable, ?array $locals = null, ?array $argumentsScope = null): bool
 {
     $variable = \trim((string) $variable);
     if ($variable === '') {
@@ -2690,6 +2963,11 @@ function is_defined($variable, ?array $locals = null): bool
     if (\str_contains($variable, '.')) {
         $parts = \explode('.', $variable);
         $root = \strtolower((string) \array_shift($parts));
+        // Declared CF locals are ordinary PHP variables in generated methods.
+        if ($root === 'local' && $has_local($parts[0], $locals)) {
+            $name = \array_shift($parts);
+            return $walk($lookup_local($name, $locals), $parts);
+        }
         if ($root === 'cgi' || $root === 'server') {
             $key = \strtoupper(\implode('_', $parts));
             return $key !== '' && \array_key_exists($key, $_SERVER);
@@ -2701,7 +2979,7 @@ function is_defined($variable, ?array $locals = null): bool
             'url' => $_GET,
             'form' => $_POST,
             'cookie' => $_COOKIE,
-            'arguments' => $lookup_local('arguments', $locals) ?? [],
+            'arguments' => $argumentsScope ?? $lookup_local('arguments', $locals) ?? [],
             'local' => $lookup_local('local', $locals) ?? [],
             'variables' => null,
             'this' => $lookup_local('this', $locals),
@@ -2737,6 +3015,10 @@ function is_defined($variable, ?array $locals = null): bool
     if ($n === '$') {
         $n = '__dollar';
     }
+    // CF scope names are always "defined" (URL/form/cgi/… exist even when empty).
+    if (\in_array($n, ['url', 'form', 'cgi', 'cookie', 'request', 'session', 'application', 'server', 'client', 'arguments', 'local', 'variables', 'this', 'attributes'], true)) {
+        return true;
+    }
     if ($has_local($variable, $locals) || $has_local($n, $locals)) {
         return true;
     }
@@ -2763,7 +3045,18 @@ function len($v): int
         return 0;
     }
     if (\is_string($v)) {
-        return \function_exists('mb_strlen') ? (int) \mb_strlen($v) : \strlen($v);
+        if (\preg_match('/[\x80-\xFF]/', $v) === 0) {
+            return \strlen($v);
+        }
+        // CF string indexes count UTF-16 units, including both halves of a surrogate pair.
+        $pairs = \preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $v);
+        if ($pairs === false) {
+            return \strlen($v);
+        }
+        return $pairs + (\function_exists('mb_strlen') ? \mb_strlen($v, 'UTF-8') : \preg_match_all('/./us', $v));
+    }
+    if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($v)) {
+        return query_record_count($v);
     }
     if (\is_array($v)) {
         return \count($v);
@@ -2781,6 +3074,39 @@ function len($v): int
         return \count($v);
     }
     return \strlen(Value::string($v));
+}
+
+/** Java String.split for a CF string's Java member call. */
+function java_string_split(string $text, string $pattern, int $limit = 0): \ArrayObject
+{
+    if ($pattern !== '' && \strpbrk($pattern, '\\.^$|?*+()[]{}') === false) {
+        $parts = \explode($pattern, $text, $limit > 0 ? $limit : PHP_INT_MAX);
+    } else {
+        $delimiter = "\x01";
+        $regex = $delimiter . \str_replace($delimiter, '\\' . $delimiter, $pattern) . $delimiter . 'u';
+        if (@\preg_match_all($regex, $text, $matches, PREG_OFFSET_CAPTURE) === false) {
+            throw new ExpressionException('Invalid string split pattern');
+        }
+        $parts = [];
+        $start = 0;
+        foreach ($matches[0] as [$match, $offset]) {
+            if ($offset === 0 && $match === '') {
+                continue;
+            }
+            if ($limit > 0 && \count($parts) === $limit - 1) {
+                break;
+            }
+            $parts[] = \substr($text, $start, $offset - $start);
+            $start = $offset + \strlen($match);
+        }
+        $parts[] = \substr($text, $start);
+    }
+    if ($limit === 0 && $text !== '') {
+        while ($parts !== [] && $parts[\count($parts) - 1] === '') {
+            \array_pop($parts);
+        }
+    }
+    return new \ArrayObject($parts);
 }
 
 function is_empty($v): bool
@@ -2811,6 +3137,22 @@ function is_json($v): bool
     }
     \json_decode($s);
     return \json_last_error() === \JSON_ERROR_NONE;
+}
+
+/** Adobe/Lucee `esapiEncode(encodeFor, string)`. */
+function esapi_encode($type, $value): string
+{
+    $t = \strtolower((string) $type);
+    $v = (string) ($value ?? '');
+    return match ($t) {
+        'html' => encode_for_html($v),
+        'html_attr', 'htmlattribute', 'html_attribute' => encode_for_html_attribute($v),
+        'js', 'javascript' => encode_for_javascript($v),
+        'url' => \rawurlencode($v),
+        'css' => \preg_replace('/[^a-zA-Z0-9_\-]/', '', $v) ?? '',
+        'xml' => encode_for_html($v),
+        default => encode_for_html($v),
+    };
 }
 
 function encode_for_html($v): string
@@ -2990,47 +3332,159 @@ function location($url, bool $addToken = false): void
 /** Streaming file handle for fileOpen / fileReadLine / fileClose. */
 final class FileStream
 {
-    /** @var resource */
-    public $handle;
-    public string $mode;
-    public bool $eof = false;
-
     /** @param resource $handle */
-    public function __construct($handle, string $mode = 'read')
-    {
-        $this->handle = $handle;
-        $this->mode = $mode;
-    }
+    public function __construct(
+        public $handle,
+        public readonly string $mode,
+        public readonly string $charset,
+        public readonly bool $seekable,
+    ) {}
 }
 
-function file_open($path, $mode = 'read'): FileStream
+function file_open($path, $mode = 'read', $charset = null, $seekable = false): FileStream
 {
-    $m = \strtolower((string) $mode);
+    $m = \strtolower((string) ($mode ?? 'read'));
     $php = match ($m) {
+        'read', 'readbinary' => 'rb',
         'write' => 'wb',
         'append' => 'ab',
-        'readwrite', 'writeRead' => 'r+b',
-        default => 'rb',
+        'readwrite' => 'c+b',
+        default => throw new ExpressionException('fileOpen: invalid mode ' . $mode),
     };
+    $charset = $charset === null || $charset === '' ? 'UTF-8' : (string) $charset;
+    try {
+        \mb_check_encoding('', $charset);
+    } catch (\ValueError) {
+        throw new ExpressionException('fileOpen: invalid charset ' . $charset);
+    }
     $h = @\fopen((string) $path, $php);
     if ($h === false) {
         throw new ExpressionException('fileOpen: cannot open ' . $path);
     }
-    return new FileStream($h, $m);
+    return new FileStream($h, $m, $charset, to_bool($seekable));
+}
+
+/** @return resource */
+function file_stream_handle(FileStream $f)
+{
+    if (!\is_resource($f->handle)) {
+        throw new ExpressionException('File is closed');
+    }
+    return $f->handle;
+}
+
+function file_stream_read(FileStream $f, $size): string|Binary
+{
+    $handle = file_stream_handle($f);
+    $length = $size === null ? null : (int) $size;
+    if ($length !== null && $length < 0) {
+        throw new ExpressionException('fileRead: buffer size must be nonnegative');
+    }
+    if (!\in_array($f->mode, ['read', 'readbinary', 'readwrite'], true)) {
+        throw new ExpressionException('fileRead: file is not open for reading');
+    }
+    if ($length === 0) {
+        return $f->mode === 'read' ? '' : new Binary('');
+    }
+    if (file_is_eof($f)) {
+        throw new ExpressionException('End of file reached');
+    }
+
+    if ($f->mode === 'read' && !$f->seekable && $length !== null) {
+        // Buffered text reads count characters. Complete a multibyte character
+        // at the end of each chunk before counting it or decoding the result.
+        $data = '';
+        while ($length > 0 && !\feof($handle)) {
+            $chunk = \fread($handle, \min($length, 8192));
+            if ($chunk === false) {
+                throw new ExpressionException('fileRead: read failed');
+            }
+            if ($chunk === '') {
+                break;
+            }
+            for ($i = 0; $i < 3 && !\mb_check_encoding($chunk, $f->charset); ++$i) {
+                $byte = \fgetc($handle);
+                if ($byte === false) {
+                    break;
+                }
+                $chunk .= $byte;
+            }
+            $length -= \mb_strlen($chunk, $f->charset);
+            $data .= $chunk;
+        }
+    } else {
+        $data = $length === null
+            ? \stream_get_contents($handle)
+            : \stream_get_contents($handle, $length);
+        if ($data === false) {
+            throw new ExpressionException('fileRead: read failed');
+        }
+    }
+
+    return $f->mode === 'read' ? \mb_convert_encoding($data, 'UTF-8', $f->charset) : new Binary($data);
+}
+
+function file_stream_write(FileStream $f, $data): bool
+{
+    $handle = file_stream_handle($f);
+    if (!\in_array($f->mode, ['write', 'append', 'readwrite'], true)) {
+        throw new ExpressionException('fileWrite: file is not open for writing');
+    }
+    $bytes = $data instanceof Binary ? $data->bytes : file_to_bytes($data, $f->charset);
+    $length = \strlen($bytes);
+    for ($offset = 0; $offset < $length; $offset += $written) {
+        $written = \fwrite($handle, \substr($bytes, $offset));
+        if ($written === false || $written === 0) {
+            throw new ExpressionException('fileWrite: write failed');
+        }
+    }
+    return true;
 }
 
 function file_read_line(FileStream $f): string
 {
-    if (!\is_resource($f->handle)) {
-        $f->eof = true;
-        return '';
+    $handle = file_stream_handle($f);
+    if ($f->mode !== 'read') {
+        throw new ExpressionException('fileReadLine: file is not open for text reading');
     }
-    $line = \fgets($f->handle);
+    $line = \fgets($handle);
     if ($line === false) {
-        $f->eof = true;
-        return '';
+        throw new ExpressionException('End of file reached');
     }
-    return \preg_replace("/\r\n?$|\n$/", '', $line) ?? $line;
+    $line = \mb_convert_encoding($line, 'UTF-8', $f->charset);
+    return \preg_replace('/(?:\r\n|\r|\n)$/D', '', $line) ?? $line;
+}
+
+function file_write_line(FileStream $f, $data): void
+{
+    file_stream_write($f, (string) $data . PHP_EOL);
+}
+
+function file_seek(FileStream $f, $position): void
+{
+    $handle = file_stream_handle($f);
+    if (!$f->seekable) {
+        throw new ExpressionException('fileSeek requires fileOpen with seekable=true');
+    }
+    if ((int) $position < 0 || \fseek($handle, (int) $position) !== 0) {
+        throw new ExpressionException('fileSeek: unable to seek to position ' . $position);
+    }
+}
+
+function file_skip_bytes(FileStream $f, $count): void
+{
+    $handle = file_stream_handle($f);
+    $remaining = (int) $count;
+    while ($remaining > 0 && !file_is_eof($f)) {
+        $bytes = \fread($handle, \min($remaining, 8192));
+        if ($bytes === false) {
+            throw new ExpressionException('fileSkipBytes: read failed');
+        }
+        if ($bytes === '') {
+            break;
+        }
+        $remaining -= \strlen($bytes);
+    }
 }
 
 function file_close(FileStream $f): void
@@ -3038,18 +3492,18 @@ function file_close(FileStream $f): void
     if (\is_resource($f->handle)) {
         \fclose($f->handle);
     }
-    $f->eof = true;
 }
 
 function file_is_eof(FileStream $f): bool
 {
-    if ($f->eof) {
+    if (!\is_resource($f->handle) || \feof($f->handle)) {
         return true;
     }
-    if (!\is_resource($f->handle)) {
-        return true;
-    }
-    return \feof($f->handle);
+    $stat = \fstat($f->handle);
+    $position = \ftell($f->handle);
+    return $stat !== false && $position !== false
+        && ($stat['mode'] & 0170000) === 0100000
+        && $position >= $stat['size'];
 }
 
 function list_insert_at($list, $pos, $value, $delim = ',')
@@ -3214,12 +3668,12 @@ final class DelayedEval
 
     public function run()
     {
-        return evaluate($this->expr);
+        return $this->expr;
     }
 
     public function __toString(): string
     {
-        return $this->expr;
+        return '"' . \str_replace('"', '""', $this->expr) . '"';
     }
 }
 
@@ -3316,9 +3770,9 @@ function cf_expr_string_to_php(string $expr): string
     foreach ($ops as $pat => $repl) {
         $s = \preg_replace($pat, $repl, $s) ?? $s;
     }
-    // Bare identifiers → get_variable (skip PHP keywords / placeholders)
+    // Dotted/bare identifiers → one get_variable call (cgi.SERVER_PORT, request.x, …)
     $s = \preg_replace_callback(
-        '/\b([A-Za-z_][A-Za-z0-9_]*)\b/',
+        '/\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\b/',
         static function ($m) {
             $id = $m[1];
             $upper = \strtoupper($id);
@@ -3343,11 +3797,8 @@ function cf_expr_string_to_php(string $expr): string
 
 function iif($cond, $trueVal, $falseVal)
 {
-    $v = to_bool($cond) ? $trueVal : $falseVal;
-    if ($v instanceof DelayedEval) {
-        return $v->run();
-    }
-    return $v;
+    $value = Value::asBool($cond) ? $trueVal : $falseVal;
+    return evaluate($value);
 }
 
 /**
@@ -3406,6 +3857,68 @@ function set_variable($name, $value)
     }
 }
 
+/** Return the native local updated by a computed capture target, if any. @return array<string,mixed> */
+function dynamic_template_result(
+    $name, $value, array $vars, ?array $formals = null, ?array &$arguments = null, ?\Closure $componentSlot = null
+): array
+{
+    $parts = \array_values(\array_filter(\explode('.', \strtolower(\trim((string) $name))), 'strlen'));
+    $root = \array_shift($parts);
+    $scope = null;
+    if ($parts !== [] && \in_array($root, ['url', 'form', 'cookie', 'session', 'request', 'application'], true)) {
+        set_variable($name, $value);
+        return [];
+    }
+    if ($parts !== [] && (\in_array($root, ['variables', 'local'], true)
+        || ($root === 'arguments' && $formals !== null) || ($root === 'this' && $componentSlot !== null))) {
+        $scope = $root;
+        $root = \array_shift($parts);
+    }
+    if ($root === null || !\preg_match('/^[a-z_\$][a-z0-9_\$]*$/D', $root) || $root === 'this') {
+        throw new ExpressionException('Invalid template result name: ' . $name);
+    }
+    $slot = $root === '$' ? '__dollar' : \str_replace('$', '_', $root);
+    if (($scope === 'arguments' && !\in_array($slot, $formals, true))
+        || ($scope === null && !\array_key_exists($slot, $vars) && \array_key_exists($root, $arguments ?? []))) {
+        $arguments ??= [];
+        set_variable_into($arguments, [$root, ...$parts], $value);
+        return [];
+    }
+    if ($componentSlot !== null && (\in_array($scope, ['variables', 'this'], true)
+        || ($scope === null && !\array_key_exists($slot, $vars)))) {
+        $property =& $componentSlot($slot);
+        write_capture_value($property, $parts, $value);
+        return [];
+    }
+    $target = $vars[$slot] ?? null;
+    write_capture_value($target, $parts, $value);
+    return [$slot => $target];
+}
+
+function write_capture_value(&$slot, string|array $path, $value): void
+{
+    if (\is_string($path)) {
+        $path = \array_values(\array_filter(\explode('.', \trim($path)), 'strlen'));
+    }
+    if ($path === []) {
+        $slot = $value;
+        return;
+    }
+    $slot ??= new Struct([]);
+    set_variable_into($slot, $path, $value);
+}
+
+/** Locate the native spelling among properties visible to the calling component. */
+function capture_property_name(string $name, array $properties): string
+{
+    foreach ($properties as $property => $_) {
+        if (\strcasecmp($property, $name) === 0) {
+            return $property;
+        }
+    }
+    return $name;
+}
+
 /** Nested write into array/ArrayAccess; creates Struct/[] intermediates as needed. */
 function set_variable_into(&$bag, array $path, $value)
 {
@@ -3437,16 +3950,85 @@ function set_variable_into(&$bag, array $path, $value)
     return $value;
 }
 
-function get_variable($name)
+function get_variable($name, array $locals = [])
 {
-    $name = trim((string) $name);
-    $parts = preg_split('/\./', $name) ?: [$name];
+    $name = \trim((string) $name);
+    if ($name === '') {
+        throw new ExpressionException('Variable is undefined');
+    }
+    $parts = \preg_split('/\./', $name) ?: [$name];
+    $root = \strtolower((string) $parts[0]);
+
+    if ($locals !== []) {
+        $scopePrefix = \count($parts) > 1 && \in_array($root, ['local', 'variables'], true);
+        $path = $scopePrefix ? \array_slice($parts, 1) : $parts;
+        $first = \strtolower((string) $path[0]);
+        $isExplicitScope = \count($parts) > 1 && \in_array(
+            $root,
+            ['application', 'request', 'session', 'url', 'form', 'cookie', 'cgi', 'server'],
+            true
+        );
+        if (!$isExplicitScope && \array_key_exists($first, $locals)) {
+            $value = $locals[$first];
+            foreach (\array_slice($path, 1) as $key) {
+                $value = Access::property($value, $key);
+            }
+            return $value;
+        }
+    }
+
+    // CF scopes (evaluate("cgi.SERVER_PORT"), request.*, …)
+    if (\count($parts) > 1) {
+        if ($root === 'cgi' || $root === 'server') {
+            $key = \strtoupper(\implode('_', \array_slice($parts, 1)));
+            if ($key !== '' && \array_key_exists($key, $_SERVER)) {
+                return $_SERVER[$key];
+            }
+            // CF cgi keys are always defined — missing → empty string
+            if ($root === 'cgi') {
+                return '';
+            }
+            throw new ExpressionException('Variable ' . $name . ' is undefined');
+        }
+        $bag = match ($root) {
+            'application' => ApplicationScope::bag(),
+            'request' => Request::bag(),
+            'session' => ($_SESSION ?? []),
+            'url' => $_GET,
+            'form' => $_POST,
+            'cookie' => $_COOKIE,
+            'variables' => ($GLOBALS['variables'] ?? []),
+            default => null,
+        };
+        if ($bag !== null) {
+            $cur = $bag;
+            foreach (\array_slice($parts, 1) as $seg) {
+                if (\is_array($cur) || $cur instanceof \ArrayAccess) {
+                    $found = false;
+                    foreach ($cur as $k => $v) {
+                        if ((string) $k === $seg || (\is_string($k) && \strcasecmp($k, $seg) === 0)) {
+                            $cur = $v;
+                            $found = true;
+                            break;
+                        }
+                    }
+                    if (!$found) {
+                        throw new ExpressionException('Variable ' . $name . ' is undefined');
+                    }
+                } else {
+                    throw new ExpressionException('Variable ' . $name . ' is undefined');
+                }
+            }
+            return $cur;
+        }
+    }
+
     $cur = $GLOBALS['variables'] ?? [];
     foreach ($parts as $seg) {
-        if (is_array($cur) || $cur instanceof \ArrayAccess) {
+        if (\is_array($cur) || $cur instanceof \ArrayAccess) {
             $found = false;
             foreach ($cur as $k => $v) {
-                if ((string) $k === $seg || (is_string($k) && strcasecmp($k, $seg) === 0)) {
+                if ((string) $k === $seg || (\is_string($k) && \strcasecmp($k, $seg) === 0)) {
                     $cur = $v;
                     $found = true;
                     break;
@@ -3508,12 +4090,9 @@ function to_numeric($v)
 
 function is_boolean_cf($v): bool
 {
-    if (is_bool($v)) {
+    if (\is_bool($v) || \is_numeric($v)) {
         return true;
     }
-    if (is_numeric($v)) {
-        return true;
-    }
-    $s = strtolower(trim(Value::string($v)));
-    return in_array($s, ['true', 'false', 'yes', 'no', 'y', 'n', '1', '0'], true);
+    return \is_string($v)
+        && \in_array(\strtolower($v), ['true', 'false', 'yes', 'no'], true);
 }

@@ -4,16 +4,21 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::ast::nodes::AccessModifier;
+use super::call_signature::CallSignature;
+
 thread_local! {
     static IN_CLASS: Cell<bool> = const { Cell::new(false) };
     /// Class currently being emitted has a `static { }` body → `__cfEnsureStatic`.
     static HAS_STATIC_INIT: Cell<bool> = const { Cell::new(false) };
+    static IN_STATIC_METHOD: Cell<bool> = const { Cell::new(false) };
     static IN_FUNCTION: Cell<u32> = const { Cell::new(0) };
     static LOOP_TMP: Cell<u32> = const { Cell::new(0) };
     /// Nesting depth of `<cfsetting enablecfoutputonly="true">` (lexical, compile-time).
     static OUTPUT_ONLY: Cell<u32> = const { Cell::new(0) };
     /// Nesting depth of `<cfoutput>` bodies currently being emitted.
     static IN_CFOUTPUT: Cell<u32> = const { Cell::new(0) };
+    static QUERY_ROWS: RefCell<Vec<(u32, String, String)>> = const { RefCell::new(Vec::new()) };
     /// Stack of PHP throwable variable names for nested catch/rethrow (e.g. `$__cf_ex`).
     static CATCH_THROWABLES: RefCell<Vec<String>> = RefCell::new(Vec::new());
     static CF_GROUPS: RefCell<BTreeSet<&'static str>> = RefCell::new(BTreeSet::new());
@@ -21,6 +26,8 @@ thread_local! {
     /// CFML input root (folder convert) — used for getCurrentTemplatePath after include expand.
     static SOURCE_ROOT: RefCell<Option<PathBuf>> = RefCell::new(None);
     static CURRENT_OUTPUT: RefCell<Option<PathBuf>> = RefCell::new(None);
+    /// App-relative prefix when a folder conversion writes into an app subtree.
+    static OUTPUT_PACKAGE: RefCell<String> = const { RefCell::new(String::new()) };
     /// CF UDF name (lowercase) → PHP function name (may be renamed to avoid PHP builtins).
     static UDFS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     /// Active function's CF returntype for coerce_return (empty = none).
@@ -32,17 +39,23 @@ thread_local! {
     static ROUTES: RefCell<Vec<(String, String, String, String)>> = RefCell::new(Vec::new());
     /// Folder-convert include map: lowercase CF/rel key → app-relative `.php` path.
     static INCLUDE_MAP: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    static COMPONENTS: RefCell<BTreeMap<String, ComponentSymbols>> = const { RefCell::new(BTreeMap::new()) };
+    static CURRENT_COMPONENT: RefCell<Option<(String, ComponentSymbols)>> = const { RefCell::new(None) };
     /// Simple numeric consts seen in the current emit scope (`depth = 3`) for include folding.
     static FOLD_NUMS: RefCell<BTreeMap<String, f64>> = RefCell::new(BTreeMap::new());
     /// Formals in the method being emitted: lowercase key → source spelling (`configBean`).
     static FORMALS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    /// Declaration order of formals (PHP idents) for `argumentCollection=Arguments` expand.
+    static FORMALS_ORDER: RefCell<Vec<String>> = RefCell::new(Vec::new());
     /// `var` / `local.` names in the current function: lowercase → source spelling.
     static LOCALS: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    static HAS_COMPUTED_CAPTURE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// CF identifier → canonical lowercase PHP identifier.
 /// CF is case-insensitive; recasing at transpile time means no runtime case-fold soup.
-/// `$` → `__dollar` for Masa/Mura scope.
+/// `$` is a legal CF argument name (common for scope facades) but not a PHP variable
+/// name, so it becomes `__dollar`.
 pub fn php_ident(cf_name: &str) -> String {
     if cf_name == "$" || cf_name.is_empty() {
         return "__dollar".to_string();
@@ -126,6 +139,19 @@ pub fn has_static_init() -> bool {
     HAS_STATIC_INIT.with(|c| c.get())
 }
 
+pub fn with_static_method<R>(is_static: bool, f: impl FnOnce() -> R) -> R {
+    IN_STATIC_METHOD.with(|c| {
+        let previous = c.replace(is_static);
+        let result = f();
+        c.set(previous);
+        result
+    })
+}
+
+pub fn in_static_method() -> bool {
+    IN_STATIC_METHOD.with(Cell::get)
+}
+
 /// Nesting depth of FunctionDecl emit (page UDFs and nested script functions).
 pub fn with_in_function<R>(f: impl FnOnce() -> R) -> R {
     with_in_function_ret(None, f)
@@ -148,6 +174,19 @@ pub fn with_in_function_ret<R>(return_coerce: Option<String>, f: impl FnOnce() -
 
 pub fn in_function() -> bool {
     IN_FUNCTION.with(|c| c.get() > 0)
+}
+
+pub(super) fn with_computed_capture<R>(enabled: bool, emit: impl FnOnce() -> R) -> R {
+    HAS_COMPUTED_CAPTURE.with(|flag| {
+        let previous = flag.replace(enabled);
+        let result = emit();
+        flag.set(previous);
+        result
+    })
+}
+
+pub(super) fn has_computed_capture() -> bool {
+    HAS_COMPUTED_CAPTURE.with(Cell::get)
 }
 
 /// CF returntype string for the function body being emitted, if coercion is needed.
@@ -186,6 +225,31 @@ pub fn with_cfoutput<R>(f: impl FnOnce() -> R) -> R {
 /// True when template literals outside `<cfoutput>` must be suppressed.
 pub fn suppress_literal_output() -> bool {
     OUTPUT_ONLY.with(|c| c.get() > 0) && IN_CFOUTPUT.with(|c| c.get() == 0)
+}
+
+/// Expose the current query row to unscoped reads in this PHP function.
+pub(super) fn with_query_row<R>(query: &str, row: &str, emit: impl FnOnce() -> R) -> R {
+    let depth = IN_FUNCTION.with(Cell::get);
+    QUERY_ROWS.with(|rows| rows.borrow_mut().push((depth, query.to_owned(), row.to_owned())));
+    let result = emit();
+    QUERY_ROWS.with(|rows| rows.borrow_mut().pop());
+    result
+}
+
+pub(super) fn query_variable(name: &str, fallback: String) -> String {
+    let depth = IN_FUNCTION.with(Cell::get);
+    QUERY_ROWS.with(|rows| {
+        rows.borrow().iter().filter(|(scope, _, _)| *scope == depth)
+            .fold(fallback, |fallback, (_, query, row)| {
+                let fallback = match name {
+                    "currentrow" => format!("{query}['currentrow']"),
+                    "recordcount" => format!("\\Cf\\query_record_count({query})"),
+                    "columnlist" => format!("\\Cf\\query_column_list({query})"),
+                    _ => fallback,
+                };
+                format!("(array_key_exists('{name}', {row}) ? {row}['{name}'] : {fallback})")
+            })
+    })
 }
 
 /// Push a catch throwable PHP var for the duration of `f` (rethrow reads the top).
@@ -262,6 +326,29 @@ pub fn app_root() -> Option<PathBuf> {
     APP_ROOT.with(|r| r.borrow().clone())
 }
 
+pub fn set_output_package(root: &Path, output: &Path) {
+    let relative = strip_prefix_flexible(output, root).unwrap_or_default();
+    OUTPUT_PACKAGE.with(|prefix| {
+        *prefix.borrow_mut() = relative.to_string_lossy().replace('\\', "/");
+    });
+}
+
+fn app_relative_output(path: &str) -> String {
+    OUTPUT_PACKAGE.with(|prefix| {
+        let prefix = prefix.borrow();
+        if prefix.is_empty() { path.to_owned() } else { format!("{prefix}/{path}") }
+    })
+}
+
+fn lookup_app_path(path: &str) -> Option<String> {
+    OUTPUT_PACKAGE.with(|prefix| {
+        let prefix = prefix.borrow().to_ascii_lowercase();
+        let path = normalize_include_key(path);
+        let path = if prefix.is_empty() { &path } else { path.strip_prefix(&prefix)?.strip_prefix('/')? };
+        INCLUDE_MAP.with(|map| map.borrow().get(path).cloned())
+    })
+}
+
 /// Map a CFML source path to a `PHUSION_APP`-relative `.php` path for template-path builtins.
 pub fn app_rel_template_path(cf_file: &str) -> Option<String> {
     let path = PathBuf::from(cf_file);
@@ -288,7 +375,7 @@ pub fn app_rel_template_path(cf_file: &str) -> Option<String> {
         }
         PathBuf::from(found?)
     };
-    let mut s = rel.to_string_lossy().replace('\\', "/");
+    let mut s = app_relative_output(&rel.to_string_lossy().replace('\\', "/"));
     if let Some(stripped) = s.strip_suffix(".cfm") {
         s = format!("{stripped}.php");
     } else if let Some(stripped) = s.strip_suffix(".CFM") {
@@ -344,7 +431,7 @@ pub fn app_namespace_for_file(file: &str) -> String {
     }
 }
 
-fn strip_prefix_flexible(path: &Path, root: &Path) -> Option<PathBuf> {
+pub(super) fn strip_prefix_flexible(path: &Path, root: &Path) -> Option<PathBuf> {
     path.strip_prefix(root)
         .ok()
         .map(|p| p.to_path_buf())
@@ -388,6 +475,10 @@ pub fn app_fqcn_from_cf_path(cf_path: &str) -> String {
 
 /// Absolute FQCN for `new` / `::class`. Bare CF names resolve in the current file's package.
 pub fn app_type_fqcn(cf_path: &str, current_file: &str) -> String {
+    app_type_in_namespace(cf_path, &app_namespace_for_file(current_file))
+}
+
+fn app_type_in_namespace(cf_path: &str, namespace: &str) -> String {
     let parts: Vec<&str> = cf_path
         .split(['.', '/', '\\'])
         .filter(|p| !p.is_empty())
@@ -395,26 +486,316 @@ pub fn app_type_fqcn(cf_path: &str, current_file: &str) -> String {
     if parts.is_empty() {
         return "\\App\\Application".to_string();
     }
-    if parts.len() == 1 {
-        let ns = app_namespace_for_file(current_file);
-        return format!("\\{}\\{}", ns, parts[0]);
+    let component = format!("{}.cfc", parts.join("/"));
+    let relative_component = if parts.len() == 1 {
+        let package = namespace.strip_prefix("App\\").unwrap_or("").replace('\\', "/");
+        if package.is_empty() { component } else { format!("{}/{}", package, component) }
+    } else {
+        component
+    };
+    let mapped = lookup_app_path(&relative_component).or_else(|| {
+        if parts.len() == 1 {
+            return None;
+        }
+        // Dotted references inside a converted subtree may start at its source root.
+        INCLUDE_MAP.with(|map| map.borrow().get(&normalize_include_key(&relative_component)).cloned())
+    });
+    if let Some(mapped) = mapped {
+        return linked_component_class(&mapped);
     }
-    format!("\\App\\{}", parts.join("\\"))
+    if parts.len() == 1 {
+        return format!("\\{}\\{}", namespace, php_ident(parts[0]));
+    }
+    format!("\\App\\{}", parts.iter().map(|part| php_ident(part)).collect::<Vec<_>>().join("\\"))
+}
+
+pub fn php_component_ident(stem: &str) -> String {
+    let mut logical = stem;
+    while logical.len() >= ".template".len() {
+        let split = logical.len() - ".template".len();
+        let Some(suffix) = logical.get(split..) else { break };
+        if !suffix.eq_ignore_ascii_case(".template") { break; }
+        logical = &logical[..split];
+    }
+    php_declared_ident(logical)
+}
+
+/// Preserve the spelling of a statically known declaration while keeping it a legal PHP identifier.
+pub fn php_declared_ident(name: &str) -> String {
+    if name == "$" || name.is_empty() {
+        return php_ident(name);
+    }
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+pub fn linked_component_class(path: &str) -> String {
+    let path = app_relative_output(path);
+    let (package, filename) = path.rsplit_once('/').unwrap_or(("", &path));
+    let stem = filename.strip_suffix(".class.php")
+        .or_else(|| filename.strip_suffix(".php")).unwrap_or(filename);
+    let class = php_component_ident(stem);
+    if package.is_empty() {
+        format!("\\App\\{}", class)
+    } else {
+        format!("\\App\\{}\\{}", package.replace('/', "\\"), class)
+    }
+}
+
+#[derive(Default)]
+struct ComponentSymbols {
+    parent: Option<String>,
+    methods: BTreeMap<String, MethodSymbol>,
+    properties: BTreeMap<String, String>,
+    is_final: bool,
+    implements_interfaces: bool,
+    isolated_final: bool,
+}
+
+#[derive(Clone)]
+struct MethodSymbol {
+    name: String,
+    access: AccessModifier,
+    instance_call: Option<CallSignature>,
+    return_type: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct LinkedMethod {
+    pub name: String,
+    pub signature: CallSignature,
+    pub return_type: Option<String>,
+}
+
+fn component_symbols(class: &str, doc: &crate::ast::nodes::Document) -> ComponentSymbols {
+    use crate::ast::nodes::{AccessModifier, Document, Statement};
+    if let Document::Component { decl, .. } = doc {
+        if let Statement::ComponentDecl { extends, implements, functions, properties, accessors, extra, .. } = decl.as_ref() {
+            let namespace = class.trim_start_matches('\\').rsplit_once('\\').map_or("App", |(ns, _)| ns);
+            let is_final = component_modifier(extra, "final");
+            let mut symbols = ComponentSymbols {
+                parent: extends.as_deref().map(|path| app_type_in_namespace(path, namespace)),
+                methods: functions.iter().filter_map(|statement| match statement {
+                    Statement::FunctionDecl { name, access, args, return_type, is_static, .. } => {
+                        let instance_call = !is_static && matches!(access, AccessModifier::Public | AccessModifier::Remote);
+                        Some((php_ident(name), MethodSymbol {
+                            name: php_declared_ident(name),
+                            access: access.clone(),
+                            instance_call: instance_call.then(|| CallSignature::from_formals(args)),
+                            return_type: return_type.as_deref().map(|ty| app_type_in_namespace(ty, namespace)),
+                        }))
+                    }
+                    _ => None,
+                }).collect(),
+                properties: BTreeMap::new(),
+                is_final,
+                implements_interfaces: !implements.is_empty(),
+                isolated_final: extends.is_none() && implements.is_empty() && is_final,
+            };
+            for property in properties {
+                let field = php_declared_ident(&property.name);
+                symbols.properties.insert(php_ident(&property.name), field);
+                let mut chars = property.name.chars();
+                let Some(first) = chars.next() else { continue };
+                let tail = format!("{}{}", first.to_uppercase(), chars.as_str());
+                for (prefix, flag) in [("get", property.getter), ("set", property.setter)] {
+                    if flag.unwrap_or(*accessors) {
+                        let name = format!("{prefix}{tail}");
+                        symbols.methods.entry(php_ident(&name))
+                            .or_insert_with(|| MethodSymbol {
+                                name: php_declared_ident(&name),
+                                access: AccessModifier::Public,
+                                instance_call: None,
+                                return_type: None,
+                            });
+                    }
+                }
+            }
+            return symbols;
+        }
+    }
+    ComponentSymbols::default()
+}
+
+pub fn index_component_methods(class: &str, doc: &crate::ast::nodes::Document) {
+    COMPONENTS.with(|index| index.borrow_mut().insert(class.to_ascii_lowercase(), component_symbols(class, doc)));
+}
+
+pub fn with_component_methods<R>(class: String, doc: &crate::ast::nodes::Document, f: impl FnOnce() -> R) -> R {
+    CURRENT_COMPONENT.with(|current| {
+        let symbols = component_symbols(&class, doc);
+        let saved = current.replace(Some((class.to_ascii_lowercase(), symbols)));
+        let result = f();
+        current.replace(saved);
+        result
+    })
+}
+
+pub fn current_component_method(method: &str) -> Option<String> {
+    current_component_class().and_then(|class| component_method(&class, method))
+}
+
+pub fn component_modifier(extra: &BTreeMap<String, String>, key: &str) -> bool {
+    extra.iter().any(|(name, value)| name.eq_ignore_ascii_case(key)
+        && matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
+}
+
+pub fn current_component_is_isolated_final() -> bool {
+    CURRENT_COMPONENT.with(|current| current.borrow().as_ref()
+        .is_some_and(|(_, symbols)| symbols.isolated_final))
+}
+
+pub(super) fn current_component_class() -> Option<String> {
+    CURRENT_COMPONENT.with(|current| current.borrow().as_ref().map(|(class, _)| class.clone()))
+}
+
+/// Match a logical mapping against a linked component only when the physical
+/// tree has a single match for the full dotted path.
+fn indexed_component<'a>(index: &'a BTreeMap<String, ComponentSymbols>, class: &str) -> Option<&'a ComponentSymbols> {
+    if let Some(symbols) = index.get(class) {
+        return Some(symbols);
+    }
+    let relative = class.strip_prefix(r"\app")?;
+    let mut matches = index.iter().filter(|(physical, _)| physical.ends_with(relative));
+    let (_, symbols) = matches.next()?;
+    matches.next().is_none().then_some(symbols)
+}
+
+fn component_symbol<T>(
+    class: &str,
+    member: &str,
+    select: impl Fn(&ComponentSymbols, &str) -> Option<T>,
+) -> Option<T> {
+    let mut class = class.to_ascii_lowercase();
+    let key = php_ident(member);
+    CURRENT_COMPONENT.with(|current| COMPONENTS.with(|index| {
+        let current = current.borrow();
+        let index = index.borrow();
+        let mut visited = BTreeSet::new();
+        while visited.insert(class.clone()) {
+            let info = current.as_ref().filter(|(local, _)| *local == class)
+                .map(|(_, info)| info).or_else(|| indexed_component(&index, &class))?;
+            if let Some(symbol) = select(info, &key) {
+                return Some(symbol);
+            }
+            class = info.parent.as_deref()?.to_ascii_lowercase();
+        }
+        None
+    }))
+}
+
+pub fn component_method(class: &str, method: &str) -> Option<String> {
+    component_symbol(class, method, |symbols, key| symbols.methods.get(key).map(|method| method.name.clone()))
+}
+
+pub(super) fn linked_instance_method(class: &str, method: &str) -> Option<LinkedMethod> {
+    let method = component_symbol(class, method, |symbols, key| symbols.methods.get(key).cloned())?;
+    Some(LinkedMethod { name: method.name, signature: method.instance_call?, return_type: method.return_type })
+}
+
+pub(super) fn component_is_final(class: &str) -> bool {
+    let name = class.to_ascii_lowercase();
+    CURRENT_COMPONENT.with(|current| {
+        if let Some((_, symbols)) = current.borrow().as_ref().filter(|(key, _)| key == &name) {
+            return symbols.is_final;
+        }
+        COMPONENTS.with(|index| index.borrow().get(&name).is_some_and(|symbols| symbols.is_final))
+    })
+}
+
+pub(super) fn method_can_use_native_signature(name: &str, is_final: bool) -> bool {
+    let closed = CURRENT_COMPONENT.with(|current| current.borrow().as_ref()
+        .is_some_and(|(_, symbols)| !symbols.implements_interfaces && (is_final || symbols.is_final)));
+    closed && !component_has_unlinked_ancestor() && parent_component_method(name).is_none()
+}
+
+pub fn parent_component_method(method: &str) -> Option<String> {
+    current_component_parent().and_then(|class| component_method(&class, method))
+}
+
+fn current_component_parent() -> Option<String> {
+    CURRENT_COMPONENT.with(|current| {
+        current.borrow().as_ref().and_then(|(_, symbols)| symbols.parent.clone())
+    })
+}
+
+pub(super) fn overrides_inherited_nonprivate_method(method: &str) -> bool {
+    current_component_parent().is_some_and(|class| {
+        component_symbol(&class, method, |symbols, key| {
+            symbols.methods.get(key).filter(|symbol| symbol.access != AccessModifier::Private).map(|_| ())
+        }).is_some()
+    })
+}
+
+pub(super) fn component_has_unlinked_ancestor() -> bool {
+    let parent = CURRENT_COMPONENT.with(|current| {
+        current.borrow().as_ref().and_then(|(_, symbols)| symbols.parent.clone())
+    });
+    COMPONENTS.with(|index| {
+        let index = index.borrow();
+        let mut visited = BTreeSet::new();
+        let mut parent = parent.as_deref();
+        while let Some(class) = parent {
+            let key = class.to_ascii_lowercase();
+            if !visited.insert(key.clone()) {
+                return true;
+            }
+            let Some(symbols) = indexed_component(&index, &key) else { return true };
+            parent = symbols.parent.as_deref();
+        }
+        false
+    })
+}
+
+pub fn current_component_property(name: &str) -> String {
+    declared_component_property(name).unwrap_or_else(|| php_ident(name))
+}
+
+pub fn declared_component_property(name: &str) -> Option<String> {
+    current_component_class().and_then(|class| component_property(&class, name))
+}
+
+pub fn component_property(class: &str, name: &str) -> Option<String> {
+    component_symbol(class, name, |symbols, key| symbols.properties.get(key).cloned())
+}
+
+pub fn without_current_component<R>(f: impl FnOnce() -> R) -> R {
+    CURRENT_COMPONENT.with(|current| {
+        let previous = current.take();
+        let output = f();
+        current.replace(previous);
+        output
+    })
+}
+
+pub fn is_indexed_component(class: &str) -> bool {
+    COMPONENTS.with(|index| index.borrow().contains_key(&class.to_ascii_lowercase()))
+}
+
+pub fn can_construct_without_init(class: &str) -> bool {
+    COMPONENTS.with(|index| index.borrow().get(&class.to_ascii_lowercase())
+        .is_some_and(|symbols| symbols.parent.is_none() && !symbols.methods.contains_key("init")))
+}
+
+pub fn clear_component_methods() {
+    COMPONENTS.with(|index| index.borrow_mut().clear());
+    OUTPUT_PACKAGE.with(|prefix| prefix.borrow_mut().clear());
 }
 
 /// Type token for `extends` / `implements` / hints inside a CFC.
 /// Bare CF names stay unqualified so PHP resolves them in the current namespace
 /// (`extends controller`), matching same-folder CF. Dotted paths stay absolute.
 pub fn app_type_in_file(cf_path: &str, current_file: &str) -> String {
-    let parts: Vec<&str> = cf_path
+    let parts: Vec<String> = cf_path
         .split(['.', '/', '\\'])
+        .filter(|p| !p.is_empty())
+        .map(|p| php_ident(p))
         .filter(|p| !p.is_empty())
         .collect();
     if parts.is_empty() {
         return "\\App\\Application".to_string();
     }
     if parts.len() == 1 {
-        return parts[0].to_string();
+        return app_type_fqcn(cf_path, current_file).rsplit('\\').next().unwrap_or(&parts[0]).to_owned();
     }
     app_type_fqcn(cf_path, current_file)
 }
@@ -502,6 +883,10 @@ pub fn lookup_include(cf_path: &str) -> Option<String> {
     })
 }
 
+pub(super) fn lookup_app_include(cf_path: &str) -> Option<String> {
+    lookup_app_path(cf_path).map(|output| app_relative_output(&output))
+}
+
 pub fn normalize_include_key(path: &str) -> String {
     path.replace('\\', "/")
         .trim_start_matches('/')
@@ -531,13 +916,17 @@ pub fn clear_fold_nums() {
     FOLD_NUMS.with(|m| m.borrow_mut().clear());
 }
 
+/// Register declared formals (declaration order preserved for ArgumentCollection expand).
 pub fn set_formals(names: impl IntoIterator<Item = String>) {
+    let list: Vec<String> = names.into_iter().collect();
+    FORMALS_ORDER.with(|o| {
+        *o.borrow_mut() = list.clone();
+    });
     FORMALS.with(|f| {
         let mut g = f.borrow_mut();
         g.clear();
-        for n in names {
-            let key = n.to_lowercase();
-            g.insert(key, n);
+        for n in &list {
+            g.insert(n.to_lowercase(), n.clone());
         }
     });
     clear_locals();
@@ -545,16 +934,53 @@ pub fn set_formals(names: impl IntoIterator<Item = String>) {
 
 pub fn clear_formals() {
     FORMALS.with(|f| f.borrow_mut().clear());
+    FORMALS_ORDER.with(|o| o.borrow_mut().clear());
     clear_locals();
 }
 
-pub fn is_formal(name: &str) -> bool {
-    FORMALS.with(|f| f.borrow().contains_key(&name.to_lowercase()))
+pub fn with_formals<R>(names: Vec<String>, f: impl FnOnce() -> R) -> R {
+    let old_formals = FORMALS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    let old_order = FORMALS_ORDER.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    let old_locals = LOCALS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    set_formals(names);
+    let result = f();
+    FORMALS.with(|v| *v.borrow_mut() = old_formals);
+    FORMALS_ORDER.with(|v| *v.borrow_mut() = old_order);
+    LOCALS.with(|v| *v.borrow_mut() = old_locals);
+    result
 }
 
-/// Canonical PHP formal spelling (`configBean`), if this name is a declared param.
+pub fn is_formal(name: &str) -> bool {
+    // Match via php_ident so CF `$` finds the `__dollar` formal.
+    let id = php_ident(name);
+    FORMALS.with(|f| f.borrow().contains_key(&id.to_lowercase()))
+}
+
+/// Canonical PHP formal spelling (`configBean` / `__dollar`), if this name is a declared param.
+/// Accepts CF source names (`$`, `SiteID`) as well as already-canonical PHP idents.
 pub fn formal_spelling(name: &str) -> Option<String> {
-    FORMALS.with(|f| f.borrow().get(&name.to_lowercase()).cloned())
+    let id = php_ident(name);
+    FORMALS.with(|f| f.borrow().get(&id.to_lowercase()).cloned())
+}
+
+/// Declared formals in order — for expanding `argumentCollection=Arguments`.
+pub fn formals_ordered() -> Vec<String> {
+    FORMALS_ORDER.with(|o| o.borrow().clone())
+}
+
+pub(super) fn arguments_scope_php() -> String {
+    if !is_formal("arguments") {
+        return "$arguments".into();
+    }
+    let mut alias = "__cf_arguments".to_string();
+    while is_formal(&alias) {
+        alias.push('_');
+    }
+    format!("${alias}")
+}
+
+pub fn formal_at(index: usize) -> Option<String> {
+    FORMALS_ORDER.with(|order| order.borrow().get(index).cloned())
 }
 
 pub fn note_local(name: &str) {
@@ -569,9 +995,11 @@ pub fn clear_locals() {
 }
 
 pub fn is_local(name: &str) -> bool {
-    LOCALS.with(|l| l.borrow().contains_key(&name.to_lowercase()))
+    let id = php_ident(name);
+    LOCALS.with(|l| l.borrow().contains_key(&id))
 }
 
 pub fn local_spelling(name: &str) -> Option<String> {
-    LOCALS.with(|l| l.borrow().get(&name.to_lowercase()).cloned())
+    let id = php_ident(name);
+    LOCALS.with(|l| l.borrow().get(&id).cloned())
 }

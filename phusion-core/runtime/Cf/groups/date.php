@@ -416,6 +416,7 @@ function format_cf_mask($date, $mask, string $mode = 'date'): string
         ];
     } elseif ($mode === 'datetime') {
         $tokens = [
+            'XXX' => 'p',
             'yyyy' => 'Y', 'yy' => 'y',
             'mmmm' => 'F', 'mmm' => 'M', 'mm' => 'm', 'm' => 'n',
             'dddd' => 'l', 'ddd' => 'D', 'dd' => 'd', 'd' => 'j',
@@ -820,6 +821,12 @@ function create_object($type, $name = null, ...$ctor)
     if ($type !== 'component') {
         throw new Exception('Object', 'createObject type not supported: ' . $type);
     }
+    return create_component($name, $ctor);
+}
+
+/** Resolve a CF component path and pass its arguments to the PHP constructor. */
+function create_component(string $name, array $args = []): object
+{
     if (!load_component($name)) {
         throw new Exception('Object', 'Cannot find component ' . $name);
     }
@@ -827,17 +834,193 @@ function create_object($type, $name = null, ...$ctor)
     if (!\class_exists($class, false)) {
         throw new Exception('Object', 'Component class not defined: ' . $name);
     }
-    return $ctor ? new $class(...$ctor) : new $class();
+    return new $class(...$args);
 }
 
-/** Minimal Java interop for boot-critical classes (System.getenv / getProperty). */
+/** CF's new operator calls init even when no arguments were supplied. */
+function initialize_component(object $component): mixed
+{
+    if (\method_exists($component, 'init') && \is_callable([$component, 'init'])) {
+        return $component->init() ?? $component;
+    }
+    return $component;
+}
+
+/** Minimal Java interop for boot-critical classes (System / Locale / date format). */
 function java_proxy(string $className)
 {
     $cn = \ltrim($className, '\\');
+    if (\strcasecmp($cn, 'BCrypt') === 0 || \strcasecmp($cn, 'org.mindrot.jbcrypt.BCrypt') === 0) {
+        return new JavaBCrypt();
+    }
     if (\strcasecmp($cn, 'java.lang.System') === 0) {
         return new JavaSystem();
     }
+    if (\strcasecmp($cn, 'java.io.File') === 0) {
+        return new JavaFile();
+    }
+    if (\strcasecmp($cn, 'java.util.Locale') === 0) {
+        return new JavaLocale();
+    }
+    if (\strcasecmp($cn, 'java.text.DateFormat') === 0) {
+        return new JavaDateFormat();
+    }
+    if (\strcasecmp($cn, 'java.text.SimpleDateFormat') === 0) {
+        return new JavaSimpleDateFormat();
+    }
+    if (\strcasecmp($cn, 'java.text.DateFormatSymbols') === 0) {
+        return new JavaDateFormatSymbols();
+    }
+    if (\strcasecmp($cn, 'java.util.GregorianCalendar') === 0
+        || \strcasecmp($cn, 'java.util.Calendar') === 0) {
+        return new JavaGregorianCalendar();
+    }
+    if (\strcasecmp($cn, 'java.util.HashMap') === 0
+        || \strcasecmp($cn, 'java.util.concurrent.ConcurrentHashMap') === 0) {
+        return new JavaHashMap();
+    }
+    if (\strcasecmp($cn, 'java.util.Collections') === 0) {
+        return new JavaCollections();
+    }
+    if (\strcasecmp($cn, 'java.lang.ref.SoftReference') === 0) {
+        return new JavaSoftReference();
+    }
+    if (\strcasecmp($cn, 'java.text.MessageFormat') === 0) {
+        return new JavaProxy($cn, 'java');
+    }
     return new JavaProxy($cn, 'java');
+}
+
+final class JavaFile
+{
+    private string $path = '';
+
+    public function init(string $path): self
+    {
+        $this->path = $path;
+        return $this;
+    }
+
+    public function getCanonicalPath(): string
+    {
+        $canonical = \realpath($this->path);
+        if ($canonical !== false) {
+            return $canonical;
+        }
+        $name = \basename($this->path);
+        $parent = \realpath(\dirname($this->path));
+        if ($parent === false || !\is_dir($parent) || \is_link($this->path)
+            || \in_array($name, ['', '.', '..'], true)) {
+            throw new \RuntimeException('Unable to resolve file path');
+        }
+        return \rtrim($parent, '/\\') . DIRECTORY_SEPARATOR . $name;
+    }
+}
+
+/** jBCrypt methods backed by PHP's native bcrypt implementation. */
+final class JavaBCrypt
+{
+    public function gensalt(int $logRounds = 10): string
+    {
+        return \substr(\password_hash('', PASSWORD_BCRYPT, ['cost' => $logRounds]), 0, 29);
+    }
+
+    public function hashpw(string $password, string $salt): string
+    {
+        $hash = \crypt($password, $salt);
+        if (\strlen($hash) !== 60 || !\str_starts_with($hash, '$2')) {
+            throw new \InvalidArgumentException('Invalid bcrypt salt');
+        }
+        return $hash;
+    }
+
+    public function checkpw(string $password, string $hash): bool
+    {
+        return \str_starts_with($hash, '$2') && \password_verify($password, $hash);
+    }
+}
+
+/** java.util.HashMap — enough for Masa cache factories (put/get/size/containsKey). */
+class JavaHashMap extends \ArrayObject
+{
+    public function init(...$rest)
+    {
+        return $this;
+    }
+
+    public function put($key, $value)
+    {
+        $this->offsetSet((string) $key, $value);
+        return $value;
+    }
+
+    public function get($key)
+    {
+        $k = (string) $key;
+        return $this->offsetExists($k) ? $this->offsetGet($k) : null;
+    }
+
+    public function size()
+    {
+        return $this->count();
+    }
+
+    public function containskey($key)
+    {
+        return $this->offsetExists((string) $key);
+    }
+
+    public function remove($key)
+    {
+        $k = (string) $key;
+        $prev = $this->offsetExists($k) ? $this->offsetGet($k) : null;
+        $this->offsetUnset($k);
+        return $prev;
+    }
+
+    public function clear()
+    {
+        $this->exchangeArray([]);
+    }
+}
+
+/** java.util.Collections — synchronizedMap/reverse stubs used by Masa. */
+class JavaCollections
+{
+    public function synchronizedmap($map)
+    {
+        return $map;
+    }
+
+    public function reverse($list)
+    {
+        if ($list instanceof \ArrayObject) {
+            $a = \array_values($list->getArrayCopy());
+            $list->exchangeArray(\array_reverse($a));
+            return $list;
+        }
+        if (\is_array($list)) {
+            return \array_reverse(\array_values($list));
+        }
+        return $list;
+    }
+}
+
+/** java.lang.ref.SoftReference — hard ref in PHP (GC is enough). */
+class JavaSoftReference
+{
+    private $referent = null;
+
+    public function init($obj = null, ...$rest)
+    {
+        $this->referent = $obj;
+        return $this;
+    }
+
+    public function get()
+    {
+        return $this->referent;
+    }
 }
 
 class JavaSystem
@@ -903,6 +1086,334 @@ class JavaProxy
     }
 }
 
+/** java.util.Locale — enough for Masa resourceBundle utils. */
+class JavaLocale
+{
+    private string $lang;
+    private string $country;
+
+    public function __construct(string $lang = 'en', string $country = 'US')
+    {
+        $this->lang = $lang !== '' ? $lang : 'en';
+        $this->country = $country;
+    }
+
+    public function init($lang = 'en', $country = '', ...$rest)
+    {
+        return new self((string) $lang, (string) $country);
+    }
+
+    /** Instance + static: CF/Java method names are case-insensitive in PHP. */
+    public function getAvailableLocales(): array
+    {
+        return self::availableLocales();
+    }
+
+    public static function availableLocales(): array
+    {
+        $out = [];
+        if (\class_exists(\ResourceBundle::class, false)) {
+            foreach (\ResourceBundle::getLocales('') as $tag) {
+                $norm = \str_replace('-', '_', (string) $tag);
+                if (\str_contains($norm, '_')) {
+                    $out[] = new self(...\array_pad(\explode('_', $norm, 2), 2, ''));
+                }
+            }
+        }
+        if ($out === []) {
+            foreach (['en_US', 'en_GB', 'fr_FR', 'de_DE', 'es_ES', 'it_IT', 'pt_BR', 'nl_NL', 'ja_JP', 'zh_CN'] as $tag) {
+                [$l, $c] = \explode('_', $tag, 2);
+                $out[] = new self($l, $c);
+            }
+        }
+        return $out;
+    }
+
+    public function toString(): string
+    {
+        return $this->country !== '' ? ($this->lang . '_' . $this->country) : $this->lang;
+    }
+
+    public function getDisplayName($inLocale = null): string
+    {
+        $tag = $this->toString();
+        if (\class_exists(\Locale::class, false)) {
+            $disp = \Locale::getDisplayName($tag, $inLocale instanceof self ? $inLocale->toString() : $tag);
+            if (\is_string($disp) && $disp !== '') {
+                return $disp;
+            }
+        }
+        return $tag;
+    }
+
+    public function getLanguage(): string
+    {
+        return $this->lang;
+    }
+
+    public function getCountry(): string
+    {
+        return $this->country;
+    }
+
+    public function __call($name, $args)
+    {
+        $n = \strtolower((string) $name);
+        if ($n === 'tostring') {
+            return $this->toString();
+        }
+        if ($n === 'getdisplayname') {
+            return $this->getDisplayName($args[0] ?? null);
+        }
+        if ($n === 'getavailablelocales') {
+            return self::availableLocales();
+        }
+        if ($n === 'getlanguage') {
+            return $this->lang;
+        }
+        if ($n === 'getcountry') {
+            return $this->country;
+        }
+        if ($n === 'init') {
+            return $this->init(...$args);
+        }
+        return null;
+    }
+}
+
+/** java.text.DateFormat — style constants + factory methods used by utils. */
+class JavaDateFormat
+{
+    public $FULL = 0;
+    public $LONG = 1;
+    public $MEDIUM = 2;
+    public $SHORT = 3;
+
+    public function __get($name)
+    {
+        $u = \strtoupper((string) $name);
+        return match ($u) {
+            'FULL' => 0,
+            'LONG' => 1,
+            'MEDIUM' => 2,
+            'SHORT' => 3,
+            default => null,
+        };
+    }
+
+    public function getDateInstance($style = 2, $locale = null)
+    {
+        return new JavaDateFormatInstance('date', (int) $style, $locale);
+    }
+
+    public function getTimeInstance($style = 2, $locale = null)
+    {
+        return new JavaDateFormatInstance('time', (int) $style, $locale);
+    }
+
+    public function getDateTimeInstance($dateStyle = 2, $timeStyle = 2, $locale = null)
+    {
+        return new JavaDateFormatInstance('datetime', (int) $dateStyle, $locale, (int) $timeStyle);
+    }
+
+    public function __call($name, $args)
+    {
+        $n = \strtolower((string) $name);
+        if ($n === 'getdateinstance') {
+            return $this->getDateInstance($args[0] ?? 2, $args[1] ?? null);
+        }
+        if ($n === 'gettimeinstance') {
+            return $this->getTimeInstance($args[0] ?? 2, $args[1] ?? null);
+        }
+        if ($n === 'getdatetimeinstance') {
+            return $this->getDateTimeInstance($args[0] ?? 2, $args[1] ?? 2, $args[2] ?? null);
+        }
+        return null;
+    }
+}
+
+class JavaDateFormatInstance
+{
+    public function __construct(
+        private string $kind,
+        private int $style,
+        private $locale = null,
+        private int $timeStyle = 3
+    ) {}
+
+    public function format($date): string
+    {
+        $ts = $date instanceof \DateTimeInterface ? $date->getTimestamp() : (\is_numeric($date) ? (int) $date : \strtotime((string) $date));
+        if ($ts === false) {
+            $ts = \time();
+        }
+        if ($this->kind === 'time') {
+            return \date('g:i A', $ts);
+        }
+        if ($this->kind === 'datetime') {
+            return \date('n/j/y g:i A', $ts);
+        }
+        return match ($this->style) {
+            0, 1 => \date('F j, Y', $ts),
+            2 => \date('M j, Y', $ts),
+            default => \date('n/j/y', $ts),
+        };
+    }
+}
+
+/** java.text.SimpleDateFormat */
+class JavaSimpleDateFormat
+{
+    private string $pattern = 'yyyy-MM-dd';
+
+    public function init($pattern = null, $locale = null)
+    {
+        if ($pattern !== null) {
+            $this->pattern = (string) $pattern;
+        }
+        return $this;
+    }
+
+    public function format($date): string
+    {
+        $ts = $date instanceof \DateTimeInterface ? $date->getTimestamp() : (\is_numeric($date) ? (int) $date : \strtotime((string) $date));
+        if ($ts === false) {
+            $ts = \time();
+        }
+        $p = $this->pattern;
+        $map = [
+            'yyyy' => 'Y', 'yy' => 'y', 'MMMM' => 'F', 'MMM' => 'M', 'MM' => 'm', 'M' => 'n',
+            'dd' => 'd', 'd' => 'j', 'HH' => 'H', 'hh' => 'h', 'mm' => 'i', 'ss' => 's', 'a' => 'A',
+        ];
+        $php = '';
+        $i = 0;
+        $len = \strlen($p);
+        while ($i < $len) {
+            $matched = false;
+            foreach ($map as $j => $phpTok) {
+                $n = \strlen($j);
+                if (\substr($p, $i, $n) === $j) {
+                    $php .= $phpTok;
+                    $i += $n;
+                    $matched = true;
+                    break;
+                }
+            }
+            if (!$matched) {
+                $ch = $p[$i];
+                $php .= \ctype_alpha($ch) ? '\\' . $ch : $ch;
+                $i++;
+            }
+        }
+        return \date($php, $ts);
+    }
+
+    public function __call($name, $args)
+    {
+        return $this;
+    }
+}
+
+/** java.text.DateFormatSymbols */
+class JavaDateFormatSymbols
+{
+    public function init($locale = null)
+    {
+        return $this;
+    }
+
+    public function getShortWeekdays(): array
+    {
+        // Java: index 0 empty, 1=Sun … 7=Sat
+        return ['', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    }
+
+    public function getWeekdays(): array
+    {
+        return ['', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    }
+
+    public function getMonths(): array
+    {
+        return ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December', ''];
+    }
+
+    public function __call($name, $args)
+    {
+        $n = \strtolower((string) $name);
+        if ($n === 'getshortweekdays') {
+            return $this->getShortWeekdays();
+        }
+        if ($n === 'getweekdays') {
+            return $this->getWeekdays();
+        }
+        if ($n === 'getmonths') {
+            return $this->getMonths();
+        }
+        if ($n === 'init') {
+            return $this->init($args[0] ?? null);
+        }
+        return [];
+    }
+}
+
+/** java.util.GregorianCalendar */
+class JavaGregorianCalendar
+{
+    private int $ts;
+
+    public function __construct()
+    {
+        $this->ts = \time();
+    }
+
+    public function init($locale = null)
+    {
+        return $this;
+    }
+
+    public function setTime($date): void
+    {
+        if ($date instanceof \DateTimeInterface) {
+            $this->ts = $date->getTimestamp();
+        } elseif (\is_numeric($date)) {
+            $this->ts = (int) $date;
+        } else {
+            $t = \strtotime((string) $date);
+            $this->ts = $t === false ? \time() : $t;
+        }
+    }
+
+    public function getTime()
+    {
+        return $this->ts;
+    }
+
+    public function getFirstDayOfWeek(): int
+    {
+        return 1; // Sunday
+    }
+
+    public function __call($name, $args)
+    {
+        $n = \strtolower((string) $name);
+        if ($n === 'settime') {
+            $this->setTime($args[0] ?? null);
+            return null;
+        }
+        if ($n === 'gettime') {
+            return $this->getTime();
+        }
+        if ($n === 'getfirstdayofweek') {
+            return $this->getFirstDayOfWeek();
+        }
+        if ($n === 'init') {
+            return $this->init($args[0] ?? null);
+        }
+        return null;
+    }
+}
+
 function month_as_string($month, $locale = null): string
 {
     $m = (int) $month;
@@ -946,4 +1457,47 @@ function get_http_time_string($date = null): string
     $d = clone $d;
     $d->setTimezone(new \DateTimeZone('UTC'));
     return $d->format('D, d M Y H:i:s') . ' GMT';
+}
+
+/**
+ * CF coerces dates in arithmetic to a numeric (we use unix seconds so that
+ * createTimeSpan → seconds emission composes: now() + createTimeSpan(...)).
+ */
+function to_cf_number($v): float
+{
+    if ($v instanceof QueryColumn) {
+        $v = $v->currentValue();
+    }
+    if ($v instanceof \DateTimeInterface) {
+        return (float) $v->getTimestamp() + ((int) $v->format('u')) / 1000000.0;
+    }
+    if ($v === null || $v === false || $v === '') {
+        return 0.0;
+    }
+    if (\is_bool($v)) {
+        return $v ? 1.0 : 0.0;
+    }
+    if (\is_int($v) || \is_float($v)) {
+        return (float) $v;
+    }
+    if (\is_numeric($v)) {
+        return (float) $v;
+    }
+    try {
+        return to_cf_number(dt($v));
+    } catch (\Throwable $e) {
+        return 0.0;
+    }
+}
+
+/** CF `+` with date/timespan support (DateTime is not a PHP numeric). */
+function cf_add($a, $b)
+{
+    return to_cf_number($a) + to_cf_number($b);
+}
+
+/** CF `-` with date/timespan support. */
+function cf_sub($a, $b)
+{
+    return to_cf_number($a) - to_cf_number($b);
 }

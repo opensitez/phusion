@@ -142,6 +142,8 @@ pub enum Expression {
         object: Box<Expression>,
         method: String,
         args: Vec<Argument>,
+        #[serde(default)]
+        null_safe: bool,
         loc: SourceLocation,
     },
     /// Call a computed callable: `a[1]()`, `make()()`, `(f)(x)`.
@@ -153,6 +155,8 @@ pub enum Expression {
     FieldAccess {
         object: Box<Expression>,
         field: String,
+        #[serde(default)]
+        null_safe: bool,
         loc: SourceLocation,
     },
     Subscript {
@@ -180,6 +184,8 @@ pub enum Expression {
     },
     New {
         class_name: String,
+        #[serde(default)]
+        dynamic_name: Option<Box<Expression>>,
         args: Vec<Argument>,
         loc: SourceLocation,
     },
@@ -241,6 +247,13 @@ impl Expression {
 // ─── Loop Kinds ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum QueryLoopSource {
+    Named(String),
+    Value(Expression),
+    InterpolatedName(Expression),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum LoopKind {
     Index {
         var: String,
@@ -266,7 +279,7 @@ pub enum LoopKind {
         collection: Expression,
     },
     Query {
-        query_name: String,
+        source: QueryLoopSource,
         start_row: Option<Expression>,
         end_row: Option<Expression>,
     },
@@ -285,6 +298,8 @@ pub enum LoopKind {
         cond: Expression,
         /// New value of `var` after each iteration (e.g. `i * 2`).
         step_value: Expression,
+        #[serde(default)]
+        direct_step: bool,
     },
 }
 
@@ -354,6 +369,7 @@ pub enum FileAction {
     Move,
     Copy,
     Upload,
+    UploadAll,
     Rename,
 }
 
@@ -408,6 +424,9 @@ pub struct ElseIf {
 pub struct SwitchCase {
     /// One or more case match values (`case 1: case 2: …` → multiple values, one body).
     pub values: Vec<Expression>,
+    /// Tag cases match a list of strings. Script cases compare expression values.
+    #[serde(default)]
+    pub delimiters: Option<Expression>,
     pub body: Vec<Statement>,
 }
 
@@ -433,7 +452,13 @@ pub struct QueryParamNode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum QueryBodyNode {
     SqlLiteral(String),
+    SqlExpression(Expression),
+    Control(Statement),
     QueryParam(QueryParamNode),
+    Conditional {
+        branches: Vec<(Expression, Vec<QueryBodyNode>)>,
+        otherwise: Vec<QueryBodyNode>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -483,6 +508,9 @@ pub enum Statement {
         /// `<cfoutput query="q">` — iterate query rows while emitting.
         #[serde(default)]
         query: Option<String>,
+        /// A query object or name evaluated from an interpolated attribute.
+        #[serde(default)]
+        query_expr: Option<Expression>,
         /// Adjacent-group column name (`group="region"`).
         #[serde(default)]
         group: Option<String>,
@@ -632,9 +660,15 @@ pub enum Statement {
         extended_info: Option<Expression>,
         loc: SourceLocation,
     },
+    AppendQuerySql {
+        fragment: Box<QueryBodyNode>,
+        loc: SourceLocation,
+    },
     Query {
         name: Option<String>,
         datasource: Option<Expression>,
+        #[serde(default)]
+        attribute_collection: Option<Expression>,
         result: Option<String>,
         /// `dbtype="query"` → Query of Queries; `hql` left unsupported at codegen.
         dbtype: Option<String>,
@@ -659,8 +693,9 @@ pub enum Statement {
         loc: SourceLocation,
     },
     DbInfo {
-        name: String,
-        info_type: String,
+        name: Option<Expression>,
+        info_type: Option<Expression>,
+        attribute_collection: Option<Expression>,
         datasource: Option<Expression>,
         table: Option<Expression>,
         pattern: Option<Expression>,
@@ -689,7 +724,8 @@ pub enum Statement {
     },
     Invoke {
         component: Option<Expression>,
-        method: String,
+        /// Method name: literal (`"foo"`) or dynamic (`#arguments.method#` → Variable).
+        method: Expression,
         arg_collection: Option<Expression>,
         named_args: Vec<(String, Expression)>,
         return_var: Option<String>,
@@ -769,9 +805,11 @@ pub enum Statement {
         variable: Option<String>,
         /// `result="…"` on upload — CF result struct name
         result: Option<String>,
-        filefield: Option<String>,
-        nameconflict: Option<String>,
+        filefield: Option<Expression>,
+        nameconflict: Option<Expression>,
         accept: Option<Expression>,
+        strict: Option<Expression>,
+        allowed_extensions: Option<Expression>,
         loc: SourceLocation,
     },
     Directory {
@@ -800,6 +838,8 @@ pub enum Statement {
     },
     Header {
         name: Option<String>,
+        #[serde(default)]
+        name_expr: Option<Expression>,
         value: Option<Expression>,
         status_code: Option<Expression>,
         status_text: Option<Expression>,
@@ -844,6 +884,10 @@ pub enum Statement {
         loc: SourceLocation,
     },
     Expr {
+        expr: Expression,
+        loc: SourceLocation,
+    },
+    Emit {
         expr: Expression,
         loc: SourceLocation,
     },
@@ -1075,7 +1119,7 @@ impl Statement {
             Statement::Property { loc, .. } => loc,
             Statement::Try { loc, .. } => loc,
             Statement::Throw { loc, .. } => loc,
-            Statement::Query { loc, .. } => loc,
+            Statement::Query { loc, .. } | Statement::AppendQuerySql { loc, .. } => loc,
             Statement::StoredProc { loc, .. } => loc,
             Statement::DbInfo { loc, .. } => loc,
             Statement::Insert { loc, .. } => loc,
@@ -1101,7 +1145,7 @@ impl Statement {
             Statement::Log { loc, .. } => loc,
             Statement::Dump { loc, .. } => loc,
             Statement::Flush { loc, .. } => loc,
-            Statement::Expr { loc, .. } => loc,
+            Statement::Expr { loc, .. } | Statement::Emit { loc, .. } => loc,
             Statement::SaveContent { loc, .. } => loc,
             Statement::Silent { loc, .. } => loc,
             Statement::Rethrow { loc } => loc,

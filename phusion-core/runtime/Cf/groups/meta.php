@@ -20,6 +20,7 @@ final class MetaAttr
         public readonly ?bool $async = null,
         /** Extra CF param/component attrs Reflection cannot express (restargsource, …). */
         public readonly ?array $attrs = null,
+        public readonly bool $declaredProperties = false,
     ) {}
 }
 
@@ -206,6 +207,7 @@ function component_metadata(\ReflectionClass $rc): Struct
         }
     }
 
+    $classAttr = meta_attr_of($rc);
     $properties = [];
     if ($legacy !== null && isset($legacy['properties'])) {
         foreach ($legacy['properties'] as $p) {
@@ -214,7 +216,7 @@ function component_metadata(\ReflectionClass $rc): Struct
     } else {
         // Constructor promoted / typed deps → inject-like property entries for WireBox.
         $ctor = $rc->getConstructor();
-        if ($ctor) {
+        if ($ctor && !$classAttr->declaredProperties) {
             foreach ($ctor->getParameters() as $p) {
                 if ($p->getName() === 'args' || $p->isVariadic()) {
                     continue;
@@ -232,6 +234,9 @@ function component_metadata(\ReflectionClass $rc): Struct
         }
         foreach ($rc->getProperties() as $p) {
             if ($p->isStatic() || $p->getDeclaringClass()->getName() !== $rc->getName() || $p->getName() === 'variables') {
+                continue;
+            }
+            if ($classAttr->declaredProperties && !$p->getAttributes(MetaAttr::class)) {
                 continue;
             }
             // Skip if already covered by ctor param of same name.
@@ -265,13 +270,16 @@ function component_metadata(\ReflectionClass $rc): Struct
             if ($pa->hint !== null) {
                 $entry['hint'] = $pa->hint;
             }
+            if ($pa->required !== null) {
+                $entry['required'] = $pa->required;
+            }
             if ($p->hasDefaultValue()) {
                 $dv = $p->getDefaultValue();
-                if (\is_bool($dv) || \is_int($dv) || \is_float($dv) || \is_string($dv) || $dv === null) {
+                if (\is_scalar($dv) || ($dv === null && !$classAttr->declaredProperties)) {
                     $entry['default'] = $dv === null ? '' : (string) $dv;
                 }
             }
-            $properties[] = new Struct($entry);
+            $properties[] = new Struct($entry + ($pa->attrs ?? []));
         }
     }
 
@@ -281,7 +289,6 @@ function component_metadata(\ReflectionClass $rc): Struct
     }
 
     $path = $rc->getFileName() ?: '';
-    $classAttr = meta_attr_of($rc);
     $md = new Struct([
         'name' => $name,
         'fullname' => $name,
@@ -296,6 +303,11 @@ function component_metadata(\ReflectionClass $rc): Struct
     }
     if ($classAttr->hint !== null) {
         $md['hint'] = $classAttr->hint;
+    }
+    foreach ($classAttr->attrs ?? [] as $key => $value) {
+        if (!isset($md[$key])) {
+            $md[$key] = $value;
+        }
     }
 
     if ($legacy !== null) {

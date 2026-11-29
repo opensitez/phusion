@@ -51,23 +51,38 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             v.visit_expression(target);
             v.visit_expression(value);
         }
-        Statement::Param { default, .. } => {
-            if let Some(d) = default {
-                v.visit_expression(d);
+        Statement::Param { name_expr, default, min, max, .. } => {
+            for expr in [name_expr, default, min, max].into_iter().flatten() {
+                v.visit_expression(expr);
             }
         }
         Statement::Output {
             body,
+            query_expr,
             start_row,
             max_rows,
             ..
         } => {
+            if let Some(expr) = query_expr {
+                v.visit_expression(expr);
+            }
             if let Some(e) = start_row {
                 v.visit_expression(e);
             }
             if let Some(e) = max_rows {
                 v.visit_expression(e);
             }
+            for node in body {
+                v.visit_template_node(node);
+            }
+        }
+        Statement::SaveContent { variable, body, .. } => {
+            v.visit_expression(variable);
+            for node in body {
+                v.visit_template_node(node);
+            }
+        }
+        Statement::Silent { body, .. } => {
             for node in body {
                 v.visit_template_node(node);
             }
@@ -103,6 +118,9 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
         } => {
             v.visit_expression(discriminant);
             for c in cases {
+                if let Some(delimiters) = &c.delimiters {
+                    v.visit_expression(delimiters);
+                }
                 for val in &c.values {
                     v.visit_expression(val);
                 }
@@ -134,10 +152,13 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 LoopKind::Array { array, .. } => v.visit_expression(array),
                 LoopKind::Collection { collection, .. } => v.visit_expression(collection),
                 LoopKind::Query {
+                    source,
                     start_row,
                     end_row,
-                    ..
                 } => {
+                    if let QueryLoopSource::Value(expr) | QueryLoopSource::InterpolatedName(expr) = source {
+                        v.visit_expression(expr);
+                    }
                     if let Some(e) = start_row {
                         v.visit_expression(e);
                     }
@@ -251,9 +272,11 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_expression(e);
             }
         }
+        Statement::AppendQuerySql { fragment, .. } => walk_query_body(v, std::slice::from_ref(fragment.as_ref())),
         Statement::Query {
             body,
             datasource,
+            attribute_collection,
             max_rows,
             timeout,
             username,
@@ -264,6 +287,9 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
         } => {
             if let Some(ds) = datasource {
                 v.visit_expression(ds);
+            }
+            if let Some(attrs) = attribute_collection {
+                v.visit_expression(attrs);
             }
             if let Some(e) = max_rows {
                 v.visit_expression(e);
@@ -283,17 +309,7 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             if let Some(e) = cached_after {
                 v.visit_expression(e);
             }
-            for node in body {
-                if let QueryBodyNode::QueryParam(p) = node {
-                    v.visit_expression(&p.value);
-                    if let Some(e) = &p.max_length {
-                        v.visit_expression(e);
-                    }
-                    if let Some(e) = &p.scale {
-                        v.visit_expression(e);
-                    }
-                }
-            }
+            walk_query_body(v, body);
         }
         Statement::StoredProc {
             procedure,
@@ -324,23 +340,17 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             }
         }
         Statement::DbInfo {
+            name,
+            info_type,
+            attribute_collection,
             datasource,
             table,
             pattern,
             dbname,
             ..
         } => {
-            if let Some(e) = datasource {
-                v.visit_expression(e);
-            }
-            if let Some(e) = table {
-                v.visit_expression(e);
-            }
-            if let Some(e) = pattern {
-                v.visit_expression(e);
-            }
-            if let Some(e) = dbname {
-                v.visit_expression(e);
+            for expr in [name, info_type, attribute_collection, datasource, table, pattern, dbname].into_iter().flatten() {
+                v.visit_expression(expr);
             }
         }
         Statement::Insert {
@@ -386,6 +396,7 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
         }
         Statement::Invoke {
             component,
+            method,
             arg_collection,
             named_args,
             ..
@@ -393,6 +404,7 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             if let Some(c) = component {
                 v.visit_expression(c);
             }
+            v.visit_expression(method);
             if let Some(a) = arg_collection {
                 v.visit_expression(a);
             }
@@ -409,6 +421,11 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             }
         }
         Statement::Location { url, .. } => v.visit_expression(url),
+        Statement::Header { name_expr, value, status_code, status_text, .. } => {
+            for expr in [name_expr, value, status_code, status_text].into_iter().flatten() {
+                v.visit_expression(expr);
+            }
+        }
         Statement::Lock { name, timeout, body, .. } => {
             if let Some(e) = name {
                 v.visit_expression(e);
@@ -431,18 +448,23 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_expression(&p.value);
             }
         }
-        Statement::File { file, output, source, destination, .. } => {
-            if let Some(e) = file { v.visit_expression(e); }
-            if let Some(e) = output { v.visit_expression(e); }
-            if let Some(e) = source { v.visit_expression(e); }
-            if let Some(e) = destination { v.visit_expression(e); }
+        Statement::File {
+            file, output, source, destination, filefield, nameconflict, accept,
+            strict, allowed_extensions, ..
+        } => {
+            for e in [
+                file, output, source, destination, filefield, nameconflict, accept,
+                strict, allowed_extensions,
+            ].into_iter().flatten() {
+                v.visit_expression(e);
+            }
         }
         Statement::Dump { var, label, .. } => {
             v.visit_expression(var);
             if let Some(e) = label { v.visit_expression(e); }
         }
         Statement::Log { text, .. } => v.visit_expression(text),
-        Statement::Expr { expr, .. } => v.visit_expression(expr),
+        Statement::Expr { expr, .. } | Statement::Emit { expr, .. } => v.visit_expression(expr),
         Statement::Sleep { time, .. } => v.visit_expression(time),
         Statement::Xml { variable, body, .. } => {
             v.visit_expression(variable);
@@ -669,6 +691,32 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
     }
 }
 
+fn walk_query_body<V: Visitor + ?Sized>(v: &mut V, body: &[QueryBodyNode]) {
+    for node in body {
+        match node {
+            QueryBodyNode::QueryParam(param) => {
+                v.visit_expression(&param.value);
+                if let Some(expr) = &param.max_length {
+                    v.visit_expression(expr);
+                }
+                if let Some(expr) = &param.scale {
+                    v.visit_expression(expr);
+                }
+            }
+            QueryBodyNode::Conditional { branches, otherwise } => {
+                for (condition, body) in branches {
+                    v.visit_expression(condition);
+                    walk_query_body(v, body);
+                }
+                walk_query_body(v, otherwise);
+            }
+            QueryBodyNode::SqlExpression(expr) => v.visit_expression(expr),
+            QueryBodyNode::Control(stmt) => v.visit_statement(stmt),
+            QueryBodyNode::SqlLiteral(_) => {}
+        }
+    }
+}
+
 pub fn walk_expression<V: Visitor + ?Sized>(v: &mut V, expr: &Expression) {
     match expr {
         Expression::BinaryOp { lhs, rhs, .. } => {
@@ -755,7 +803,10 @@ pub fn walk_expression<V: Visitor + ?Sized>(v: &mut V, expr: &Expression) {
                 v.visit_statement(f);
             }
         }
-        Expression::New { args, .. } => {
+        Expression::New { dynamic_name, args, .. } => {
+            if let Some(name) = dynamic_name {
+                v.visit_expression(name);
+            }
             for arg in args {
                 match arg {
                     Argument::Positional(e) => v.visit_expression(e),

@@ -78,6 +78,15 @@ if (!\class_exists(__NAMESPACE__.'\\Struct', false)) {
             return \count($this->data);
         }
 
+        public function __call(string $name, array $arguments): mixed
+        {
+            $callback = $this[$name];
+            if (\is_callable($callback)) {
+                return apply($callback, $arguments);
+            }
+            throw new ExpressionException('No matching Method [' . $name . '] found');
+        }
+
         public function getIterator(): \Traversable
         {
             return new \ArrayIterator($this->data);
@@ -95,6 +104,9 @@ if (!\class_exists(__NAMESPACE__.'\\Struct', false)) {
                 $i = (int) $offset;
                 return \array_key_exists($i, $this->data) ? $i : null;
             }
+            if (!\is_string($offset) && !\is_int($offset) && !\is_float($offset) && !\is_bool($offset)) {
+                return null;
+            }
             $key = (string) $offset;
             if ($this->caseSensitive) {
                 return \array_key_exists($key, $this->data) ? $key : null;
@@ -108,10 +120,16 @@ if (!\class_exists(__NAMESPACE__.'\\Struct', false)) {
             return $this->resolveKey($offset) !== null;
         }
 
-        public function offsetGet($offset): mixed
+        public function &offsetGet($offset): mixed
         {
             $k = $this->resolveKey($offset);
-            return $k === null ? null : $this->data[$k];
+            if ($k === null) {
+                // No auto-vivify on read (breaks isset/`??`). Nested writes need the
+                // intermediate key created first; return by ref when it exists.
+                $null = null;
+                return $null;
+            }
+            return $this->data[$k];
         }
 
         public function offsetSet($offset, $value): void
@@ -194,6 +212,9 @@ final class Access
     /** Read with a PHP 0-based list index (transpile-folded CF position). Throws on OOR. */
     public static function phpGet($collection, $phpIndex)
     {
+        if ($collection instanceof DimensionedArray) {
+            return $collection[$phpIndex];
+        }
         // Struct / map: folded numeric indexes address string keys ("42"), not list slots.
         if (!self::isList($collection)) {
             return self::get($collection, ((int) $phpIndex) + 1);
@@ -208,6 +229,9 @@ final class Access
 
     public static function get($collection, $cfKey)
     {
+        if ($collection instanceof DimensionedArray) {
+            return $collection[self::key($collection, $cfKey)];
+        }
         // Struct: ArrayAccess owns case policy — no scan.
         if ($collection instanceof Struct) {
             return $collection[$cfKey];
@@ -272,6 +296,9 @@ final class Access
     /** `q.col[row]` — query column cell, else property then list/struct get. */
     public static function columnAt($object, string $name, $row)
     {
+        if ($object instanceof \DOMNode && \function_exists(__NAMESPACE__ . '\\xml_get')) {
+            return xml_get($object, $name, $row);
+        }
         if (\function_exists(__NAMESPACE__.'\\is_query') && is_query($object)) {
             return query_get_cell($object, $name, $row);
         }
@@ -346,6 +373,23 @@ final class Access
         } catch (\Throwable $e) {
             // Reflection / attribute failures are non-fatal for soft checks.
         }
+    }
+
+    /** A CF private override shares PHP's virtual slot but is only visible inside the instance. */
+    public static function assertPrivateOverride(object $receiver, string $method): void
+    {
+        $frames = \debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS | \DEBUG_BACKTRACE_PROVIDE_OBJECT);
+        foreach (\array_slice($frames, 2) as $frame) {
+            $caller = $frame['class'] ?? $frame['function'];
+            if (\str_starts_with($caller, __NAMESPACE__ . '\\')) {
+                continue;
+            }
+            if (($frame['object'] ?? null) === $receiver) {
+                return;
+            }
+            break;
+        }
+        throw new ExpressionException('Private method ' . $method . ' is not accessible');
     }
 
     public static function property($object, string $name)
@@ -512,7 +556,18 @@ final class Access
  */
 final class Member
 {
+    /** Lucee evaluates the arguments even when the receiver is null. */
+    public static function callSafely($object, string $method, array $args)
+    {
+        return $object === null ? null : self::callWithArgs($object, $method, $args);
+    }
+
     public static function call($object, string $method, ...$args)
+    {
+        return self::callWithArgs($object, $method, $args);
+    }
+
+    public static function callWithArgs($object, string $method, array $args)
     {
         $m = \strtolower($method);
 
@@ -536,7 +591,7 @@ final class Member
         }
 
         // Callable stored on a struct/array key (`callbacks.transform(x)`).
-        if (\is_array($object) || $object instanceof \ArrayObject) {
+        if ($object instanceof Struct || \is_array($object) || $object instanceof \ArrayObject) {
             $prop = Access::property($object, $method);
             if (\is_callable($prop)) {
                 return apply($prop, $args);
@@ -549,10 +604,13 @@ final class Member
         if ($m === 'isempty') {
             return self::len($object) === 0;
         }
+        if ($m === 'split' && \is_string($object)) {
+            return java_string_split($object, ...\array_values($args));
+        }
 
         $fn = self::resolve($object, $m);
         if ($fn !== null) {
-            return $fn($object, ...$args);
+            return $fn($object, ...\array_values($args));
         }
 
         throw new ExpressionException('No matching Method ['.$method.'] found');
@@ -560,7 +618,10 @@ final class Member
 
     private static function len($object): int
     {
-        if (\is_string($object) || \is_numeric($object) || \is_bool($object)) {
+        if (\is_string($object)) {
+            return len($object);
+        }
+        if (\is_numeric($object) || \is_bool($object)) {
             return \strlen(Value::string($object));
         }
         if (function_exists(__NAMESPACE__.'\\is_query') && is_query($object)) {
@@ -753,14 +814,11 @@ final class Member
                     $items = list_items($s, $delim);
                     return $items ? $items[\count($items) - 1] : '';
                 },
-                'listappend' => function ($s, $item, $delim = ',') {
-                    $str = Value::string($s);
-                    return $str === '' ? (string) $item : $str.$delim.$item;
-                },
+                'listappend' => __NAMESPACE__ . '\\list_append',
                 'listprepend' => fn($s, $item, $delim = ',') => list_prepend($s, $item, $delim),
                 'listfind' => fn($s, $item, $delim = ',') => list_find($s, $item, $delim, false),
                 'listfindnocase' => fn($s, $item, $delim = ',') => list_find($s, $item, $delim, true),
-                'listtoarray' => fn($s, $delim = ',') => new \ArrayObject(list_items($s, $delim)),
+                'listtoarray' => __NAMESPACE__ . '\\list_to_array',
                 'tostring' => fn($s) => Value::string($s),
                 default => null,
             };
@@ -804,13 +862,52 @@ function struct_clear(&$s)
     }
     return false;
 }
-function struct_append(&$dest, $src, $overwrite = true) { $src = as_array($src); $overwrite = to_bool($overwrite); $cs = struct_is_case_sensitive($dest); foreach ($src as $k => $v) { $found = null; if ($dest instanceof \ArrayObject || \is_array($dest)) { foreach ($dest as $dk => $_) { if ($cs) { if ((string)$dk === (string)$k) { $found = $dk; break; } } elseif ((\is_string($dk) && \is_string($k) && \strcasecmp($dk, $k) === 0) || (string)$dk === (string)$k) { $found = $dk; break; } } } if ($found !== null) { if ($overwrite) $dest[$found] = $v; } else { $dest[$k] = $v; } } return true; }
+function struct_append(&$dest, $src, $overwrite = true) {
+    $overwrite = to_bool($overwrite);
+    foreach (as_array($src) as $key => $value) {
+        if ($dest instanceof Struct) {
+            if ($overwrite || !$dest->offsetExists($key)) {
+                $dest[$key] = $value;
+            }
+            continue;
+        }
+
+        $existing = null;
+        if ($dest instanceof \ArrayObject || \is_array($dest)) {
+            foreach ($dest as $candidate => $_) {
+                if (\strcasecmp((string) $candidate, (string) $key) === 0) {
+                    $existing = $candidate;
+                    break;
+                }
+            }
+        }
+        if ($overwrite || $existing === null) {
+            $dest[$existing ?? $key] = $value;
+        }
+    }
+    return true;
+}
 function struct_key_exists($s, $k)
 {
     if ($s instanceof Struct) {
         return $s->offsetExists($k);
     }
     $k = (string) $k;
+    // CF: structKeyExists(component, "method") — ArrayAccess components still expose methods.
+    if (\is_object($s) && !($s instanceof Struct) && !($s instanceof \ArrayObject) && !\is_array($s)) {
+        if ($s instanceof \ArrayAccess && $s->offsetExists($k)) {
+            return true;
+        }
+        if (\method_exists($s, $k) || \property_exists($s, $k) || isset($s->{$k})) {
+            return true;
+        }
+        foreach (\get_class_methods($s) as $m) {
+            if (\strcasecmp($m, $k) === 0) {
+                return true;
+            }
+        }
+        return false;
+    }
     $cs = struct_is_case_sensitive($s);
     foreach (as_array($s) as $sk => $_) {
         if ($cs) {
@@ -862,7 +959,9 @@ function duplicate($v) {
         return query_wrap($copy);
     }
     if ($v instanceof \ArrayObject) {
-        $out = new \ArrayObject([]);
+        $out = $v instanceof DimensionedArray
+            ? new DimensionedArray($v->getDimension())
+            : new \ArrayObject([]);
         foreach ($v as $k => $sv) { $out[$k] = duplicate($sv); }
         return $out;
     }
@@ -881,6 +980,10 @@ function duplicate($v) {
 function is_structish($v)
 {
     if ($v instanceof Struct || $v instanceof \stdClass) {
+        return true;
+    }
+    // Java HashMap shim used as CF struct/map in cache factories.
+    if (\class_exists(JavaHashMap::class, false) && $v instanceof JavaHashMap) {
         return true;
     }
     if (\is_array($v) && !\array_is_list($v)) {
