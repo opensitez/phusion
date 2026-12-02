@@ -1,0 +1,278 @@
+#!/bin/sh
+# cfrun — transpile a CFML entry file (and related multi-file tree) with phusion,
+# then execute under PHP.
+#
+# Usage:
+#   cfrun tests/cf/output/hello_world.cfm
+#   cfrun examples/component/index.cfm
+#   CFRUN_ROOT=/path/to/app cfrun /path/to/app/index.cfm
+#
+# Multi-file:
+#   - App root is CFRUN_ROOT, else tests/cf for suite paths, else the entry dir.
+#   - Entry directory (and common folders components/includes/lib) are
+#     transpiled into a temp tree that mirrors the app root so cfinclude and
+#     createObject/new can resolve siblings.
+
+set -e
+
+src="$1"
+if [ -z "$src" ]; then
+    echo "usage: cfrun <file.cfm>" >&2
+    exit 2
+fi
+if [ ! -f "$src" ]; then
+    echo "cfrun: no such file: $src" >&2
+    exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PHUSION="${PHUSION:-}"
+if [ -z "$PHUSION" ]; then
+    if [ -x "$SCRIPT_DIR/target/release/phusion" ]; then
+        PHUSION="$SCRIPT_DIR/target/release/phusion"
+    elif [ -x "$SCRIPT_DIR/target/debug/phusion" ]; then
+        PHUSION="$SCRIPT_DIR/target/debug/phusion"
+    elif command -v phusion >/dev/null 2>&1; then
+        PHUSION="phusion"
+    else
+        echo "cfrun: phusion not found. Run 'cargo build' first." >&2
+        exit 2
+    fi
+fi
+
+PHP="${PHP:-php}"
+if ! command -v "$PHP" >/dev/null 2>&1; then
+    echo "cfrun: php not found in PATH" >&2
+    exit 2
+fi
+
+src_abs="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+src_dir="$(dirname "$src_abs")"
+
+if [ -n "${CFRUN_ROOT:-}" ]; then
+    app_root="$(cd "$CFRUN_ROOT" && pwd)"
+elif [ -n "${2:-}" ]; then
+    app_root="$(cd "$2" && pwd)"
+elif printf '%s' "$src_abs" | grep -q '/tests/cf/'; then
+    app_root="$(printf '%s' "$src_abs" | sed -n 's|\(.*\/tests\/cf\)/.*|\1|p')"
+    if [ -z "$app_root" ] || [ ! -d "$app_root" ]; then
+        app_root="$src_dir"
+    fi
+else
+    app_root="$src_dir"
+fi
+
+rel_entry="${src_abs#"$app_root"/}"
+if [ "$rel_entry" = "$src_abs" ]; then
+    app_root="$src_dir"
+    rel_entry="$(basename "$src_abs")"
+fi
+
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+out_root="$dir/app"
+mkdir -p "$out_root"
+
+transpile_dir() {
+    _in="$1"
+    _out="$2"
+    _rec="${3:-}"
+    mkdir -p "$_out"
+    if [ "$_rec" = "recursive" ]; then
+        "$PHUSION" --input "$_in" --output "$_out" --recursive 2>>"$dir/transpile.err" || true
+    else
+        "$PHUSION" --input "$_in" --output "$_out" 2>>"$dir/transpile.err" || true
+    fi
+}
+
+# Transpile strategy:
+# - Full app root (== entry dir): recursive Shared tree (one Cf/ at out_root).
+# - Suite tests under tests/cf/<cat>/: entry + sibling .cfc + shared packages.
+#
+# Inline pastes Cf into the PHP file and CANNOT be deduped. Any run that loads
+# more than one generated file MUST use --shared --app-root so every file does
+# `require_once` the same out_root/Cf/bootstrap.php (PHP loads it once).
+if [ "$app_root" = "$src_dir" ]; then
+    "$PHUSION" --shared --app-root "$out_root" --recursive \
+        --input "$app_root" --output "$out_root" 2>>"$dir/transpile.err" || true
+else
+    rel_dir=$(dirname "$rel_entry")
+    if [ "$rel_dir" = "." ]; then
+        dest="$out_root"
+    else
+        dest="$out_root/$rel_dir"
+    fi
+    mkdir -p "$dest"
+
+    # Static fixture dirs next to the entry (cfmodule template="tags/x.cfm",
+    # cfimport taglib="./taglib/<lib>", cfinclude template="includes/..."):
+    # transpiled up front, never at runtime.
+    fixture_dirs="tags taglib includes"
+
+    need_shared=0
+    for fx in $fixture_dirs; do
+        [ -d "$src_dir/$fx" ] && need_shared=1 && break
+    done
+    for cfc in "$src_dir"/*.cfc "$src_dir"/*.CFC; do
+        [ -f "$cfc" ] && need_shared=1 && break
+    done
+    for shared in components includes lib customtags; do
+        if [ -d "$app_root/$shared" ] && [ "$src_dir" != "$app_root/$shared" ]; then
+            need_shared=1
+            break
+        fi
+    done
+
+    if [ "$need_shared" -eq 1 ]; then
+        # Entry + CFCs + packages all Shared against the same app-root Cf/.
+        "$PHUSION" --shared --app-root "$out_root" \
+            --input "$src_abs" --output "$dest/$(basename "${rel_entry%.*}.php")" \
+            2>>"$dir/transpile.err" || true
+        for cfc in "$src_dir"/*.cfc "$src_dir"/*.CFC; do
+            [ -f "$cfc" ] || continue
+            base=$(basename "$cfc")
+            stem="${base%.*}"
+            "$PHUSION" --shared --app-root "$out_root" \
+                --input "$cfc" --output "$dest/${stem}.php" \
+                2>>"$dir/transpile.err" || true
+        done
+        for fx in $fixture_dirs; do
+            if [ -d "$src_dir/$fx" ]; then
+                mkdir -p "$dest/$fx"
+                "$PHUSION" --shared --app-root "$out_root" --recursive \
+                    --input "$src_dir/$fx" --output "$dest/$fx" \
+                    2>>"$dir/transpile.err" || true
+            fi
+        done
+        for shared in components includes lib customtags; do
+            if [ -d "$app_root/$shared" ] && [ "$src_dir" != "$app_root/$shared" ]; then
+                mkdir -p "$out_root/$shared"
+                "$PHUSION" --shared --app-root "$out_root" --recursive \
+                    --input "$app_root/$shared" --output "$out_root/$shared" \
+                    2>>"$dir/transpile.err" || true
+            fi
+        done
+    else
+        # True single-file: Inline paste is fine (nothing else loads Cf).
+        "$PHUSION" --input "$src_abs" --output "$dest/$(basename "${rel_entry%.*}.php")" \
+            2>>"$dir/transpile.err" || true
+    fi
+fi
+
+entry_php="$out_root/${rel_entry%.*}.php"
+if [ ! -f "$entry_php" ]; then
+    echo "cfrun: transpilation failed for $src (missing $entry_php)" >&2
+    cat "$dir/transpile.err" >&2 || true
+    exit 1
+fi
+
+rel_entry_php="${rel_entry%.*}.php"
+
+# CF-style Application.cfc search: walk from entry dir up to web root (out_root).
+app_php=""
+_walk="$(dirname "$out_root/$rel_entry_php")"
+while [ -n "$_walk" ]; do
+    if [ -f "$_walk/Application.php" ]; then
+        app_php="$_walk/Application.php"
+        break
+    elif [ -f "$_walk/application.php" ]; then
+        app_php="$_walk/application.php"
+        break
+    fi
+    [ "$_walk" = "$out_root" ] && break
+    _parent="$(dirname "$_walk")"
+    [ "$_parent" = "$_walk" ] && break
+    _walk="$_parent"
+done
+# Fallback: any Application.php under out_root
+if [ -z "$app_php" ]; then
+    if [ -f "$out_root/Application.php" ]; then
+        app_php="$out_root/Application.php"
+    elif [ -f "$out_root/application.php" ]; then
+        app_php="$out_root/application.php"
+    else
+        app_php="$(find "$out_root" -maxdepth 4 \( -name 'Application.php' -o -name 'application.php' \) 2>/dev/null | head -n 1 || true)"
+    fi
+fi
+
+harness_checks="$dir/harness_checks.php"
+cat > "$harness_checks" <<'CHECKS'
+<?php
+function __check(string $got, string $want): void {
+    if ($got !== $want) {
+        fwrite(STDERR, "FAIL: want [" . $want . "] got [" . $got . "]\n");
+        throw new RuntimeException("assertion failed: want [$want] got [$got]");
+    }
+}
+function __checkNum($got, $want): void {
+    if ((float)$got !== (float)$want) {
+        fwrite(STDERR, "FAIL: want [" . $want . "] got [" . $got . "]\n");
+        throw new RuntimeException("assertion failed: want [$want] got [$got]");
+    }
+}
+function __assert(bool $cond, string $msg = "assertion failed"): void {
+    if (!$cond) {
+        fwrite(STDERR, "FAIL: " . $msg . "\n");
+        throw new RuntimeException($msg);
+    }
+}
+function __checkLoose($got, $want): void {
+    if ($got != $want) {
+        fwrite(STDERR, "FAIL: want [" . $want . "] got [" . $got . "]\n");
+        throw new RuntimeException("assertion failed: want [$want] got [$got]");
+    }
+}
+CHECKS
+
+# Dynamic cfmodule/custom-tag templates shell out to phusion at runtime. The PHP
+# process app_root is a temp dir, so walk-up from there never finds the binary —
+# always inject the absolute path cfrun already resolved.
+PHUSION_ABS="$(cd "$(dirname "$PHUSION")" && pwd)/$(basename "$PHUSION")"
+if [ ! -f "$PHUSION_ABS" ]; then
+    PHUSION_ABS="$PHUSION"
+fi
+
+if [ -n "$app_php" ]; then
+    # Application.cfc present: boot via Cf\Kernel::run (settings + lifecycle + include page)
+    launcher="$dir/launcher.php"
+    cat > "$launcher" <<LAUNCHER
+<?php
+\$GLOBALS['app_root'] = '$out_root';
+\$GLOBALS['web_root'] = '$out_root';
+\$_SERVER['SCRIPT_FILENAME'] = '$entry_php';
+\$GLOBALS['PHUSION'] = '$PHUSION_ABS';
+putenv('PHUSION=$PHUSION_ABS');
+\$_ENV['PHUSION'] = '$PHUSION_ABS';
+if (!defined('__CF_APP_ROOT__')) define('__CF_APP_ROOT__', '$out_root');
+if (!defined('__CF_WEB_ROOT__')) define('__CF_WEB_ROOT__', '$out_root');
+require_once '$harness_checks';
+require_once '$app_php';
+if (!class_exists('Cf\\\\Kernel', false)) {
+    fwrite(STDERR, "cfrun: Cf\\\\Kernel missing after loading Application.php\\n");
+    exit(1);
+}
+\\Cf\\Kernel::run('$out_root', '$rel_entry_php');
+LAUNCHER
+    cd "$out_root"
+    "$PHP" "$launcher"
+    exit
+fi
+
+# No Application.cfc: run entry via a small launcher (don't splice into the
+# file — generated PHP may declare `namespace Cf` which can't follow harness code).
+launcher="$dir/launcher.php"
+cat > "$launcher" <<LAUNCHER
+<?php
+\$GLOBALS['app_root'] = '$out_root';
+\$GLOBALS['web_root'] = '$out_root';
+\$_SERVER['SCRIPT_FILENAME'] = '$entry_php';
+\$GLOBALS['PHUSION'] = '$PHUSION_ABS';
+putenv('PHUSION=$PHUSION_ABS');
+\$_ENV['PHUSION'] = '$PHUSION_ABS';
+if (!defined('__CF_APP_ROOT__')) define('__CF_APP_ROOT__', '$out_root');
+if (!defined('__CF_WEB_ROOT__')) define('__CF_WEB_ROOT__', '$out_root');
+require_once '$harness_checks';
+require_once '$entry_php';
+LAUNCHER
+cd "$(dirname "$entry_php")"
+"$PHP" "$launcher"
