@@ -90,7 +90,9 @@ fn lower_ternary(pair: Pair<Rule>, file: &str) -> Expression {
 /// Lower a left-associative binary chain: `a OP b OP c` → `BinaryOp(BinaryOp(a,b),c)`.
 fn lower_binary_chain(pair: Pair<Rule>, file: &str, ops: &[&str]) -> Expression {
     let l = loc(&pair, file);
-    let mut children: Vec<Pair<Rule>> = pair.into_inner().collect();
+    let mut children: Vec<Pair<Rule>> = pair.into_inner()
+        .filter(|part| part.as_rule() != Rule::line_comment)
+        .collect();
 
     if children.len() == 1 {
         return lower_expr(children.remove(0), file);
@@ -291,6 +293,7 @@ fn lower_postfix(pair: Pair<Rule>, file: &str) -> Expression {
             }
             // When `postfix_op` is flattened by pest, the concrete op appears directly.
             Rule::subscript
+            | Rule::numeric_field_access
             | Rule::field_access
             | Rule::method_call
             | Rule::call_args
@@ -323,6 +326,11 @@ fn apply_postfix(base: Expression, op: Pair<Rule>, file: &str, l: SourceLocation
                 index: Box::new(index),
                 loc: l,
             }
+        }
+        Rule::numeric_field_access => {
+            let key = op.into_inner().next().unwrap();
+            let index = Expression::StringLiteral { value: key.as_str().to_owned(), loc: loc(&key, file) };
+            Expression::Subscript { base: Box::new(base), index: Box::new(index), loc: l }
         }
         Rule::method_call => {
             let mut inner = op.into_inner();
@@ -386,8 +394,7 @@ fn apply_postfix(base: Expression, op: Pair<Rule>, file: &str, l: SourceLocation
 // ─── Primary ──────────────────────────────────────────────────────────────────
 
 fn lower_primary(pair: Pair<Rule>, file: &str) -> Expression {
-    let mut inner = pair.into_inner();
-    let child = inner.next().unwrap();
+    let child = pair.into_inner().find(|p| p.as_rule() != Rule::line_comment).unwrap();
     match child.as_rule() {
         Rule::literal => lower_literal(child, file),
         Rule::ordered_struct_empty => Expression::StructLiteral {
@@ -397,6 +404,17 @@ fn lower_primary(pair: Pair<Rule>, file: &str) -> Expression {
         Rule::ordered_struct_literal | Rule::struct_literal => lower_struct_literal(child, file),
         Rule::array_literal => lower_array_literal(child, file),
         Rule::function_call => lower_function_call(child, file),
+        Rule::static_member => {
+            let loc = loc(&child, file);
+            let mut parts = child.into_inner();
+            let class_name = parts.next().unwrap().as_str().to_owned();
+            let member = parts.next().unwrap().as_str().to_owned();
+            if let Some(args) = parts.next() {
+                Expression::StaticMethodCall { class_name, method: member, args: lower_arg_list(args, file), loc }
+            } else {
+                Expression::StaticFieldAccess { class_name, field: member, loc }
+            }
+        }
         Rule::anon_function => lower_anon_function(child, file),
         Rule::arrow_function => lower_arrow_function(child, file),
         Rule::inline_component_expression => {
@@ -432,6 +450,10 @@ fn lower_struct_literal(pair: Pair<Rule>, file: &str) -> Expression {
             let key_pair = parts.next().unwrap();
             let key = match key_pair.as_rule() {
                 Rule::string_literal_dq | Rule::string_literal_sq => lower_quoted_string(key_pair, file),
+                Rule::identifier => Expression::StringLiteral {
+                    value: el.identifier_key(key_pair.as_str()),
+                    loc: el,
+                },
                 _ => Expression::StringLiteral {
                     value: key_pair.as_str().to_string(),
                     loc: el,

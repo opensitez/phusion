@@ -35,7 +35,7 @@ function as_xml($v): \DOMNode
  * Load XML text into a DOMDocument.
  * PHP has no `DOMDocument::parse()` — `loadXML` mutates an instance and returns bool.
  */
-function dom_load_xml($xml): \DOMDocument
+function dom_load_xml($xml, $caseSensitive = false): \DOMDocument
 {
     $xml = (string) $xml;
     $doc = new \DOMDocument('1.0', 'UTF-8');
@@ -50,13 +50,16 @@ function dom_load_xml($xml): \DOMDocument
     if (!$ok || !$doc->documentElement) {
         throw new ExpressionException('Unable to parse XML document');
     }
+    if (to_bool($caseSensitive)) {
+        $doc->documentURI = 'cf:casesensitive';
+    }
     return $doc;
 }
 
 /** @deprecated use dom_load_xml */
-function xml_parse($xml): \DOMDocument
+function xml_parse($xml, $caseSensitive = false): \DOMDocument
 {
-    return dom_load_xml($xml);
+    return dom_load_xml($xml, $caseSensitive);
 }
 
 function xml_format($s): string
@@ -89,7 +92,7 @@ function xml_search($xml, $xpath)
             $out[] = $n;
         }
     }
-    return new \ArrayObject($out);
+    return new ArrayValue($out);
 }
 
 /** documentElement, or the node itself when already an element. @param mixed $node */
@@ -166,8 +169,7 @@ function xml_attr($node, string $name): string
 function xml_attributes($node): Struct
 {
     $node = as_dom($node);
-    $attrs = new Struct([]);
-    $attrs->caseSensitive = true;
+    $attrs = new Struct([], xml_case_sensitive($node));
     if ($node instanceof \DOMElement && $node->hasAttributes()) {
         foreach ($node->attributes as $attr) {
             $attrs[$attr->name] = $attr->value;
@@ -176,8 +178,14 @@ function xml_attributes($node): Struct
     return $attrs;
 }
 
+function xml_case_sensitive(\DOMNode $node): bool
+{
+    $doc = $node instanceof \DOMDocument ? $node : $node->ownerDocument;
+    return $doc?->documentURI === 'cf:casesensitive';
+}
+
 /** Element children only. @param mixed $node */
-function xml_children($node): \ArrayObject
+function xml_children($node): ArrayValue
 {
     $node = as_dom($node);
     $kids = [];
@@ -187,7 +195,7 @@ function xml_children($node): \ArrayObject
             $kids[] = $child;
         }
     }
-    return new \ArrayObject($kids);
+    return new ArrayValue($kids);
 }
 
 /**
@@ -199,9 +207,14 @@ function xml_child(\DOMNode $node, string $name, int $position = 1): ?\DOMElemen
     if ($position < 1) {
         throw new ExpressionException('XML child indexes start at 1');
     }
+    $caseSensitive = xml_case_sensitive($node);
+    $matches = static function (\DOMElement $element) use ($caseSensitive, $name): bool {
+        return $caseSensitive ? $element->nodeName === $name || $element->localName === $name
+            : \strcasecmp($element->nodeName, $name) === 0 || \strcasecmp($element->localName, $name) === 0;
+    };
     if ($node instanceof \DOMDocument) {
         $el = $node->documentElement;
-        if ($position === 1 && $el && (\strcasecmp($el->nodeName, $name) === 0 || \strcasecmp($el->localName, $name) === 0)) {
+        if ($position === 1 && $el && $matches($el)) {
             return $el;
         }
         return null;
@@ -211,8 +224,7 @@ function xml_child(\DOMNode $node, string $name, int $position = 1): ?\DOMElemen
             if ($child->nodeType !== XML_ELEMENT_NODE) {
                 continue;
             }
-            $matches = \strcasecmp($child->nodeName, $name) === 0 || \strcasecmp($child->localName, $name) === 0;
-            if ($matches && --$position === 0) {
+            if ($matches($child) && --$position === 0) {
                 return $child;
             }
         }

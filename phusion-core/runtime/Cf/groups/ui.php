@@ -1058,7 +1058,7 @@ final class Chart
                         'value' => (float) ($row[\strtolower($val)] ?? $row[$val] ?? 0),
                     ];
                 }
-            } elseif (\is_array($query) || $query instanceof \ArrayObject) {
+            } elseif (\is_array($query) || $query instanceof ArrayValue) {
                 foreach (as_array($query) as $row) {
                     $row = as_array($row);
                     $points[] = [

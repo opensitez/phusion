@@ -24,6 +24,52 @@ if (!\class_exists(OrmHql::class, false)) {
     unset($__cfOrmHql);
 }
 
+if (\class_exists(\Doctrine\ORM\Id\AbstractIdGenerator::class)) {
+    final class OrmUuidGenerator extends \Doctrine\ORM\Id\AbstractIdGenerator
+    {
+        public function generateId(\Doctrine\ORM\EntityManagerInterface $em, ?object $entity): string
+        {
+            return \bin2hex(\random_bytes(16));
+        }
+    }
+}
+
+if (\class_exists(\Doctrine\ORM\Mapping\ClassMetadataFactory::class)) {
+    final class OrmClassMetadata extends \Doctrine\ORM\Mapping\ClassMetadata
+    {
+        public function newInstance(): object
+        {
+            $class = $this->getReflectionClass();
+            if ($class !== null && $class->getAttributes(MetaAttr::class) !== []) {
+                return Orm::newEntityInstance($this->name);
+            }
+            return parent::newInstance();
+        }
+    }
+
+    final class OrmClassMetadataFactory extends \Doctrine\ORM\Mapping\ClassMetadataFactory
+    {
+        private \Doctrine\ORM\Configuration $cfConfiguration;
+
+        public function getMetadataFor($className): \Doctrine\Persistence\Mapping\ClassMetadata
+        {
+            return parent::getMetadataFor(Orm::registeredEntityClass($className) ?? $className);
+        }
+
+        public function setEntityManager(\Doctrine\ORM\EntityManagerInterface $em): void
+        {
+            parent::setEntityManager($em);
+            $this->cfConfiguration = $em->getConfiguration();
+        }
+
+        protected function newClassMetadataInstance($className): \Doctrine\ORM\Mapping\ClassMetadata
+        {
+            return new OrmClassMetadata($className, $this->cfConfiguration->getNamingStrategy(),
+                $this->cfConfiguration->getTypedFieldMapper());
+        }
+    }
+}
+
 final class Orm
 {
     use Attrs;
@@ -35,6 +81,8 @@ final class Orm
     private static array $aliases = [];
     /** @var list<string> */
     private static array $entityPaths = [];
+    /** @var \WeakMap<object, true>|null */
+    private static ?\WeakMap $initializedEntities = null;
     private static bool $flushRegistered = false;
     private static bool $autoFlush = true;
 
@@ -104,6 +152,11 @@ final class Orm
             // ignore
         }
         self::$em = null;
+    }
+
+    public static function registeredEntityClass(string $name): ?string
+    {
+        return self::$aliases[\strtolower($name)] ?? null;
     }
 
     public static function addEntityPath(string $path): void
@@ -469,7 +522,7 @@ final class Orm
             }
             return true;
         }
-        $pk = (\is_array($primaryKey) || $primaryKey instanceof \ArrayObject)
+        $pk = (\is_array($primaryKey) || $primaryKey instanceof ArrayValue)
             ? as_array($primaryKey)
             : $primaryKey;
         $obj = $em->find($class, $pk);
@@ -500,7 +553,7 @@ final class Orm
                 if ($ownerId === null || $ownerId === '') {
                     $cache->evictCollectionRegion($class, $collectionName);
                 } else {
-                    $pk = (\is_array($ownerId) || $ownerId instanceof \ArrayObject)
+                    $pk = (\is_array($ownerId) || $ownerId instanceof ArrayValue)
                         ? as_array($ownerId)
                         : $ownerId;
                     $cache->evictCollection($class, $collectionName, $pk);
@@ -509,7 +562,7 @@ final class Orm
         } catch (\Throwable $e) {
         }
         if ($ownerId !== null && $ownerId !== '') {
-            $pk = (\is_array($ownerId) || $ownerId instanceof \ArrayObject)
+            $pk = (\is_array($ownerId) || $ownerId instanceof ArrayValue)
                 ? as_array($ownerId)
                 : $ownerId;
             $obj = $em->find($class, $pk);
@@ -562,7 +615,7 @@ final class Orm
         }
         if (\is_object($entityOrArray)) {
             $list = [$entityOrArray];
-        } elseif (\is_array($entityOrArray) || $entityOrArray instanceof \ArrayObject) {
+        } elseif (\is_array($entityOrArray) || $entityOrArray instanceof ArrayValue) {
             $list = \array_values(as_array($entityOrArray));
         } else {
             throw new ExpressionException('entityToQuery: expected entity or array of entities');
@@ -611,10 +664,59 @@ final class Orm
     {
         $class = self::resolveClass($name);
         $obj = new $class();
+        if ((new \ReflectionClass($class))->getAttributes(MetaAttr::class) !== []) {
+            self::initializeEntity($obj);
+        }
         if ($props !== null) {
             self::applyProps($obj, $props);
         }
         return $obj;
+    }
+
+    /** Initialize a CFC before Doctrine populates its persisted fields. */
+    public static function newEntityInstance(string $class): object
+    {
+        $object = new $class();
+        self::initializeEntity($object);
+        return $object;
+    }
+
+    private static function initializeEntity(object $entity): void
+    {
+        self::$initializedEntities ??= new \WeakMap();
+        self::$initializedEntities[$entity] = true;
+        if (\is_callable([$entity, 'init'])) {
+            $entity->init();
+        }
+    }
+
+    public static function initializeLoadedEntity(\Doctrine\ORM\Event\PostLoadEventArgs $event): void
+    {
+        $entity = $event->getObject();
+        if (isset(self::$initializedEntities[$entity])) {
+            return;
+        }
+        $metadata = $event->getObjectManager()->getClassMetadata($entity::class);
+        if ($metadata->getReflectionClass()->getAttributes(MetaAttr::class) === []) {
+            return;
+        }
+
+        // Doctrine can hydrate an existing proxy without calling metadata::newInstance().
+        // Preserve its hydrated state while running the CFC's initialization code.
+        $values = [];
+        foreach ([...$metadata->getFieldNames(), ...$metadata->getAssociationNames()] as $field) {
+            $values[$field] = $metadata->getFieldValue($entity, $field);
+        }
+        try {
+            if (\method_exists($entity, '__construct')) {
+                $entity->__construct();
+            }
+            self::initializeEntity($entity);
+        } finally {
+            foreach ($values as $field => $value) {
+                $metadata->setFieldValue($entity, $field, $value);
+            }
+        }
     }
 
     /**
@@ -640,7 +742,7 @@ final class Orm
         $unique = false;
         if (\is_bool($uniqueOrOpts)) {
             $unique = $uniqueOrOpts;
-        } elseif (\is_array($uniqueOrOpts) || $uniqueOrOpts instanceof \ArrayObject) {
+        } elseif (\is_array($uniqueOrOpts) || $uniqueOrOpts instanceof ArrayValue) {
             $opts = as_array($uniqueOrOpts);
             $unique = self::truthy($opts['unique'] ?? $opts['Unique'] ?? false, false);
         } elseif ($uniqueOrOpts !== null && $uniqueOrOpts !== '') {
@@ -648,10 +750,14 @@ final class Orm
         }
 
         $repo = $em->getRepository($class);
-        // Prefer Criteria / findBy
+        $metadata = $em->getClassMetadata($class);
+        $fieldNames = [];
+        foreach ([...$metadata->getFieldNames(), ...$metadata->getAssociationNames()] as $field) {
+            $fieldNames[\strtolower($field)] = $field;
+        }
         $norm = [];
         foreach ($filter as $k => $v) {
-            $norm[(string) $k] = $v;
+            $norm[$fieldNames[\strtolower((string) $k)] ?? (string) $k] = $v;
         }
         $rows = $repo->findBy($norm);
         if ($unique) {
@@ -683,23 +789,55 @@ final class Orm
     }
 
     /**
+     * EntitySave queues the entity in the ORM session until flush.
      * @param object $entity
      * @param bool $forceInsert
      * @param bool $flush
      */
-    public static function entitySave($entity, $forceInsert = false, $flush = true)
+    public static function entitySave($entity, $forceInsert = false, $flush = false)
     {
         if (!\is_object($entity)) {
             throw new ExpressionException('entitySave: expected entity object');
         }
         $em = self::em();
+        self::normalizeEntityCollections($em, $entity, new \WeakMap());
         if (self::truthy($forceInsert, false) || !$em->contains($entity)) {
             $em->persist($entity);
         }
-        if (self::truthy($flush, true)) {
+        if (self::truthy($flush, false)) {
             $em->flush();
         }
         return $entity;
+    }
+
+    private static function normalizeEntityCollections(\Doctrine\ORM\EntityManagerInterface $em, object $entity, \WeakMap $visited): void
+    {
+        if (isset($visited[$entity]) || $em->getUnitOfWork()->isUninitializedObject($entity)) {
+            return;
+        }
+        $visited[$entity] = true;
+        $metadata = $em->getClassMetadata($entity::class);
+        foreach ($metadata->getAssociationNames() as $field) {
+            if (!$metadata->isCollectionValuedAssociation($field)) {
+                continue;
+            }
+            $value = $metadata->getFieldValue($entity, $field);
+            if (\is_iterable($value) && !($value instanceof \Doctrine\Common\Collections\Collection)) {
+                $items = \is_array($value) ? $value : \iterator_to_array($value);
+                $value = new \Doctrine\Common\Collections\ArrayCollection($items);
+                $metadata->setFieldValue($entity, $field, $value);
+            }
+            if ($value instanceof \Doctrine\ORM\PersistentCollection && !$value->isInitialized()) {
+                continue;
+            }
+            if (\is_iterable($value) && $metadata->getAssociationMapping($field)->isCascadePersist()) {
+                foreach ($value as $child) {
+                    if (\is_object($child)) {
+                        self::normalizeEntityCollections($em, $child, $visited);
+                    }
+                }
+            }
+        }
     }
 
     public static function entityDelete($entity, $flush = true): bool
@@ -816,13 +954,15 @@ final class Orm
                 $options['offset'] = $meta['offset'];
             }
             try {
-                $q = self::em()->createQuery($dql);
+                $em = self::em();
+                $dql = OrmHql::rewriteAssociationIdentifiers($dql, $em);
+                [$dql, $entityColumns] = OrmHql::rewriteMapEntityProjections($dql, $meta['entity_projections'] ?? [], $em);
+                $q = $em->createQuery($dql);
                 self::bindQueryParams($q, $params);
                 self::applyQueryOptions($q, $options, $meta, !empty($meta['fulljoin_right']));
 
                 if (!empty($meta['map'])) {
-                    $rows = $q->getScalarResult();
-                    $rows = self::normalizeMapResult($rows, $meta['keys'] ?? []);
+                    $rows = self::normalizeMapResult($q->getScalarResult(), $meta['keys'] ?? [], $entityColumns, $em);
                 } else {
                     $rows = $q->getResult();
                     $rows = self::normalizeQueryResult($rows, $meta);
@@ -837,11 +977,13 @@ final class Orm
 
             // FULL OUTER JOIN workaround: second LEFT JOIN anti-semi + merge
             if (!empty($meta['fulljoin_right']) && \is_string($meta['fulljoin_right'])) {
-                $q2 = self::em()->createQuery($meta['fulljoin_right']);
+                $dql = OrmHql::rewriteAssociationIdentifiers($meta['fulljoin_right'], $em);
+                [$dql, $entityColumns] = OrmHql::rewriteMapEntityProjections($dql, $meta['entity_projections'] ?? [], $em);
+                $q2 = $em->createQuery($dql);
                 self::bindQueryParams($q2, $params);
                 self::applyQueryOptions($q2, $options, $meta, true);
                 if (!empty($meta['map'])) {
-                    $rows2 = self::normalizeMapResult($q2->getScalarResult(), $meta['keys'] ?? []);
+                    $rows2 = self::normalizeMapResult($q2->getScalarResult(), $meta['keys'] ?? [], $entityColumns, $em);
                 } else {
                     $rows2 = self::normalizeQueryResult($q2->getResult(), $meta);
                 }
@@ -1061,7 +1203,7 @@ final class Orm
             return;
         }
         foreach ($bag as $k => $v) {
-            $q->setParameter(\ltrim((string) $k, ':'), $v);
+            $q->setParameter(\strtolower(\ltrim((string) $k, ':')), $v);
         }
     }
 
@@ -1192,13 +1334,13 @@ final class Orm
             $unique = $arg2;
             if (self::isOptionsBag($arg3)) {
                 $options = self::normalizeOptions($arg3);
-            } elseif ($arg3 !== null && (\is_array($arg3) || $arg3 instanceof \ArrayObject)) {
+            } elseif (\is_iterable($arg3)) {
                 $options = self::normalizeOptions($arg3);
             }
             return [$params, $unique, $options];
         }
 
-        if (\is_array($arg2) || $arg2 instanceof \ArrayObject) {
+        if (\is_iterable($arg2)) {
             if (self::isOptionsBag($arg2) && $arg3 === null && $arg4 === null) {
                 // Nonstandard (hql, options)
                 return [null, false, self::normalizeOptions($arg2)];
@@ -1212,7 +1354,7 @@ final class Orm
                 }
             } elseif (self::isOptionsBag($arg3)) {
                 $options = self::normalizeOptions($arg3);
-            } elseif ($arg3 !== null && (\is_array($arg3) || $arg3 instanceof \ArrayObject)) {
+            } elseif (\is_iterable($arg3)) {
                 $options = self::normalizeOptions($arg3);
             }
             return [$params, $unique, $options];
@@ -1247,7 +1389,7 @@ final class Orm
     /** @param mixed $v */
     private static function isOptionsBag($v): bool
     {
-        if (!\is_array($v) && !$v instanceof \ArrayObject) {
+        if (!\is_iterable($v)) {
             return false;
         }
         $bag = as_array($v);
@@ -1269,6 +1411,9 @@ final class Orm
      */
     private static function normalizeOptions($opts): array
     {
+        if (!\is_iterable($opts)) {
+            return [];
+        }
         $out = [];
         foreach (as_array($opts) as $k => $v) {
             $out[\strtolower((string) $k)] = $v;
@@ -1290,15 +1435,8 @@ final class Orm
         $out = [];
         foreach ($rows as $r) {
             if (\is_array($r)) {
-                if ($r !== [] && \array_is_list($r)) {
-                    if (\count($r) === 1 && !empty($meta['aggregate'])) {
-                        $out[] = $r[0];
-                    } else {
-                        $out[] = \array_values($r);
-                    }
-                } else {
-                    $out[] = \array_values($r);
-                }
+                $values = \array_values($r);
+                $out[] = \count($values) === 1 && !empty($meta['aggregate']) ? $values[0] : $values;
             } else {
                 $out[] = $r;
             }
@@ -1312,7 +1450,12 @@ final class Orm
      * @param list<string> $keys preferred alias order from translator
      * @return list<array<string,mixed>|\Cf\Struct>
      */
-    private static function normalizeMapResult(array $rows, array $keys): array
+    private static function normalizeMapResult(
+        array $rows,
+        array $keys,
+        array $entityColumns,
+        \Doctrine\ORM\EntityManagerInterface $em
+    ): array
     {
         $out = [];
         foreach ($rows as $r) {
@@ -1324,7 +1467,18 @@ final class Orm
             if ($keys !== []) {
                 $vals = \array_values($r);
                 foreach ($keys as $i => $k) {
-                    if (\array_key_exists($k, $r)) {
+                    if (isset($entityColumns[$k])) {
+                        [$class, $fields] = $entityColumns[$k];
+                        $identity = [];
+                        foreach ($fields as $field => $column) {
+                            if (!isset($r[$column])) {
+                                $identity = [];
+                                break;
+                            }
+                            $identity[$field] = $r[$column];
+                        }
+                        $struct[$k] = $identity === [] ? null : $em->getReference($class, $identity);
+                    } elseif (\array_key_exists($k, $r)) {
                         $struct[$k] = $r[$k];
                     } elseif (\array_key_exists($i, $vals)) {
                         $struct[$k] = $vals[$i];
@@ -1401,6 +1555,18 @@ final class Orm
         self::requireLib();
         $paths = self::$entityPaths;
         $root = self::appRoot();
+        $locations = self::$settings['cfclocation'] ?? [];
+        if (\is_string($locations)) {
+            $locations = \preg_split('/\s*,\s*/', $locations, -1, \PREG_SPLIT_NO_EMPTY) ?: [];
+        }
+        foreach (as_array($locations) as $location) {
+            $location = \trim((string) $location);
+            if ($location === '') {
+                continue;
+            }
+            $paths[] = mapping_resolve($location) ?? (\is_dir($location)
+                ? $location : $root . DIRECTORY_SEPARATOR . \ltrim($location, '/\\'));
+        }
         // Defaults: app Entities/ + registered class dirs
         foreach (['Entities', 'entities', 'App/Entities', 'src/Entities'] as $rel) {
             $p = $root . DIRECTORY_SEPARATOR . \str_replace('/', DIRECTORY_SEPARATOR, $rel);
@@ -1443,12 +1609,25 @@ final class Orm
             );
         } else {
             $config = new \Doctrine\ORM\Configuration();
-            $driver = new \Doctrine\ORM\Mapping\Driver\AttributeDriver($paths);
-            $config->setMetadataDriverImpl($driver);
             $config->setProxyDir($proxyDir);
             $config->setProxyNamespace('CfDoctrineProxies');
             $config->setAutoGenerateProxyClasses(true);
         }
+        // A CF entity location can contain templates as well as components.
+        // Doctrine's directory locator requires every PHP file in a directory.
+        $driver = new class($paths, self::loadClassesInEntityPaths($paths)) extends \Doctrine\ORM\Mapping\Driver\AttributeDriver {
+            public function __construct(array $paths, private array $candidates)
+            {
+                parent::__construct($paths);
+            }
+
+            public function getAllClassNames(): array
+            {
+                return \array_values(\array_filter($this->candidates, fn ($class) => !$this->isTransient($class)));
+            }
+        };
+        $config->setMetadataDriverImpl($driver);
+        $config->setClassMetadataFactoryName(OrmClassMetadataFactory::class);
         if (\class_exists(OrmHql::class, false)) {
             OrmHql::registerDoctrineFunctions($config);
         }
@@ -1473,6 +1652,13 @@ final class Orm
             throw new ExpressionException('orm: cannot bootstrap EntityManager (Doctrine API mismatch)');
         }
 
+        $em->getEventManager()->addEventListener([\Doctrine\ORM\Events::postLoad], new class {
+            public function postLoad(\Doctrine\ORM\Event\PostLoadEventArgs $event): void
+            {
+                Orm::initializeLoadedEntity($event);
+            }
+        });
+
         // dbcreate
         $dbcreate = \strtolower((string) (self::$settings['dbcreate'] ?? 'none'));
         if (\in_array($dbcreate, ['update', 'dropcreate', 'create'], true)) {
@@ -1488,14 +1674,54 @@ final class Orm
         return $em;
     }
 
+    /** @return list<class-string> */
+    private static function loadClassesInEntityPaths(array $paths): array
+    {
+        $files = [];
+        foreach ($paths as $path) {
+            $entries = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS));
+            foreach ($entries as $entry) {
+                if (!$entry->isFile() || \strcasecmp($entry->getExtension(), 'php') !== 0) {
+                    continue;
+                }
+                $file = $entry->getRealPath();
+                if ($file === false || isset($files[$file])) {
+                    continue;
+                }
+                $source = \file_get_contents($file);
+                if ($source === false || !\str_contains($source, '#[')) {
+                    continue;
+                }
+                $tokens = \PhpToken::tokenize($source);
+                foreach ($tokens as $index => $token) {
+                    if (!$token->is(\T_CLASS)) {
+                        continue;
+                    }
+                    do {
+                        $next = $tokens[++$index] ?? null;
+                    } while ($next !== null && $next->isIgnorable());
+                    if ($next !== null && $next->is(\T_STRING)) {
+                        $files[$file] = true;
+                        require_once $file;
+                        break;
+                    }
+                }
+            }
+        }
+        return \array_values(\array_filter(\get_declared_classes(), static function ($class) use ($files) {
+            $file = (new \ReflectionClass($class))->getFileName();
+            return $file !== false && isset($files[$file]);
+        }));
+    }
+
     /** @return array<string,mixed>|\Doctrine\DBAL\Connection */
     private static function dbalParams()
     {
         $dsName = self::$settings['datasource'] ?? null;
         $cfg = null;
         if ($dsName !== null && $dsName !== '') {
-            if (\is_array($dsName) || $dsName instanceof \ArrayObject) {
-                $cfg = as_array($dsName);
+            if (\is_iterable($dsName)) {
+                $cfg = resolve_app_dsn($dsName);
             } else {
                 $cfg = Datasources::config((string) $dsName);
             }
@@ -1561,7 +1787,7 @@ final class Orm
 
     private static function schemaTool(\Doctrine\ORM\EntityManagerInterface $em, string $mode): void
     {
-        $meta = $em->getMetadataFactory()->getAllMetadata();
+        $meta = self::schemaMetadata($em->getMetadataFactory()->getAllMetadata());
         if ($meta === []) {
             return;
         }
@@ -1595,6 +1821,30 @@ final class Orm
         $tool->updateSchema($meta);
     }
 
+    /** Equivalent CF collection aliases share a physical join table. */
+    private static function schemaMetadata(array $metadata): array
+    {
+        $tables = [];
+        foreach ($metadata as $index => $class) {
+            foreach ($class->associationMappings as $field => $relation) {
+                if (!$relation instanceof \Doctrine\ORM\Mapping\ManyToManyOwningSideMapping) {
+                    continue;
+                }
+                $table = $relation->joinTable;
+                $key = [$relation->sourceEntity, $relation->targetEntity, $table];
+                if (isset($tables[$table->name]) && $tables[$table->name] == $key) {
+                    if ($metadata[$index] === $class) {
+                        $metadata[$index] = clone $class;
+                    }
+                    unset($metadata[$index]->associationMappings[$field]);
+                } else {
+                    $tables[$table->name] = $key;
+                }
+            }
+        }
+        return $metadata;
+    }
+
     /** @param class-string $name */
     private static function resolveClass(string $name): string
     {
@@ -1603,8 +1853,8 @@ final class Orm
             throw new ExpressionException('orm: empty entity name');
         }
         $key = \strtolower($name);
-        if (isset(self::$aliases[$key])) {
-            return self::$aliases[$key];
+        if (($registered = self::registeredEntityClass($name)) !== null) {
+            return $registered;
         }
         $candidates = [
             $name,
@@ -1640,6 +1890,9 @@ final class Orm
 
     private static function shortName(string $class): string
     {
+        if (\stripos($class, 'App\\') === 0) {
+            $class = logical_component_class($class);
+        }
         $p = \strrpos($class, '\\');
         return $p === false ? $class : \substr($class, $p + 1);
     }
@@ -1706,7 +1959,7 @@ final class Orm
         }
         foreach ((new \ReflectionObject($entity))->getProperties() as $prop) {
             $prop->setAccessible(true);
-            $out[$prop->getName()] = $prop->getValue($entity);
+            $out[$prop->getName()] = $prop->isInitialized($entity) ? $prop->getValue($entity) : null;
         }
         return $out;
     }
@@ -1768,7 +2021,7 @@ function entityLoadAll($name)
 {
     return Orm::entityLoadAll((string) $name);
 }
-function entitySave($entity, $forceInsert = false, $flush = true)
+function entitySave($entity, $forceInsert = false, $flush = false)
 {
     return Orm::entitySave($entity, $forceInsert, $flush);
 }
@@ -1790,13 +2043,13 @@ function entityName($entity)
 }
 
 /** Adobe entityNameArray() — registered entity short names. */
-function entity_name_array(): \ArrayObject
+function entity_name_array(): ArrayValue
 {
-    return new \ArrayObject(Orm::entityNameList());
+    return new ArrayValue(Orm::entityNameList());
 }
 
 /** entityNameArrayById — same list without a separate id index. */
-function entity_name_array_by_id(): \ArrayObject
+function entity_name_array_by_id(): ArrayValue
 {
     return entity_name_array();
 }

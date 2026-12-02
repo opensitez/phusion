@@ -4,15 +4,22 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::ast::nodes::AccessModifier;
+use crate::ast::nodes::{AccessModifier, PropertyDecl};
 use super::call_signature::CallSignature;
 
 thread_local! {
+    static MAIL_PARTS: RefCell<Option<String>> = const { RefCell::new(None) };
+    static OUTPUT_GROUP: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
+    static PRESERVE_TEMPLATE_PATHS: Cell<bool> = const { Cell::new(false) };
     static IN_CLASS: Cell<bool> = const { Cell::new(false) };
     /// Class currently being emitted has a `static { }` body → `__cfEnsureStatic`.
     static HAS_STATIC_INIT: Cell<bool> = const { Cell::new(false) };
     static IN_STATIC_METHOD: Cell<bool> = const { Cell::new(false) };
     static IN_FUNCTION: Cell<u32> = const { Cell::new(0) };
+    static BREAK_TARGETS: RefCell<Vec<BreakTarget>> = const { RefCell::new(Vec::new()) };
+    static RETRY_TARGET: RefCell<Option<String>> = const { RefCell::new(None) };
+    static USES_LOCAL_BAG: Cell<bool> = const { Cell::new(false) };
+    static STATIC_INIT_FIELDS: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
     static LOOP_TMP: Cell<u32> = const { Cell::new(0) };
     /// Nesting depth of `<cfsetting enablecfoutputonly="true">` (lexical, compile-time).
     static OUTPUT_ONLY: Cell<u32> = const { Cell::new(0) };
@@ -52,6 +59,42 @@ thread_local! {
     static HAS_COMPUTED_CAPTURE: Cell<bool> = const { Cell::new(false) };
 }
 
+pub(super) fn with_mail_parts<R>(target: &str, emit: impl FnOnce() -> R) -> R {
+    let previous = MAIL_PARTS.with(|state| state.replace(Some(target.to_owned())));
+    let result = emit();
+    MAIL_PARTS.with(|state| state.replace(previous));
+    result
+}
+
+pub(super) fn mail_parts_target() -> Option<String> {
+    MAIL_PARTS.with(|state| state.borrow().clone())
+}
+
+pub(super) fn with_query_group<R>(group: Option<(&str, &str, &str)>, emit: impl FnOnce() -> R) -> R {
+    let group = group.map(|(query, first, last)| (query.to_owned(), first.to_owned(), last.to_owned()));
+    let previous = OUTPUT_GROUP.with(|state| state.replace(group));
+    let result = emit();
+    OUTPUT_GROUP.with(|state| state.replace(previous));
+    result
+}
+
+pub(super) fn query_group() -> Option<(String, String, String)> {
+    OUTPUT_GROUP.with(|state| state.borrow().clone())
+}
+
+pub(super) fn with_preserved_template_paths<R>(emit: impl FnOnce() -> R) -> R {
+    PRESERVE_TEMPLATE_PATHS.with(|state| {
+        let previous = state.replace(true);
+        let result = emit();
+        state.set(previous);
+        result
+    })
+}
+
+pub(super) fn preserves_template_paths() -> bool {
+    PRESERVE_TEMPLATE_PATHS.with(Cell::get)
+}
+
 /// CF identifier → canonical lowercase PHP identifier.
 /// CF is case-insensitive; recasing at transpile time means no runtime case-fold soup.
 /// `$` is a legal CF argument name (common for scope facades) but not a PHP variable
@@ -61,6 +104,10 @@ pub fn php_ident(cf_name: &str) -> String {
         return "__dollar".to_string();
     }
     let n = cf_name.to_lowercase();
+    // A template can define `variables.this`; PHP reserves `$this` for the receiver.
+    if n == "this" {
+        return "__cf_this".to_string();
+    }
     if n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return n;
     }
@@ -139,6 +186,18 @@ pub fn has_static_init() -> bool {
     HAS_STATIC_INIT.with(|c| c.get())
 }
 
+pub(super) fn with_static_init_fields<R>(fields: BTreeSet<String>, emit: impl FnOnce() -> R) -> R {
+    let previous = STATIC_INIT_FIELDS.with(|active| active.replace(fields));
+    let result = emit();
+    STATIC_INIT_FIELDS.with(|active| active.replace(previous));
+    result
+}
+
+pub(super) fn static_initializer_slot(name: &str) -> bool {
+    !is_local(name) && !is_formal(name)
+        && STATIC_INIT_FIELDS.with(|fields| fields.borrow().contains(&php_ident(name)))
+}
+
 pub fn with_static_method<R>(is_static: bool, f: impl FnOnce() -> R) -> R {
     IN_STATIC_METHOD.with(|c| {
         let previous = c.replace(is_static);
@@ -163,7 +222,7 @@ pub fn with_in_function_ret<R>(return_coerce: Option<String>, f: impl FnOnce() -
         let prev = c.get();
         c.set(prev + 1);
         RETURN_COERCE.with(|s| s.borrow_mut().push(return_coerce));
-        let out = f();
+        let out = with_break_target(false, f);
         RETURN_COERCE.with(|s| {
             s.borrow_mut().pop();
         });
@@ -172,17 +231,76 @@ pub fn with_in_function_ret<R>(return_coerce: Option<String>, f: impl FnOnce() -
     })
 }
 
+pub(super) fn with_break_target<R>(enabled: bool, emit: impl FnOnce() -> R) -> R {
+    if enabled {
+        return with_loop_break_target(None, emit);
+    }
+    let previous = BREAK_TARGETS.with(|targets| targets.take());
+    let result = with_retry_target(None, emit);
+    BREAK_TARGETS.with(|targets| targets.replace(previous));
+    result
+}
+
+struct BreakTarget {
+    is_loop: bool,
+    label: Option<String>,
+}
+
+fn with_jump_target<R>(target: BreakTarget, emit: impl FnOnce() -> R) -> R {
+    BREAK_TARGETS.with(|targets| targets.borrow_mut().push(target));
+    let result = emit();
+    BREAK_TARGETS.with(|targets| targets.borrow_mut().pop());
+    result
+}
+
+pub(super) fn with_loop_break_target<R>(label: Option<&str>, emit: impl FnOnce() -> R) -> R {
+    with_jump_target(BreakTarget { is_loop: true, label: label.map(str::to_owned) }, emit)
+}
+
+pub(super) fn with_switch_break_target<R>(emit: impl FnOnce() -> R) -> R {
+    with_jump_target(BreakTarget { is_loop: false, label: None }, emit)
+}
+
+pub(super) fn jump_level(label: Option<&str>, is_continue: bool) -> Option<usize> {
+    BREAK_TARGETS.with(|targets| {
+        targets.borrow().iter().rev().position(|target| match label {
+            Some(label) => target.label.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(label)),
+            None => !is_continue || target.is_loop,
+        }).map(|index| index + 1)
+    })
+}
+
+pub(super) fn with_retry_target<R>(label: Option<&str>, emit: impl FnOnce() -> R) -> R {
+    let previous = RETRY_TARGET.with(|target| target.replace(label.map(str::to_owned)));
+    let result = emit();
+    RETRY_TARGET.with(|target| target.replace(previous));
+    result
+}
+
+pub(super) fn retry_target() -> Option<String> {
+    RETRY_TARGET.with(|target| target.borrow().clone())
+}
+
 pub fn in_function() -> bool {
     IN_FUNCTION.with(|c| c.get() > 0)
 }
 
-pub(super) fn with_computed_capture<R>(enabled: bool, emit: impl FnOnce() -> R) -> R {
+pub(super) fn with_udf_scopes<R>(computed_capture: bool, local_bag: bool, emit: impl FnOnce() -> R) -> R {
     HAS_COMPUTED_CAPTURE.with(|flag| {
-        let previous = flag.replace(enabled);
-        let result = emit();
+        let previous = flag.replace(computed_capture);
+        let result = USES_LOCAL_BAG.with(|bag| {
+            let previous = bag.replace(local_bag);
+            let result = emit();
+            bag.set(previous);
+            result
+        });
         flag.set(previous);
         result
     })
+}
+
+pub(super) fn uses_local_bag() -> bool {
+    USES_LOCAL_BAG.with(Cell::get)
 }
 
 pub(super) fn has_computed_capture() -> bool {
@@ -431,7 +549,7 @@ pub fn app_namespace_for_file(file: &str) -> String {
     }
 }
 
-pub(super) fn strip_prefix_flexible(path: &Path, root: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_prefix_flexible(path: &Path, root: &Path) -> Option<PathBuf> {
     path.strip_prefix(root)
         .ok()
         .map(|p| p.to_path_buf())
@@ -463,14 +581,19 @@ fn package_dirs_only(parent: &Path) -> PathBuf {
 
 /// Absolute FQCN under `App\` from a CF dotted path (for `new`, `::class`, autoload).
 pub fn app_fqcn_from_cf_path(cf_path: &str) -> String {
-    let parts: Vec<&str> = cf_path
+    let mut parts: Vec<&str> = cf_path
         .split(['.', '/', '\\'])
         .filter(|p| !p.is_empty())
         .collect();
-    if parts.is_empty() {
+    let Some(leaf) = parts.pop() else {
         return "\\App\\Application".to_string();
+    };
+    let leaf = php_component_ident(leaf);
+    if parts.is_empty() {
+        format!("\\App\\{leaf}")
+    } else {
+        format!("\\App\\{}\\{leaf}", parts.join("\\"))
     }
-    format!("\\App\\{}", parts.join("\\"))
 }
 
 /// Absolute FQCN for `new` / `::class`. Bare CF names resolve in the current file's package.
@@ -504,9 +627,11 @@ fn app_type_in_namespace(cf_path: &str, namespace: &str) -> String {
         return linked_component_class(&mapped);
     }
     if parts.len() == 1 {
-        return format!("\\{}\\{}", namespace, php_ident(parts[0]));
+        return format!("\\{}\\{}", namespace, php_component_ident(&php_ident(parts[0])));
     }
-    format!("\\App\\{}", parts.iter().map(|part| php_ident(part)).collect::<Vec<_>>().join("\\"))
+    let package = parts[..parts.len() - 1].iter().map(|part| php_ident(part)).collect::<Vec<_>>();
+    let leaf = php_component_ident(&php_ident(parts[parts.len() - 1]));
+    format!("\\App\\{}\\{leaf}", package.join("\\"))
 }
 
 pub fn php_component_ident(stem: &str) -> String {
@@ -517,7 +642,15 @@ pub fn php_component_ident(stem: &str) -> String {
         if !suffix.eq_ignore_ascii_case(".template") { break; }
         logical = &logical[..split];
     }
-    php_declared_ident(logical)
+    let name = php_declared_ident(logical);
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("cf_")
+        || crate::runtime::PHP_RESERVED_CLASS_NAMES.split_ascii_whitespace().any(|word| word == lower)
+    {
+        format!("Cf_{name}")
+    } else {
+        name
+    }
 }
 
 /// Preserve the spelling of a statically known declaration while keeping it a legal PHP identifier.
@@ -543,12 +676,15 @@ pub fn linked_component_class(path: &str) -> String {
 
 #[derive(Default)]
 struct ComponentSymbols {
+    class: String,
     parent: Option<String>,
     methods: BTreeMap<String, MethodSymbol>,
+    method_values: BTreeSet<String>,
     properties: BTreeMap<String, String>,
     is_final: bool,
     implements_interfaces: bool,
     isolated_final: bool,
+    orm_properties: Vec<PropertyDecl>,
 }
 
 #[derive(Clone)]
@@ -567,12 +703,39 @@ pub(super) struct LinkedMethod {
 }
 
 fn component_symbols(class: &str, doc: &crate::ast::nodes::Document) -> ComponentSymbols {
-    use crate::ast::nodes::{AccessModifier, Document, Statement};
+    use crate::ast::nodes::{AccessModifier, Document, Expression, Statement};
+    use crate::ast::visitor::{walk_expression, Visitor};
+
+    #[derive(Default)]
+    struct ScopedMethodReads(BTreeSet<String>);
+    impl Visitor for ScopedMethodReads {
+        fn visit_expression(&mut self, expr: &Expression) {
+            if let Expression::Variable { scope, name, path, .. } = expr {
+                if path.is_empty() && scope.as_deref().is_none_or(|scope|
+                    matches!(scope.to_ascii_lowercase().as_str(), "variables" | "this")
+                ) {
+                    self.0.insert(php_ident(name));
+                }
+            }
+            if !matches!(expr, Expression::InlineComponent { .. }) {
+                walk_expression(self, expr);
+            }
+        }
+    }
+
     if let Document::Component { decl, .. } = doc {
         if let Statement::ComponentDecl { extends, implements, functions, properties, accessors, extra, .. } = decl.as_ref() {
             let namespace = class.trim_start_matches('\\').rsplit_once('\\').map_or("App", |(ns, _)| ns);
             let is_final = component_modifier(extra, "final");
+            let mut reads = ScopedMethodReads::default();
+            reads.visit_statement(decl);
+            let method_values = functions.iter().filter_map(|function| match function {
+                Statement::FunctionDecl { name, is_static: false, is_abstract: false, .. }
+                    if reads.0.contains(&php_ident(name)) => Some(php_ident(name)),
+                _ => None,
+            }).collect();
             let mut symbols = ComponentSymbols {
+                class: class.to_owned(),
                 parent: extends.as_deref().map(|path| app_type_in_namespace(path, namespace)),
                 methods: functions.iter().filter_map(|statement| match statement {
                     Statement::FunctionDecl { name, access, args, return_type, is_static, .. } => {
@@ -586,10 +749,16 @@ fn component_symbols(class: &str, doc: &crate::ast::nodes::Document) -> Componen
                     }
                     _ => None,
                 }).collect(),
+                method_values,
                 properties: BTreeMap::new(),
                 is_final,
                 implements_interfaces: !implements.is_empty(),
                 isolated_final: extends.is_none() && implements.is_empty() && is_final,
+                orm_properties: if component_modifier(extra, "persistent") || extra.contains_key("entityname") {
+                    properties.clone()
+                } else {
+                    Vec::new()
+                },
             };
             for property in properties {
                 let field = php_declared_ident(&property.name);
@@ -616,6 +785,37 @@ fn component_symbols(class: &str, doc: &crate::ast::nodes::Document) -> Componen
     ComponentSymbols::default()
 }
 
+pub(super) fn orm_property(class: &str, predicate: impl Fn(&PropertyDecl) -> bool) -> Option<PropertyDecl> {
+    component_symbol(class, "", |symbols, _| symbols.orm_properties.iter().find(|field| predicate(field)).cloned())
+}
+
+pub(super) fn orm_identifier_properties(class: &str) -> Vec<PropertyDecl> {
+    component_symbol(class, "", |symbols, _| {
+        let identifiers: Vec<_> = symbols.orm_properties.iter().filter(|field| {
+            field.extra.get("fieldtype").is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "id" | "rowid"))
+        }).cloned().collect();
+        (!identifiers.is_empty()).then_some(identifiers)
+    }).unwrap_or_default()
+}
+
+pub(super) fn orm_incoming_collections(target: &str) -> Vec<(String, PropertyDecl)> {
+    COMPONENTS.with(|index| {
+        let index = index.borrow();
+        index.values().flat_map(|symbols| {
+            let namespace = symbols.class.trim_start_matches('\\').rsplit_once('\\').map_or("App", |(ns, _)| ns);
+            symbols.orm_properties.iter().filter_map(move |field| {
+                let kind = field.extra.get("fieldtype")?.to_ascii_lowercase();
+                NON_OWNING_ORM_COLLECTIONS.contains(&kind.as_str()).then_some(())?;
+                let related = field.extra.get("cfc").or_else(|| field.extra.get("targetentity"))?;
+                app_type_in_namespace(related, namespace).eq_ignore_ascii_case(target)
+                    .then(|| (symbols.class.clone(), field.clone()))
+            })
+        }).collect()
+    })
+}
+
+const NON_OWNING_ORM_COLLECTIONS: [&str; 2] = ["one-to-many", "onetomany"];
+
 pub fn index_component_methods(class: &str, doc: &crate::ast::nodes::Document) {
     COMPONENTS.with(|index| index.borrow_mut().insert(class.to_ascii_lowercase(), component_symbols(class, doc)));
 }
@@ -634,9 +834,14 @@ pub fn current_component_method(method: &str) -> Option<String> {
     current_component_class().and_then(|class| component_method(&class, method))
 }
 
+pub(super) fn current_component_exports_method(method: &str) -> bool {
+    CURRENT_COMPONENT.with(|current| current.borrow().as_ref()
+        .is_some_and(|(_, symbols)| symbols.method_values.contains(&php_ident(method))))
+}
+
 pub fn component_modifier(extra: &BTreeMap<String, String>, key: &str) -> bool {
     extra.iter().any(|(name, value)| name.eq_ignore_ascii_case(key)
-        && matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
+        && matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
 }
 
 pub fn current_component_is_isolated_final() -> bool {

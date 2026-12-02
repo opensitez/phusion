@@ -182,7 +182,7 @@ final class Cache
         if ($raw === false) {
             return null;
         }
-        $rec = @\unserialize($raw, ['allowed_classes' => [\ArrayObject::class, \stdClass::class]]);
+        $rec = @\unserialize($raw, ['allowed_classes' => [ArrayValue::class, \stdClass::class]]);
         if (!\is_array($rec) || !isset($rec['id'], $rec['exp']) || !\array_key_exists('v', $rec)) {
             return null;
         }
@@ -254,6 +254,16 @@ final class Lock
      */
     public static function run(string $name, $timeoutSeconds, string $type, callable $body, string $scope = '')
     {
+        $release = self::acquire($name, $timeoutSeconds, $type, $scope);
+        try {
+            return $body();
+        } finally {
+            $release();
+        }
+    }
+
+    public static function acquire(string $name, $timeoutSeconds, string $type, string $scope = ''): \Closure
+    {
         $type = \strtolower($type !== '' ? $type : 'exclusive');
         if (!\in_array($type, ['exclusive', 'readonly'], true)) {
             throw new ExpressionException('cflock: invalid type ' . $type);
@@ -264,7 +274,7 @@ final class Lock
             $key .= ':' . \session_id();
         }
         if (isset(self::$held[$key])) {
-            return $body();
+            return static function (): void {};
         }
         $dir = \sys_get_temp_dir() . '/cf_locks';
         if (!\is_dir($dir)) {
@@ -285,13 +295,11 @@ final class Lock
             \usleep(5000);
         }
         self::$held[$key] = true;
-        try {
-            return $body();
-        } finally {
+        return static function () use ($key, $fh): void {
             unset(self::$held[$key]);
             \flock($fh, LOCK_UN);
             \fclose($fh);
-        }
+        };
     }
 
     /** @param int|float|string|null $timeout @return mixed */

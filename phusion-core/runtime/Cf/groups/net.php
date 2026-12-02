@@ -11,9 +11,8 @@ final class Http
     /**
      * @param array<string,mixed> $opts username, password, timeout, redirect, charset, getasbinary,
      *        file, path, useragent, throwonerror, params (list of [type,name,value])
-     * @return \ArrayObject<string,mixed>
      */
-    public static function run(string $method, string $url, array $opts = []): \ArrayObject
+    public static function run(string $method, string $url, array $opts = []): Struct
     {
         if (!\function_exists('curl_init')) {
             throw new ExpressionException('cfhttp requires the PHP cURL extension');
@@ -120,22 +119,22 @@ final class Http
         $err = \curl_error($ch);
         $headerSize = (int) \curl_getinfo($ch, CURLINFO_HEADER_SIZE);
         $code = (int) \curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        \curl_close($ch);
+        unset($ch);
 
         $out = [
-            'fileContent' => '', 'statusCode' => '', 'statuscode' => '', 'status_code' => 0,
-            'responseHeader' => [], 'header' => '', 'mimeType' => '',
+            'fileContent' => '', 'statusCode' => '', 'status_code' => 0,
+            'responseHeader' => new Struct(), 'header' => '', 'mimeType' => '',
             'charset' => '', 'errorDetail' => '', 'text' => true,
         ];
 
         if ($resp === false) {
-            $out['statusCode'] = $out['statuscode'] = 'Connection Failure';
+            $out['statusCode'] = 'Connection Failure';
             $out['fileContent'] = 'Connection Failure';
             $out['errorDetail'] = $err;
             if (self::truthy(self::atr($opts, 'throwonerror'))) {
                 throw new ExpressionException('cfhttp: ' . $err);
             }
-            return new \ArrayObject($out, \ArrayObject::ARRAY_AS_PROPS);
+            return new Struct($out);
         }
 
         $rawHeader = \substr((string) $resp, 0, $headerSize);
@@ -201,14 +200,14 @@ final class Http
 
         $status = \trim($code . ' ' . $explanation);
         $out = [
-            'fileContent' => $content, 'statusCode' => $status, 'statuscode' => $status, 'status_code' => $code,
-            'responseHeader' => $parsed, 'header' => $rawHeader, 'mimeType' => $mime,
+            'fileContent' => $content, 'statusCode' => $status, 'status_code' => $code,
+            'responseHeader' => new Struct($parsed), 'header' => $rawHeader, 'mimeType' => $mime,
             'charset' => $charset, 'errorDetail' => $code >= 400 ? $status : '', 'text' => !$binary,
         ];
         if ($code >= 400 && self::truthy(self::atr($opts, 'throwonerror'))) {
             throw new ExpressionException('cfhttp: ' . $status);
         }
-        return new \ArrayObject($out, \ArrayObject::ARRAY_AS_PROPS);
+        return new Struct($out);
     }
 
     /** @param array<string,mixed> $opts */
@@ -239,7 +238,7 @@ final class Mail
      * @param array<string,mixed> $attrs to, from, subject, type, cc, bcc, replyto, server, port, charset
      * @param array<int,array<string,mixed>> $params cfmailparam: file[,type,disposition,filename] or name+value (header)
      */
-    public static function send(array $attrs, string $body = '', array $params = []): bool
+    public static function send(array $attrs, string $body = '', array $params = [], array $parts = []): bool
     {
         $to = self::addr(self::atr($attrs, 'to', ''));
         $from = self::clean((string) self::atr($attrs, 'from', \ini_get('sendmail_from') ?: ''));
@@ -283,16 +282,13 @@ final class Mail
             }
         }
 
-        $ctype = ($isHtml ? 'text/html' : 'text/plain') . '; charset=' . $charset;
+        [$bodyHeaders, $message] = self::messageBody($body, $parts, $isHtml, $charset);
         if (!$files) {
-            $h[] = 'Content-Type: ' . $ctype;
-            $h[] = 'Content-Transfer-Encoding: quoted-printable';
-            $message = \quoted_printable_encode($body);
+            $h = [...$h, ...$bodyHeaders];
         } else {
-            $b = '=_cf_' . \md5(\uniqid('', true));
+            $b = '=_cf_' . \bin2hex(\random_bytes(16));
             $h[] = 'Content-Type: multipart/mixed; boundary="' . $b . '"';
-            $message = '--' . $b . "\r\n" . 'Content-Type: ' . $ctype . "\r\n"
-                . "Content-Transfer-Encoding: quoted-printable\r\n\r\n" . \quoted_printable_encode($body) . "\r\n";
+            $message = '--' . $b . "\r\n" . \implode("\r\n", $bodyHeaders) . "\r\n\r\n" . $message . "\r\n";
             foreach ($files as $p) {
                 $path = (string) self::atr($p, 'file');
                 $fname = self::clean((string) self::atr($p, 'filename', \basename($path)));
@@ -342,6 +338,47 @@ final class Mail
         }
 
         return @\mail($to, $subject, $message, \implode("\r\n", $h));
+    }
+
+    private static function messageBody(string $body, array $parts, bool $isHtml, string $charset): array
+    {
+        $encode = static function (string $type, string $text, string $encoding): array {
+            return [
+                ['Content-Type: ' . $type . '; charset=' . self::clean($encoding),
+                    'Content-Transfer-Encoding: quoted-printable'],
+                \quoted_printable_encode($text),
+            ];
+        };
+        if ($parts === []) {
+            return $encode($isHtml ? 'text/html' : 'text/plain', $body, $charset);
+        }
+        $entities = [];
+        foreach ($parts as $part) {
+            $type = match (\strtolower((string) self::atr($part, 'type', 'text/plain'))) {
+                'text', 'plain' => 'text/plain',
+                'html' => 'text/html',
+                default => (string) self::atr($part, 'type', 'text/plain'),
+            };
+            if (!\preg_match('~^[a-z0-9!#$&^_.+*-]+/[a-z0-9!#$&^_.+*-]+$~iD', $type)) {
+                throw new ExpressionException('cfmailpart: invalid media type');
+            }
+            $text = (string) self::atr($part, 'body', '');
+            $width = (int) self::atr($part, 'wraptext', 0);
+            if ($width > 0) {
+                $text = \wordwrap($text, $width, "\r\n");
+            }
+            $entities[] = $encode($type, $text, (string) self::atr($part, 'charset', $charset));
+        }
+        if (\count($entities) === 1) {
+            return $entities[0];
+        }
+        $boundary = '=_cf_alt_' . \bin2hex(\random_bytes(16));
+        $message = '';
+        foreach ($entities as [$headers, $text]) {
+            $message .= '--' . $boundary . "\r\n" . \implode("\r\n", $headers) . "\r\n\r\n" . $text . "\r\n";
+        }
+        return [['Content-Type: multipart/alternative; boundary="' . $boundary . '"'],
+            $message . '--' . $boundary . "--\r\n"];
     }
 
     /**
@@ -461,7 +498,7 @@ abstract class Mailbox
     /**
      * @param array<string,mixed> $attrs server, port, username, password, secure/ssl/tls, validatecert,
      *        folder, connection, attachmentpath, maxrows, startrow, messagenumber, uid
-     * @return mixed list of \ArrayObject rows, bool, or connection
+     * @return mixed list of ArrayValue rows, bool, or connection
      */
     public static function run(string $action, array $attrs = [])
     {
@@ -574,7 +611,7 @@ abstract class Mailbox
         return $start <= $end ? \range($start, $end) : [];
     }
 
-    /** @param mixed $c @param array<string,mixed> $attrs @return \ArrayObject[] */
+    /** @param mixed $c @param array<string,mixed> $attrs @return ArrayValue[] */
     private static function fetch($c, array $attrs, bool $withBody): array
     {
         $dir = (string) self::atr($attrs, 'attachmentpath', '');
@@ -617,7 +654,7 @@ abstract class Mailbox
                 $row['ATTACHMENTS'] = \implode("\t", $b['names']);
                 $row['ATTACHMENTFILES'] = \implode("\t", $b['files']);
             }
-            $rows[] = new \ArrayObject($row, \ArrayObject::ARRAY_AS_PROPS);
+            $rows[] = new ArrayValue($row, true);
         }
         return $rows;
     }
@@ -702,7 +739,7 @@ final class Imap extends Mailbox
                 foreach ((array) \imap_list($c, self::spec($attrs), '*') as $full) {
                     $n = (string) \substr((string) $full, (int) \strpos((string) $full, '}') + 1);
                     $n = \function_exists('mb_convert_encoding') ? \mb_convert_encoding($n, 'UTF-8', 'UTF7-IMAP') : $n;
-                    $rows[] = new \ArrayObject(['NAME' => $n, 'FULLNAME' => $full], \ArrayObject::ARRAY_AS_PROPS);
+                    $rows[] = new ArrayValue(['NAME' => $n, 'FULLNAME' => $full], true);
                 }
                 return $rows;
             case 'createfolder':

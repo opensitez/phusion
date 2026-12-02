@@ -14,6 +14,9 @@ use include_dir::{include_dir, Dir, File};
 /// Full Cf runtime tree baked into the binary.
 pub static CF_RUNTIME: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/runtime/Cf");
 
+pub(crate) const PHP_RESERVED_CLASS_NAMES: &str =
+    include_str!("../runtime/Cf/php-reserved-class-names.txt");
+
 /// Load order for groups (dependencies first). Keep in sync with `bootstrap.php` `$all`.
 pub const GROUP_ORDER: &[&str] = &[
     "core",
@@ -91,6 +94,10 @@ pub fn inline_groups(groups: &[&str]) -> String {
     let mut out = String::from(
         "<?php\n// Cf runtime (embedded groups, inline mode) — load at most once per request\nnamespace Cf {\nif (!\\defined('CF_RUNTIME_LOADED')) {\n\\define('CF_RUNTIME_LOADED', 1);\n// Optional Composer libs (dompdf, phpspreadsheet, …)\nforeach ([\\dirname(__DIR__) . '/vendor/autoload.php', __DIR__ . '/vendor/autoload.php', __DIR__ . '/Cf/vendor/autoload.php'] as $__cfAutoload) {\n    if (\\is_file($__cfAutoload)) { require_once $__cfAutoload; break; }\n}\nunset($__cfAutoload);\n",
     );
+    if resolved.contains(&"app") {
+        let names = PHP_RESERVED_CLASS_NAMES.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        out.push_str(&format!("\\define('PHUSION_PHP_RESERVED_CLASS_NAMES', '{names}');\n"));
+    }
     for g in resolved {
         // ORM HQL translator companion (tokenizer/rewrite) before orm façade
         if g == "orm" {

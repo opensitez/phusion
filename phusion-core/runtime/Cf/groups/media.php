@@ -107,7 +107,6 @@ final class Image
         \ob_start();
         \imagepng($img);
         $bin = \ob_get_clean();
-        \imagedestroy($img);
         return $bin === false ? '' : $bin;
     }
 
@@ -121,7 +120,6 @@ final class Image
         }
         $img = self::load($src);
         $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
-        \imagedestroy($img);
         return $ok;
     }
 
@@ -134,7 +132,6 @@ final class Image
             $img = self::load($src);
             $w = \imagesx($img);
             $h = \imagesy($img);
-            \imagedestroy($img);
             return [
                 'width' => $w,
                 'height' => $h,
@@ -178,8 +175,6 @@ final class Image
             // overwrite source when no destination
             $ok = self::save($out, (string) $src, (string) self::atr($attrs, 'format', ''));
         }
-        \imagedestroy($img);
-        \imagedestroy($out);
         return $ok;
     }
 
@@ -204,8 +199,6 @@ final class Image
         \imagesavealpha($out, true);
         \imagecopy($out, $img, 0, 0, $x, $y, $width, $height);
         $ok = self::save($out, $dest, (string) self::atr($attrs, 'format', ''));
-        \imagedestroy($img);
-        \imagedestroy($out);
         return $ok;
     }
 
@@ -219,10 +212,6 @@ final class Image
         $bg = \imagecolorallocatealpha($img, 0, 0, 0, 127);
         $out = \imagerotate($img, $angle, $bg);
         $ok = self::save($out, $dest, (string) self::atr($attrs, 'format', ''));
-        \imagedestroy($img);
-        if ($out) {
-            \imagedestroy($out);
-        }
         return $ok;
     }
 
@@ -248,7 +237,6 @@ final class Image
             \imagerectangle($img, $i, $i, $w - 1 - $i, $h - 1 - $i, $c);
         }
         $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
-        \imagedestroy($img);
         return $ok;
     }
 
@@ -262,7 +250,6 @@ final class Image
             \imagefilter($img, IMG_FILTER_GRAYSCALE);
         }
         $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
-        \imagedestroy($img);
         return $ok;
     }
 
@@ -279,7 +266,6 @@ final class Image
             }
         }
         $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
-        \imagedestroy($img);
         return $ok;
     }
 
@@ -294,7 +280,6 @@ final class Image
             \imagefilter($img, IMG_FILTER_SMOOTH, -8);
         }
         $ok = self::save($img, $dest, (string) self::atr($attrs, 'format', ''));
-        \imagedestroy($img);
         return $ok;
     }
 
@@ -309,7 +294,6 @@ final class Image
         \ob_start();
         \imagepng($img);
         $bin = \ob_get_clean();
-        \imagedestroy($img);
         return $bin === false ? '' : $bin;
     }
 
@@ -338,7 +322,6 @@ final class Image
         if ($dest !== '') {
             self::save($img, $dest, 'png');
         }
-        \imagedestroy($img);
         return $text;
     }
 
@@ -657,7 +640,6 @@ function image_new($width, $height, $canvasColor = 'white')
     \ob_start();
     \imagepng($img);
     $bin = \ob_get_clean();
-    \imagedestroy($img);
     return $bin === false ? '' : $bin;
 }
 
@@ -731,12 +713,10 @@ function image_crop($source, $x, $y, $width, $height): string
         $out = \imagecreatetruecolor($w, $h);
         \imagecopy($out, $gd, 0, 0, $x, $y, $w, $h);
     }
-    \imagedestroy($gd);
     if ($out === false) {
         throw new ExpressionException('imageCrop failed');
     }
     $bin = image_gd_to_png($out);
-    \imagedestroy($out);
     return $bin;
 }
 
@@ -745,11 +725,9 @@ function image_rotate($source, $angle = 90): string
     $gd = image_load_gd($source);
     $bg = \imagecolorallocatealpha($gd, 0, 0, 0, 127);
     $out = \imagerotate($gd, 0 - (float) $angle, $bg); // CF clockwise
-    \imagedestroy($gd);
     if ($out === false) {
         throw new ExpressionException('imageRotate failed');
     }
     $bin = image_gd_to_png($out);
-    \imagedestroy($out);
     return $bin;
 }

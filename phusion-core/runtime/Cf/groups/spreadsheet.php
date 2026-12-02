@@ -10,7 +10,7 @@ namespace Cf;
  * CF spreadsheet object — wraps \PhpOffice\PhpSpreadsheet\Spreadsheet workbook.
  * ArrayAccess for a few CF-ish keys; prefer Spreadsheet::* helpers.
  */
-final class SpreadsheetBook extends \ArrayObject
+final class SpreadsheetBook extends ArrayValue
 {
     public \PhpOffice\PhpSpreadsheet\Spreadsheet $book;
     public bool $xlsx;
@@ -24,7 +24,7 @@ final class SpreadsheetBook extends \ArrayObject
             'xlsx' => $xlsx,
             'sheetcount' => $book->getSheetCount(),
             'activesheetname' => $book->getActiveSheet()->getTitle(),
-        ], \ArrayObject::ARRAY_AS_PROPS);
+        ], true);
     }
 
     public function refreshMeta(): void
@@ -1362,7 +1362,7 @@ final class Spreadsheet
                 return $book;
             }
             // treat as query-like
-            if (\is_array($val) || $val instanceof \ArrayObject) {
+            if (\is_array($val) || $val instanceof ArrayValue) {
                 $book = self::createNew(self::atr($attrs, 'sheetname', 'Sheet1'), true);
                 self::addRows($book, $val, 1, 1, false);
                 return $book;
@@ -1570,7 +1570,7 @@ final class Spreadsheet
         if (\array_is_list($arr)) {
             $out = [];
             foreach ($arr as $row) {
-                if (\is_array($row) || $row instanceof \ArrayObject) {
+                if (\is_array($row) || $row instanceof ArrayValue) {
                     $out[] = \array_values(as_array($row));
                 } else {
                     $out[] = [$row];
@@ -1648,7 +1648,7 @@ final class Spreadsheet
             return [];
         }
         $list = [];
-        if (\is_array($datatype) || $datatype instanceof \ArrayObject) {
+        if (\is_array($datatype) || $datatype instanceof ArrayValue) {
             foreach (as_array($datatype) as $item) {
                 $list[] = self::parseDatatypeExpression((string) $item);
             }

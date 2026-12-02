@@ -23,7 +23,7 @@ struct Args {
     #[arg(long)]
     assets: bool,
 
-    /// Copy all non-.cfm/.cfc files (implies --assets coverage + everything else)
+    /// Copy all files except CFML sources and excluded directories (implies --assets)
     #[arg(long)]
     all: bool,
 

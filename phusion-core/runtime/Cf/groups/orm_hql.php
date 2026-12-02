@@ -78,6 +78,7 @@ final class OrmHql
     ): array {
         self::rejectUnsupported($hql);
 
+        [$hql, $fetchJoins] = self::rewriteFetchJoins($hql);
         $tokens = self::tokenize($hql);
         $tokens = self::rewriteEntities($tokens, $aliases);
         $tokens = self::rewritePositionalParams($tokens);
@@ -94,6 +95,7 @@ final class OrmHql
 
         $selectless = (bool) \preg_match('/^FROM\\b/i', \ltrim($dql));
         $dql = self::ensureSelect($dql);
+        $dql = self::selectFetchAliases($dql, $fetchJoins);
         $dql = self::rewriteCountStar($dql);
         $dql = self::rewriteHibernateFunctions($dql);
         $dql = self::ensureUpdateDeleteAlias($dql);
@@ -117,6 +119,7 @@ final class OrmHql
             'aggregate' => $aggregate,
             'map' => $map['map'] ?? false,
             'keys' => $map['keys'] ?? [],
+            'entity_projections' => $map['entity_projections'] ?? [],
         ];
         if (isset($limitMeta['maxresults'])) {
             $meta['maxresults'] = $limitMeta['maxresults'];
@@ -126,6 +129,45 @@ final class OrmHql
         }
 
         return ['dql' => \trim($dql), 'meta' => $meta];
+    }
+
+    /** Doctrine fetches a joined relation when the joined alias is selected. */
+    private static function rewriteFetchJoins(string $hql): array
+    {
+        $joins = [];
+        $sequence = 0;
+        $pattern = '/\bJOIN\s+FETCH\s+(([A-Za-z_]\w*)\.[A-Za-z_]\w*)(?:\s+(?:AS\s+)?'
+            . '((?!(?:WHERE|WITH|ON|LEFT|RIGHT|JOIN|INNER|OUTER|GROUP|ORDER|HAVING)\b)[A-Za-z_]\w*))?/i';
+        $hql = self::pregReplaceOutside($hql, $pattern, static function ($match) use (&$joins, &$sequence, $hql) {
+            $alias = $match[3] ?? null;
+            if ($alias === null) {
+                do {
+                    $alias = 'cfFetch' . ++$sequence;
+                } while (\preg_match('/\b' . $alias . '\b/i', $hql));
+            }
+            $joins[$alias] = $match[2];
+            return 'JOIN ' . $match[1] . ' ' . $alias;
+        });
+        return [$hql, $joins];
+    }
+
+    private static function selectFetchAliases(string $dql, array $joins): string
+    {
+        if ($joins === [] || !\preg_match('/^SELECT\s+(?:DISTINCT\s+)?([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+FROM\b/i',
+            $dql, $match, \PREG_OFFSET_CAPTURE)) {
+            return $dql;
+        }
+        [$selection, $start] = $match[1];
+        $selected = \preg_split('/\s*,\s*/', \strtolower($selection));
+        $fetches = '';
+        foreach ($joins as $alias => $parent) {
+            $key = \strtolower($alias);
+            if (\in_array(\strtolower($parent), $selected, true) && !\in_array($key, $selected, true)) {
+                $selected[] = $key;
+                $fetches .= ', ' . $alias;
+            }
+        }
+        return \substr_replace($dql, $fetches, $start + \strlen($selection), 0);
     }
 
     private static function normalize(string $hql): string
@@ -900,6 +942,7 @@ final class OrmHql
         }
         $selectParts = [];
         $keys = [];
+        $entityProjections = [];
         foreach ($parts as $idx => $part) {
             $part = \trim($part);
             $alias = null;
@@ -917,6 +960,9 @@ final class OrmHql
             }
             $keys[] = $alias;
             $selectParts[] = $expr . ' AS ' . $alias;
+            if (\preg_match('/^[a-z_]\w*$/iD', $expr)) {
+                $entityProjections[$alias] = $expr;
+            }
         }
 
         // Replace from start of SELECT … NEW Map(…) through closing paren
@@ -927,7 +973,7 @@ final class OrmHql
         $afterClose = \substr($hql, $close + 1);
         $hql = $selectPrefix . \implode(', ', $selectParts) . $afterClose;
         $hql = self::normalize($hql);
-        return ['hql' => $hql, 'map' => true, 'keys' => $keys];
+        return ['hql' => $hql, 'map' => true, 'keys' => $keys, 'entity_projections' => $entityProjections];
     }
 
     /** @return list<string> */
@@ -1327,7 +1373,7 @@ final class OrmHql
                 while ($j < $n && (\ctype_alnum($hql[$j]) || $hql[$j] === '_')) {
                     $j++;
                 }
-                $out[] = ['t' => 'named', 'v' => \substr($hql, $i, $j - $i)];
+                $out[] = ['t' => 'named', 'v' => \strtolower(\substr($hql, $i, $j - $i))];
                 $i = $j;
                 continue;
             }
@@ -1662,6 +1708,234 @@ final class OrmHql
             $s .= $tok['v'];
         }
         return \trim(\preg_replace('/\\s+/', ' ', $s) ?? $s);
+    }
+
+    /** A Hibernate path to a related identifier can read the owning foreign key directly. */
+    public static function rewriteAssociationIdentifiers(string $dql, \Doctrine\ORM\EntityManagerInterface $em): string
+    {
+        $dql = self::rewriteImplicitAssociationQueries($dql, $em);
+        $tokens = self::tokenize($dql);
+        $paths = [];
+        foreach ($tokens as $index => $token) {
+            if ($token['t'] === 'ident' && \preg_match('/^(\w+)\.(\w+)\.(\w+)$/D', $token['v'], $path)) {
+                $paths[$index] = \array_slice($path, 1);
+            }
+        }
+        if ($paths === []) {
+            return $dql;
+        }
+
+        $classes = self::aliasMetadata($tokens, $em);
+        foreach ($paths as $index => [$alias, $field, $identifier]) {
+            $owner = $classes[$alias] ?? null;
+            if ($owner === null || !$owner->hasAssociation($field)) {
+                continue;
+            }
+            $association = $owner->getAssociationMapping($field);
+            if (!$association->isToOneOwningSide()) {
+                continue;
+            }
+            $target = $em->getClassMetadata($association->targetEntity);
+            if ($target->hasField($identifier) && $target->isIdentifier($identifier)) {
+                $tokens[$index]['v'] = "IDENTITY($alias.$field, '$identifier')";
+            }
+        }
+        return self::joinTokens($tokens);
+    }
+
+    private static function aliasMetadata(array $tokens, \Doctrine\ORM\EntityManagerInterface $em): array
+    {
+        $significant = \array_values(\array_filter($tokens, static fn ($token) => $token['t'] !== 'ws'));
+        $classes = [];
+        foreach ($significant as $index => $token) {
+            if ($token['t'] !== 'ident' || !\in_array(\strtolower($token['v']), ['from', 'join', 'update'], true)) {
+                continue;
+            }
+            $target = $significant[$index + 1] ?? null;
+            $alias = $significant[$index + 2] ?? null;
+            if ($alias !== null && \strcasecmp($alias['v'], 'as') === 0) {
+                $alias = $significant[$index + 3] ?? null;
+            }
+            if (($target['t'] ?? null) !== 'ident' || ($alias['t'] ?? null) !== 'ident'
+                || \in_array(\strtolower($alias['v']), self::KEYWORDS, true)) {
+                continue;
+            }
+            $class = \ltrim($target['v'], '\\');
+            if (\str_contains($class, '.')) {
+                [$owner, $field] = \explode('.', $class, 2);
+                $parent = $classes[$owner] ?? null;
+                $class = $parent?->hasAssociation($field) ? $parent->getAssociationTargetClass($field) : '';
+            }
+            $name = $alias['v'];
+            $metadata = $class !== '' && \class_exists($class, false) ? $em->getClassMetadata($class) : null;
+            $classes[$name] = \array_key_exists($name, $classes) && $classes[$name] !== $metadata ? null : $metadata;
+        }
+        return $classes;
+    }
+
+    /** Project entity identifiers as scalars so each NEW MAP row can carry a managed reference. */
+    public static function rewriteMapEntityProjections(
+        string $dql,
+        array $projections,
+        \Doctrine\ORM\EntityManagerInterface $em
+    ): array {
+        if ($projections === []) {
+            return [$dql, []];
+        }
+        $classes = self::aliasMetadata(self::tokenize($dql), $em);
+        $entityColumns = [];
+        $sequence = 0;
+        foreach ($projections as $key => $alias) {
+            $metadata = $classes[$alias] ?? null;
+            if ($metadata === null) {
+                continue;
+            }
+            $fields = [];
+            $columns = [];
+            foreach ($metadata->getIdentifierFieldNames() as $field) {
+                do {
+                    $column = 'cfMapId' . ++$sequence;
+                } while (\stripos($dql, $column) !== false);
+                $fields[$field] = $column;
+                $expression = $metadata->hasAssociation($field) ? "IDENTITY($alias.$field)" : "$alias.$field";
+                $columns[] = "$expression AS $column";
+            }
+            $match = '/\b' . \preg_quote($alias, '/') . '\s+AS\s+' . \preg_quote($key, '/') . '\b/i';
+            $replaced = false;
+            $dql = self::pregReplaceOutside($dql, $match, static function (array $part) use (&$replaced, $columns): string {
+                if ($replaced) {
+                    return $part[0];
+                }
+                $replaced = true;
+                return \implode(', ', $columns);
+            });
+            if ($replaced) {
+                $entityColumns[$key] = [$metadata->getName(), $fields];
+            }
+        }
+        return [$dql, $entityColumns];
+    }
+
+    private static function rewriteImplicitAssociationQueries(string $dql, \Doctrine\ORM\EntityManagerInterface $em): string
+    {
+        if (!\str_contains($dql, '.') && \stripos($dql, 'exists') === false) {
+            return $dql;
+        }
+        $tokens = self::tokenize($dql);
+        $declaredAliases = [];
+        self::replaceOutsideStrings($dql, static function (string $chunk) use (&$declaredAliases): string {
+            \preg_match_all('~\b(?:FROM|JOIN)\s+[\w.\\\\]+\s+(?:AS\s+)?([a-z_]\w*)~i', $chunk, $matches);
+            foreach ($matches[1] as $alias) {
+                $declaredAliases[\strtolower($alias)] = true;
+            }
+            return $chunk;
+        });
+        $scopes = [];
+        $previous = '';
+        $sequence = 0;
+        $allocateAlias = static function () use ($dql, &$sequence): string {
+            do {
+                $alias = 'cfAssociation' . ++$sequence;
+            } while (\stripos($dql, $alias) !== false);
+            return $alias;
+        };
+
+        foreach ($tokens as $index => $token) {
+            if ($token['t'] === 'ws') {
+                continue;
+            }
+            $word = \strtolower($token['v']);
+            if ($word === '(') {
+                $scopes[] = $previous === 'exists' ? $index + 1 : null;
+            } elseif ($word === ')' && ($start = \array_pop($scopes)) !== null) {
+                $query = self::joinTokens(\array_slice($tokens, $start, $index - $start));
+                $lowered = self::rewriteSingleRootQuery($query, $em, $allocateAlias, $declaredAliases, true);
+                if ($lowered !== $query) {
+                    $tokens[$start]['v'] = $lowered;
+                    for ($i = $start + 1; $i < $index; $i++) {
+                        $tokens[$i]['v'] = '';
+                    }
+                }
+            }
+            $previous = $word;
+        }
+        return self::rewriteSingleRootQuery(self::joinTokens($tokens), $em, $allocateAlias, $declaredAliases, false);
+    }
+
+    /** Lower implicit association joins in a single-root SELECT with an optional WHERE clause. */
+    private static function rewriteSingleRootQuery(
+        string $query,
+        \Doctrine\ORM\EntityManagerInterface $em,
+        callable $allocateAlias,
+        array $declaredAliases,
+        bool $exists
+    ): string {
+        if (!\preg_match(
+            '~^SELECT\s+(?<projection>(?:DISTINCT\s+)?[\w.]+)(?<resultAlias>\s+AS\s+\w+)?\s+FROM\s+(?<class>[\w\\\\]+)\s+(?:AS\s+)?(?<alias>[a-z_]\w*)(?<condition>\s+WHERE\b.*)?$~is',
+            $query,
+            $parts,
+            PREG_UNMATCHED_AS_NULL
+        ) || !\class_exists($parts['class'], false)) {
+            return $query;
+        }
+        if (!$exists && \preg_match('/\(\s*SELECT\b/i', $parts['condition'] ?? '')) {
+            return $query;
+        }
+
+        $class = $parts['class'];
+        $sourceAlias = $parts['alias'];
+        $root = $em->getClassMetadata($class);
+        // Doctrine's parser uses a single alias registry even for sibling subqueries.
+        $alias = $exists ? $allocateAlias() : $sourceAlias;
+        $joins = [];
+        $lowerPaths = static function (string $expression) use ($em, $sourceAlias, $alias, $root, &$joins, $allocateAlias, $declaredAliases): string {
+            $tokens = self::tokenize($expression);
+            foreach ($tokens as &$token) {
+                if ($token['t'] !== 'ident' || \in_array(\strtolower($token['v']), self::KEYWORDS, true)) {
+                    continue;
+                }
+                $path = \explode('.', $token['v']);
+                if (\strcasecmp($path[0], $sourceAlias) === 0) {
+                    \array_shift($path);
+                } elseif (isset($declaredAliases[\strtolower($path[0])])) {
+                    continue;
+                }
+                $owner = $alias;
+                $type = $root;
+                while (\count($path) > 1 && $type->hasAssociation($path[0])) {
+                    $field = \array_shift($path);
+                    $association = $type->getAssociationMapping($field);
+                    $type = $em->getClassMetadata($association->targetEntity);
+                    $associationPath = $owner . '.' . $field;
+                    if (\count($path) === 1 && $association->isToOneOwningSide()
+                        && $type->hasField($path[0]) && $type->isIdentifier($path[0])) {
+                        $token['v'] = "IDENTITY($associationPath, '$path[0]')";
+                        continue 2;
+                    }
+                    $joins[$associationPath] ??= $allocateAlias();
+                    $owner = $joins[$associationPath];
+                }
+                if ($path === []) {
+                    $token['v'] = $alias;
+                } elseif (\count($path) === 1 && ($type->hasField($path[0]) || $type->hasAssociation($path[0]))) {
+                    $token['v'] = $owner . '.' . $path[0];
+                }
+            }
+            unset($token);
+            return self::joinTokens($tokens);
+        };
+
+        $select = $lowerPaths($parts['projection']);
+        if (!$exists) {
+            $select .= $parts['resultAlias'] ?? '';
+        }
+        $condition = $lowerPaths($parts['condition'] ?? '');
+        $from = ' FROM ' . $class . ' ' . $alias;
+        foreach ($joins as $path => $joinAlias) {
+            $from .= ' JOIN ' . $path . ' ' . $joinAlias;
+        }
+        // A projection alias has no effect on EXISTS. Doctrine rejects AS on a simple path here.
+        return 'SELECT ' . $select . $from . ($condition === '' ? '' : ' ' . $condition);
     }
 
     public static function ensureSelect(string $dql): string

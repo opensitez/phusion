@@ -4,6 +4,62 @@
  */
 namespace Cf;
 
+/** A timeout body keeps the caller's PHP frame. Ticks enforce the deadline in that frame. */
+final class RequestDeadline
+{
+    private ?float $expires = null;
+
+    public function __construct(private mixed $duration)
+    {
+        if ($duration === null) {
+            return;
+        }
+        $seconds = \is_numeric($duration) ? (float) $duration : timespan_to_seconds($duration);
+        if ($seconds !== null && $seconds > 0) {
+            $this->expires = \hrtime(true) + $seconds * 1_000_000_000;
+            \register_tick_function([$this, 'check']);
+        }
+    }
+
+    public function check(): void
+    {
+        if ($this->expires !== null && \hrtime(true) >= $this->expires) {
+            throw new DeadlineExceeded($this);
+        }
+    }
+
+    public function close(): void
+    {
+        if ($this->expires !== null) {
+            $this->expires = null;
+            \unregister_tick_function([$this, 'check']);
+        }
+    }
+
+    public function handle(\Throwable $error, $onTimeout, $onError): void
+    {
+        $this->close();
+        if ($error instanceof DeadlineExceeded) {
+            if ($error->deadline !== $this || $onTimeout === null) {
+                throw $error;
+            }
+            apply($onTimeout, [$this->duration]);
+        } elseif ($onError !== null) {
+            apply($onError, [Exception::info($error)]);
+        } else {
+            throw $error;
+        }
+    }
+}
+
+final class DeadlineExceeded extends \RuntimeException
+{
+    public function __construct(public readonly RequestDeadline $deadline)
+    {
+        parent::__construct('cftimeout exceeded its time limit');
+    }
+}
+
 final class Thread
 {
     use Attrs;
@@ -17,17 +73,22 @@ final class Thread
         return PHP_SAPI === 'cli' && \function_exists('pcntl_fork') && \function_exists('pcntl_waitpid');
     }
 
-    /** @param array<string,mixed> $attrs @return \ArrayObject<string,mixed> the thread scope */
-    public static function run(string $name, callable $body, array $attrs = []): \ArrayObject
+    public static function isCurrent(): bool
+    {
+        return isset($GLOBALS['cfthread']) || JavaScheduledJob::isRunningInCurrentFiber();
+    }
+
+    /** @param array<string,mixed> $attrs @return ArrayValue<string,mixed> the thread scope */
+    public static function run(string $name, callable $body, array $attrs = []): ArrayValue
     {
         $name = $name !== '' ? $name : 'thread_' . (++self::$seq);
         if (isset(self::$reg[$name]) && self::poll($name)) {
             throw new ExpressionException('cfthread: thread "' . $name . '" is already running');
         }
-        $bag = new \ArrayObject([
+        $bag = new ArrayValue([
             'name' => $name, 'status' => 'RUNNING', 'attributes' => $attrs,
             'output' => '', 'error' => null, 'starttime' => \microtime(true), 'elapsedtime' => 0,
-        ], \ArrayObject::ARRAY_AS_PROPS);
+        ], true);
         $GLOBALS['cf_thread_scopes'][$name] = $bag;
         self::$reg[$name] = ['pid' => 0, 'tmp' => '', 'done' => false];
 
@@ -107,11 +168,17 @@ final class Thread
 
     public static function sleep($ms): void
     {
-        \usleep(\max(0, (int) $ms) * 1000);
+        $seconds = \max(0, (int) $ms) / 1000;
+        if (JavaScheduledJob::isRunningInCurrentFiber()) {
+            \Fiber::suspend($seconds);
+            return;
+        }
+        \usleep((int) ($seconds * 1000000));
+        JavaScheduledExecutor::runDue();
     }
 
-    /** @return \ArrayObject<string,mixed> */
-    public static function scope(string $name): \ArrayObject
+    /** @return ArrayValue<string,mixed> */
+    public static function scope(string $name): ArrayValue
     {
         self::assertKnown($name);
         return $GLOBALS['cf_thread_scopes'][$name];
@@ -167,7 +234,7 @@ final class Thread
         $tmp = self::$reg[$name]['tmp'];
         self::$reg[$name]['done'] = true;
         $data = $tmp !== '' && \is_file($tmp)
-            ? @\unserialize((string) \file_get_contents($tmp), ['allowed_classes' => [\ArrayObject::class, \stdClass::class]])
+            ? @\unserialize((string) \file_get_contents($tmp), ['allowed_classes' => [ArrayValue::class, \stdClass::class]])
             : false;
         if ($tmp !== '') {
             @\unlink($tmp);
@@ -183,7 +250,7 @@ final class Thread
     }
 
     /** @param array<string,mixed> $attrs */
-    private static function execute(callable $body, \ArrayObject $bag, array $attrs): void
+    private static function execute(callable $body, ArrayValue $bag, array $attrs): void
     {
         $had = \array_key_exists('cfthread', $GLOBALS);
         $prev = $had ? $GLOBALS['cfthread'] : null;
@@ -343,4 +410,225 @@ function run_async($callback, $timeoutMs = 1000): Future
         throw new ExpressionException('runAsync: callback required');
     }
     return Future::start($callback, (int) $timeoutMs);
+}
+
+final class JavaThread
+{
+    public function currentThread(): self
+    {
+        return $this;
+    }
+
+    public function hashCode(): int
+    {
+        return \getmypid();
+    }
+
+    public function getName(): string
+    {
+        return $GLOBALS['cfthread']['name'] ?? 'main';
+    }
+
+    public function sleep(int $milliseconds): void
+    {
+        Thread::sleep($milliseconds);
+    }
+}
+
+final class JavaDynamicProxy
+{
+    public function __construct(private object $target)
+    {
+    }
+
+    public function __call(string $method, array $args): mixed
+    {
+        return invoke_method($this->target, $method, $args);
+    }
+}
+
+function create_dynamic_proxy($target, $interfaces): JavaDynamicProxy
+{
+    if (\is_string($target)) {
+        $target = create_component($target);
+    }
+    if (!\is_object($target)) {
+        throw new ExpressionException('createDynamicProxy requires a component');
+    }
+    return new JavaDynamicProxy($target);
+}
+
+final class JavaExecutors
+{
+    public function newScheduledThreadPool(int $size): JavaScheduledExecutor
+    {
+        if ($size < 1) {
+            throw new Exception('java.lang.IllegalArgumentException', 'Pool size must be positive');
+        }
+        return new JavaScheduledExecutor();
+    }
+}
+
+/**
+ * PHP requests have no JVM worker pool. Run ready tasks cooperatively on sleep,
+ * future waits and request shutdown while preserving the component instances.
+ */
+final class JavaScheduledExecutor
+{
+    /** @var array<int,JavaScheduledJob> */
+    private static array $jobs = [];
+    private static bool $registered = false;
+
+    public function schedule(object $task, int $delay, string $unit): JavaScheduledJob
+    {
+        return self::enqueue($task->call(...), $delay, $unit);
+    }
+
+    public function scheduleWithFixedDelay(object $task, int $delay, int $interval, string $unit): JavaScheduledJob
+    {
+        return self::enqueue($task->run(...), $delay, $unit, $interval);
+    }
+
+    public function scheduleAtFixedRate(object $task, int $delay, int $period, string $unit): JavaScheduledJob
+    {
+        return self::enqueue($task->run(...), $delay, $unit, $period, true);
+    }
+
+    private static function enqueue(\Closure $task, int $delay, string $unit, ?int $period = null, bool $fixedRate = false): JavaScheduledJob
+    {
+        if ($period !== null && $period <= 0) {
+            throw new Exception('java.lang.IllegalArgumentException', 'Period must be positive');
+        }
+        $scale = self::secondsPerUnit($unit);
+        $job = new JavaScheduledJob($task, \microtime(true) + \max(0, $delay) * $scale, $period === null ? null : $period * $scale, $fixedRate);
+        self::$jobs[\spl_object_id($job)] = $job;
+        if (!self::$registered) {
+            \register_shutdown_function(self::runDue(...));
+            self::$registered = true;
+        }
+        return $job;
+    }
+
+    public static function secondsPerUnit(string $unit): float
+    {
+        return match (\strtoupper($unit)) {
+            'DAYS' => 86400,
+            'HOURS' => 3600,
+            'MINUTES' => 60,
+            'SECONDS' => 1,
+            'MILLISECONDS' => 1e-3,
+            'MICROSECONDS' => 1e-6,
+            'NANOSECONDS' => 1e-9,
+            default => throw new ExpressionException('Unknown TimeUnit: ' . $unit),
+        };
+    }
+
+    public static function runDue(): void
+    {
+        if (JavaScheduledJob::isRunningInCurrentFiber()) {
+            return;
+        }
+        foreach (self::$jobs as $id => $job) {
+            $job->runIfDue();
+            if ($job->isDone()) {
+                unset(self::$jobs[$id]);
+            }
+        }
+    }
+}
+
+final class JavaScheduledJob
+{
+    private static ?\Fiber $runningFiber = null;
+    private ?\Fiber $fiber = null;
+    private bool $done = false;
+    private bool $cancelled = false;
+    private mixed $result = null;
+    private ?\Throwable $error = null;
+    private float $occurrence;
+
+    public function __construct(
+        private \Closure $task,
+        private float $due,
+        private ?float $period,
+        private bool $fixedRate,
+    ) {
+        $this->occurrence = $due;
+    }
+
+    public static function isRunningInCurrentFiber(): bool
+    {
+        return self::$runningFiber !== null && self::$runningFiber === \Fiber::getCurrent();
+    }
+
+    public function runIfDue(): void
+    {
+        if ($this->done || \microtime(true) < $this->due) {
+            return;
+        }
+        $this->fiber ??= new \Fiber($this->task);
+        $previous = self::$runningFiber;
+        self::$runningFiber = $this->fiber;
+        try {
+            $wait = $this->fiber->isStarted() ? $this->fiber->resume() : $this->fiber->start();
+            if (!$this->fiber->isTerminated()) {
+                $this->due = \microtime(true) + $wait;
+                return;
+            }
+            $this->result = $this->fiber->getReturn();
+            $this->fiber = null;
+            if ($this->period === null) {
+                $this->done = true;
+            } else {
+                $base = $this->fixedRate ? $this->occurrence : \microtime(true);
+                $this->due = $this->occurrence = $base + $this->period;
+            }
+        } catch (\Throwable $error) {
+            $this->error = $error;
+            $this->done = true;
+        } finally {
+            self::$runningFiber = $previous;
+        }
+    }
+
+    public function isDone(): bool { return $this->done; }
+    public function isCancelled(): bool { return $this->cancelled; }
+    public function isPeriodic(): bool { return $this->period !== null; }
+
+    public function cancel(bool $interrupt = false): bool
+    {
+        if ($this->done || (!$interrupt && $this->fiber?->isRunning())) {
+            return false;
+        }
+        $this->done = $this->cancelled = true;
+        return true;
+    }
+
+    public function getDelay(string $unit): int
+    {
+        return (int) (($this->due - \microtime(true)) / JavaScheduledExecutor::secondsPerUnit($unit));
+    }
+
+    public function get(?int $timeout = null, string $unit = 'MILLISECONDS'): mixed
+    {
+        $deadline = $timeout === null ? INF : \microtime(true) + $timeout * JavaScheduledExecutor::secondsPerUnit($unit);
+        while (!$this->done) {
+            $this->runIfDue();
+            if ($this->done) {
+                break;
+            }
+            $remaining = $deadline - \microtime(true);
+            if ($remaining <= 0) {
+                throw new Exception('java.util.concurrent.TimeoutException', 'Scheduled task did not finish in time');
+            }
+            \usleep((int) (\max(0.001, \min($remaining, $this->due - \microtime(true), 0.1)) * 1000000));
+        }
+        if ($this->cancelled) {
+            throw new Exception('java.util.concurrent.CancellationException', 'Scheduled task was cancelled');
+        }
+        if ($this->error !== null) {
+            throw $this->error;
+        }
+        return $this->result;
+    }
 }

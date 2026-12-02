@@ -47,8 +47,24 @@ pub fn walk_template_node<V: Visitor + ?Sized>(v: &mut V, node: &TemplateNode) {
 
 pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
     match stmt {
+        Statement::Application { attributes, .. } => {
+            for (_, value) in attributes {
+                v.visit_expression(value);
+            }
+        }
+        Statement::Content { content_type, reset, file, delete_file, filename, variable, .. } => {
+            for value in [content_type, reset, file, delete_file, filename, variable].into_iter().flatten() {
+                v.visit_expression(value);
+            }
+        }
         Statement::Set { target, value, .. } => {
             v.visit_expression(target);
+            v.visit_expression(value);
+        }
+        Statement::SetChain { targets, value, .. } => {
+            for target in targets {
+                v.visit_expression(target);
+            }
             v.visit_expression(value);
         }
         Statement::Param { name_expr, default, min, max, .. } => {
@@ -61,6 +77,7 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             query_expr,
             start_row,
             max_rows,
+            group_case_sensitive,
             ..
         } => {
             if let Some(expr) = query_expr {
@@ -72,12 +89,16 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
             if let Some(e) = max_rows {
                 v.visit_expression(e);
             }
+            if let Some(e) = group_case_sensitive { v.visit_expression(e); }
             for node in body {
                 v.visit_template_node(node);
             }
         }
-        Statement::SaveContent { variable, body, .. } => {
+        Statement::SaveContent { variable, body, append, trim, .. } => {
             v.visit_expression(variable);
+            for e in [append, trim].into_iter().flatten() {
+                v.visit_expression(e);
+            }
             for node in body {
                 v.visit_template_node(node);
             }
@@ -155,31 +176,38 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                     source,
                     start_row,
                     end_row,
+                    max_rows,
+                    group_case_sensitive,
+                    ..
                 } => {
                     if let QueryLoopSource::Value(expr) | QueryLoopSource::InterpolatedName(expr) = source {
                         v.visit_expression(expr);
                     }
-                    if let Some(e) = start_row {
+                    for e in [start_row, end_row, max_rows, group_case_sensitive].into_iter().flatten() {
                         v.visit_expression(e);
                     }
-                    if let Some(e) = end_row {
+                }
+                LoopKind::Times { count } => v.visit_expression(count),
+                LoopKind::File { path, start_line, end_line, characters, charset, .. } => {
+                    v.visit_expression(path);
+                    for e in [start_line, end_line, characters, charset].into_iter().flatten() {
                         v.visit_expression(e);
                     }
                 }
                 LoopKind::Condition { cond } | LoopKind::DoWhile { cond } => {
                     v.visit_expression(cond)
                 }
-                LoopKind::ScriptFor { init, cond, step_value, .. } => {
-                    v.visit_expression(init);
-                    v.visit_expression(cond);
-                    v.visit_expression(step_value);
+                LoopKind::ScriptFor { init, cond, step_value, step_target, .. } => {
+                    for expr in [init, cond, step_target, step_value].into_iter().flatten() {
+                        v.visit_expression(expr);
+                    }
                 }
             }
             for s in body {
                 v.visit_statement(s);
             }
         }
-        Statement::Break { .. } | Statement::Continue { .. } => {}
+        Statement::Break { .. } | Statement::Continue { .. } | Statement::Retry { .. } => {}
         Statement::Return { value, .. } | Statement::Return_ { value, .. } => {
             if let Some(e) = value {
                 v.visit_expression(e);
@@ -375,7 +403,10 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_expression(e);
             }
         }
-        Statement::Include { template, .. } => v.visit_expression(template),
+        Statement::Include { template, run_once, .. } => {
+            v.visit_expression(template);
+            if let Some(e) = run_once { v.visit_expression(e); }
+        }
         Statement::Module {
             template,
             attribute_collection,
@@ -420,7 +451,10 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_expression(e);
             }
         }
-        Statement::Location { url, .. } => v.visit_expression(url),
+        Statement::Location { url, status_code, .. } => {
+            v.visit_expression(url);
+            if let Some(e) = status_code { v.visit_expression(e); }
+        }
         Statement::Header { name_expr, value, status_code, status_text, .. } => {
             for expr in [name_expr, value, status_code, status_text].into_iter().flatten() {
                 v.visit_expression(expr);
@@ -442,11 +476,26 @@ pub fn walk_statement<V: Visitor + ?Sized>(v: &mut V, stmt: &Statement) {
                 v.visit_statement(s);
             }
         }
-        Statement::Http { url, params, .. } => {
+        Statement::Http { url, params, options, .. } => {
             v.visit_expression(url);
             for p in params {
                 v.visit_expression(&p.value);
             }
+            for (_, value) in options {
+                v.visit_expression(value);
+            }
+        }
+        Statement::Mail { body, .. } => {
+            for node in body { v.visit_template_node(node); }
+        }
+        Statement::MailPart { media_type, charset, wrap_text, body, .. } => {
+            v.visit_expression(media_type);
+            for value in [charset, wrap_text].into_iter().flatten() { v.visit_expression(value); }
+            for node in body { v.visit_template_node(node); }
+        }
+        Statement::Timeout { timespan, on_timeout, on_error, body, .. } => {
+            for value in [timespan, on_timeout, on_error].into_iter().flatten() { v.visit_expression(value); }
+            for node in body { v.visit_template_node(node); }
         }
         Statement::File {
             file, output, source, destination, filefield, nameconflict, accept,
@@ -724,7 +773,7 @@ pub fn walk_expression<V: Visitor + ?Sized>(v: &mut V, expr: &Expression) {
             v.visit_expression(rhs);
         }
         Expression::UnaryOp { expr, .. } => v.visit_expression(expr),
-        Expression::FunctionCall { args, .. } => {
+        Expression::FunctionCall { args, .. } | Expression::StaticMethodCall { args, .. } => {
             for arg in args {
                 match arg {
                     Argument::Positional(e) => v.visit_expression(e),

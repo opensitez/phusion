@@ -87,11 +87,11 @@ final class QueryCommand
 
 /** Object-backed query so mutations reach the caller (CF pass-by-reference). */
 if (!\class_exists(__NAMESPACE__.'\\Query', false)) {
-    class Query extends \ArrayObject
+    class Query extends ArrayValue
     {
         public function __construct($input = [])
         {
-            parent::__construct($input, 0, 'ArrayIterator');
+            parent::__construct($input);
         }
 
         public function offsetExists($key): bool
@@ -119,19 +119,22 @@ if (!\class_exists(__NAMESPACE__.'\\Query', false)) {
             return false;
         }
 
-        public function offsetGet($key): mixed
+        public function &offsetGet($key): mixed
         {
+            $result = null;
             if ($key === null) {
-                return null;
+                return $result;
             }
             $lk = \is_string($key) ? \strtolower($key) : $key;
             if ($lk === 'recordcount' || $lk === 'record_count') {
                 $data = parent::offsetExists('data') ? parent::offsetGet('data') : [];
-                return \is_array($data) ? \count($data) : 0;
+                $result = \is_array($data) ? \count($data) : 0;
+                return $result;
             }
             if ($lk === 'columnlist' || $lk === 'column_list') {
                 $cols = parent::offsetExists('columns') ? parent::offsetGet('columns') : [];
-                return \implode(',', (array) $cols);
+                $result = \implode(',', (array) $cols);
+                return $result;
             }
             // Structural keys (data, columns, currentrow, …)
             if (parent::offsetExists($key)) {
@@ -146,11 +149,12 @@ if (!\class_exists(__NAMESPACE__.'\\Query', false)) {
                 $want = \strtolower($key);
                 foreach ((array) $cols as $c) {
                     if (\strtolower((string) $c) === $want) {
-                        return new QueryColumn($this, $key);
+                        $result = new QueryColumn($this, $key);
+                        return $result;
                     }
                 }
             }
-            return null;
+            return $result;
         }
     }
 
@@ -227,11 +231,41 @@ function query_data_get($q): array
         $d = $q->getArrayCopy()['data'] ?? [];
         return \is_array($d) ? $d : as_array($d);
     }
-    if ($q instanceof \ArrayObject) {
+    if ($q instanceof ArrayValue) {
         $d = $q->getArrayCopy()['data'] ?? [];
         return \is_array($d) ? $d : as_array($d);
     }
     return \is_array($q['data'] ?? null) ? $q['data'] : [];
+}
+
+/** Yield one-based row windows. A group window spans adjacent matching rows. */
+function query_row_windows(
+    $query, $start = 1, $end = null, $maxRows = null, ?string $group = null, $caseSensitive = false
+): \Generator {
+    $rows = \array_values(query_data_get($query));
+    $first = \max(1, (int) $start) - 1;
+    $limit = $end === null ? \count($rows) : \min(\count($rows), (int) $end);
+    $maximum = $maxRows === null ? -1 : (int) $maxRows;
+    $sensitive = Value::asBool($caseSensitive);
+    for ($position = $first, $emitted = 0; $position < $limit
+        && ($maximum < 0 || $emitted < $maximum); ++$emitted) {
+        $row = $rows[$position];
+        $next = $position + 1;
+        if ($group !== null) {
+            $value = Access::property($row, $group);
+            while ($next < $limit) {
+                $candidate = Access::property($rows[$next], $group);
+                $matches = $sensitive && \is_string($value) && \is_string($candidate)
+                    ? $candidate === $value : Value::equals($candidate, $value);
+                if (!$matches) {
+                    break;
+                }
+                ++$next;
+            }
+        }
+        yield [$position + 1, $row, $next];
+        $position = $next;
+    }
 }
 
 function query_data_set($q, array $data): void
@@ -241,11 +275,11 @@ function query_data_set($q, array $data): void
 
 function query_colkey($q, $col) { $want = \strtolower((string)$col); foreach (($q['columns'] ?? []) as $c) { if (\strtolower($c) === $want) return \strtolower($c); } return $want; }
 function query_type_is_numeric($type): bool { $t = \strtolower((string)$type); return \in_array($t, ['integer','int','bigint','smallint','tinyint','double','float','decimal','numeric','number','money'], true); }
-function query_coerce($type, $val) { if ($val === null) return null; $t = \strtolower((string)$type); if ($t === 'integer' || $t === 'int' || $t === 'bigint' || $t === 'smallint' || $t === 'tinyint') { if (\is_numeric($val)) return (int)$val; return $val; } if ($t === 'double' || $t === 'float' || $t === 'decimal' || $t === 'numeric' || $t === 'number' || $t === 'money') { if (\is_numeric($val)) return 0 + $val; return $val; } if ($t === 'bit' || $t === 'boolean' || $t === 'bool') return to_bool($val); if ($t === 'varchar' || $t === 'string' || $t === 'char' || $t === 'text' || $t === 'longvarchar' || $t === 'nvarchar' || $t === 'clob') { if (\is_bool($val)) return $val ? 'true' : 'false'; if ($val instanceof \DateTimeInterface) return $val->format('Y-m-d H:i:s'); if (\is_array($val) || $val instanceof \ArrayObject) return $val; return (string)$val; } return $val; }
+function query_coerce($type, $val) { if ($val === null) return null; $t = \strtolower((string)$type); if ($t === 'integer' || $t === 'int' || $t === 'bigint' || $t === 'smallint' || $t === 'tinyint') { if (\is_numeric($val)) return (int)$val; return $val; } if ($t === 'double' || $t === 'float' || $t === 'decimal' || $t === 'numeric' || $t === 'number' || $t === 'money') { if (\is_numeric($val)) return 0 + $val; return $val; } if ($t === 'bit' || $t === 'boolean' || $t === 'bool') return to_bool($val); if ($t === 'varchar' || $t === 'string' || $t === 'char' || $t === 'text' || $t === 'longvarchar' || $t === 'nvarchar' || $t === 'clob') { if (\is_bool($val)) return $val ? 'true' : 'false'; if ($val instanceof \DateTimeInterface) return $val->format('Y-m-d H:i:s'); if (\is_array($val) || $val instanceof ArrayValue) return $val; return (string)$val; } return $val; }
 function query_row_get($row, $col) { $want = \strtolower((string)$col); foreach ($row as $k => $v) { if (\is_string($k) && \strcasecmp($k, $want) === 0) return $v; } return null; }
 function query_row_has($row, $col): bool { $want = \strtolower((string)$col); foreach ($row as $k => $_) { if (\is_string($k) && \strcasecmp($k, $want) === 0) return true; } return false; }
 function query_empty_cell($type) { $t = \strtolower((string)$type); if ($t === '' || $t === 'varchar' || $t === 'string' || $t === 'char' || $t === 'text' || $t === 'longvarchar' || $t === 'nvarchar' || $t === 'clob') return ''; return null; }
-function query_data_is_column_oriented($data, array $columns): bool { $a = as_array($data); if ($a === []) return false; if (\array_is_list($a)) return false; foreach ($columns as $c) { if (!query_row_has($a, $c)) continue; $v = query_row_get($a, $c); if (\is_array($v) || $v instanceof \ArrayObject) return true; } return false; }
+function query_data_is_column_oriented($data, array $columns): bool { $a = as_array($data); if ($a === []) return false; if (\array_is_list($a)) return false; foreach ($columns as $c) { if (!query_row_has($a, $c)) continue; $v = query_row_get($a, $c); if (\is_array($v) || $v instanceof ArrayValue) return true; } return false; }
 function query_build_row(array $columns, array $typeMap, $src, bool $missingAsEmpty = true): array
 {
     $src = as_array($src);
@@ -264,6 +298,14 @@ function query_build_row(array $columns, array $typeMap, $src, bool $missingAsEm
     }
     return $row;
 }
+function query_iterate_rows($query): \Generator
+{
+    $count = query_record_count($query);
+    for ($row = 1; $row <= $count; $row++) {
+        yield query_row_data($query, $row);
+    }
+}
+
 function query_new($cols, $types = null, $data = null) {
     if (\is_string($cols)) { $cols = \preg_split('/\s*,\s*/', \trim($cols)); }
     $columns = [];
@@ -276,7 +318,7 @@ function query_new($cols, $types = null, $data = null) {
             throw new ExpressionException('queryNew column type list length must match column list length');
         }
         foreach ($columns as $i => $c) { $typeMap[\strtolower($c)] = \strtolower($tl[$i]); }
-    } elseif (\is_array($types) || $types instanceof \ArrayObject) {
+    } elseif (\is_array($types) || $types instanceof ArrayValue) {
         $data = $types;
         $types = null;
     }
@@ -316,7 +358,7 @@ function query_add_row($q, $count = 1) {
     $data = query_data_get($q);
     $cols = $q['columns'] ?? [];
     $types = $q['types'] ?? [];
-    if (\is_array($count) || $count instanceof \ArrayObject) {
+    if (\is_array($count) || $count instanceof ArrayValue) {
         $data[] = query_build_row($cols, $types, $count, true);
         query_data_set($q, $data);
         return \count($data);
@@ -336,14 +378,14 @@ function query_get_cell($q, $col, $row = 1) { $col = query_colkey($q, $col); $i 
 function query_record_count($q) { return \count(query_data_get($q)); }
 function query_columns_raw($q): array
 {
-    if ($q instanceof Query || $q instanceof \ArrayObject) {
+    if ($q instanceof Query || $q instanceof ArrayValue) {
         return (array) ($q->getArrayCopy()['columns'] ?? []);
     }
     return (array) ($q['columns'] ?? []);
 }
 function query_column_list($q) { return \implode(',', query_columns_raw($q)); }
 function query_column_exists($q, $col) { $want = \strtolower((string)$col); foreach (query_columns_raw($q) as $c) { if (\strtolower((string)$c) === $want) return true; } return false; }
-function query_add_column($q, $name, $typeOrData = null, $data = null) { $name = \trim((string)$name); if ($name === '') return false; if ($data === null && (\is_array($typeOrData) || $typeOrData instanceof \ArrayObject)) { $data = $typeOrData; $type = null; } else { $type = $typeOrData; } if ($data === null) $data = []; $data = \array_values(as_array($data)); $cols = $q['columns'] ?? []; if (!query_column_exists($q, $name)) { $cols[] = $name; $q['columns'] = $cols; } $key = \strtolower($name); $types = $q['types'] ?? []; if ($type !== null && $type !== '') { $types[$key] = \strtolower((string)$type); $q['types'] = $types; } $rows = query_data_get($q); $n = \count($rows); $m = \count($data); if ($m > $n) { for ($i = $n; $i < $m; $i++) { $row = []; foreach ($cols as $c) { $row[\strtolower($c)] = null; } $rows[] = $row; } $n = $m; } for ($i = 0; $i < $n; $i++) { $v = \array_key_exists($i, $data) ? $data[$i] : null; if (!empty($types[$key])) $v = query_coerce($types[$key], $v); $rows[$i][$key] = $v; } query_data_set($q, $rows); return true; }
+function query_add_column($q, $name, $typeOrData = null, $data = null) { $name = \trim((string)$name); if ($name === '') return false; if ($data === null && (\is_array($typeOrData) || $typeOrData instanceof ArrayValue)) { $data = $typeOrData; $type = null; } else { $type = $typeOrData; } if ($data === null) $data = []; $data = \array_values(as_array($data)); $cols = $q['columns'] ?? []; if (!query_column_exists($q, $name)) { $cols[] = $name; $q['columns'] = $cols; } $key = \strtolower($name); $types = $q['types'] ?? []; if ($type !== null && $type !== '') { $types[$key] = \strtolower((string)$type); $q['types'] = $types; } $rows = query_data_get($q); $n = \count($rows); $m = \count($data); if ($m > $n) { for ($i = $n; $i < $m; $i++) { $row = []; foreach ($cols as $c) { $row[\strtolower($c)] = null; } $rows[] = $row; } $n = $m; } for ($i = 0; $i < $n; $i++) { $v = \array_key_exists($i, $data) ? $data[$i] : null; if (!empty($types[$key])) $v = query_coerce($types[$key], $v); $rows[$i][$key] = $v; } query_data_set($q, $rows); return true; }
 function query_delete_column($q, $col) {
     $want = \strtolower((string)$col);
     $cols = $q['columns'] ?? [];
@@ -366,7 +408,7 @@ function query_delete_column($q, $col) {
 }
 function query_delete_row($q, $row) { $i = ((int)$row) - 1; $data = query_data_get($q); if ($i < 0 || $i >= \count($data)) throw new ExpressionException('queryDeleteRow row out of range'); \array_splice($data, $i, 1); query_data_set($q, $data); return true; }
 function query_clear($q) { query_data_set($q, []); return true; }
-function query_column_data($q, $col) { $col = query_colkey($q, $col); $out = []; foreach (query_data_get($q) as $row) { $out[] = $row[$col] ?? null; } return new \ArrayObject($out); }
+function query_column_data($q, $col) { $col = query_colkey($q, $col); $out = []; foreach (query_data_get($q) as $row) { $out[] = $row[$col] ?? null; } return new ArrayValue($out); }
 
 /** CF 1-based row as struct. */
 function query_get_row($q, $row = 1): Struct
@@ -379,9 +421,9 @@ function query_get_row($q, $row = 1): Struct
     return new Struct($data[$i]);
 }
 
-function query_column_array($q): \ArrayObject
+function query_column_array($q): ArrayValue
 {
-    return new \ArrayObject($q['columns'] ?? []);
+    return new ArrayValue($q['columns'] ?? []);
 }
 
 function query_every($q, $cb): bool
@@ -551,7 +593,7 @@ function is_query($q)
     if ($q instanceof Query) {
         return true;
     }
-    if ($q instanceof \ArrayObject) {
+    if ($q instanceof ArrayValue) {
         $q = $q->getArrayCopy();
     }
     return \is_array($q) && !empty($q['query']) && isset($q['columns'], $q['data']);
@@ -564,7 +606,7 @@ function query_from_rows($rows, $columns = null) {
         $data = [];
         foreach ($rows as $src) {
             $row = [];
-            foreach ($cols as $c) { $row[\strtolower($c)] = \is_array($src) || $src instanceof \ArrayObject ? (query_row_get(as_array($src), $c)) : null; }
+            foreach ($cols as $c) { $row[\strtolower($c)] = \is_array($src) || $src instanceof ArrayValue ? (query_row_get(as_array($src), $c)) : null; }
             $data[] = $row;
         }
         return query_wrap(['query'=>true,'columns'=>$cols,'types'=>[],'data'=>$data,'currentrow'=>1]);
@@ -713,7 +755,7 @@ function qoq_sql_value($v) {
     if ($v === null) return null;
     if ($v instanceof \DateTimeInterface) return $v->format('Y-m-d H:i:s');
     if (\is_bool($v)) return $v ? 1 : 0;
-    if (\is_array($v) || $v instanceof \ArrayObject) return Value::string($v);
+    if (\is_array($v) || $v instanceof ArrayValue) return Value::string($v);
     return $v;
 }
 function query_cache_dir() { $root = $GLOBALS['app_root'] ?? (\defined('__CF_APP_ROOT__') ? __CF_APP_ROOT__ : sys_get_temp_dir()); $dir = \rtrim((string)$root, "/\\") . DIRECTORY_SEPARATOR . '.phusion' . DIRECTORY_SEPARATOR . 'qcache'; if (!\is_dir($dir)) { @\mkdir($dir, 0777, true); } return $dir; }
@@ -844,7 +886,7 @@ function sql_run($pdo, $sqlJoined, $binds, $maxRows = -1, $opts = []) {
                 if (\is_bool($v)) return $v ? '1' : '0';
                 if ($v === null) return '';
                 if (\is_object($v) && \method_exists($v, '__toString')) return (string)$v;
-                if (\is_array($v) || $v instanceof \ArrayObject) return '';
+                if (\is_array($v) || $v instanceof ArrayValue) return '';
                 return (string)$v;
             } catch (\Throwable $e) {
                 return '';
@@ -918,6 +960,60 @@ function qoq_resolve_query(string $name) {
     return null;
 }
 
+function qoq_source_names(string $sql): array
+{
+    // Capture identifiers and list punctuation outside quoted text and comments.
+    \preg_match_all(<<<'REGEX'
+        ~'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|--[^\r\n]*|/\*[\s\S]*?\*/|([a-z_][a-z_0-9]*(?:\.[a-z_][a-z_0-9]*)*|[(),;])~i
+        REGEX, $sql, $matches);
+    $sources = [];
+    $from = [];
+    $depth = 0;
+    $expectSource = false;
+    foreach ($matches[1] as $token) {
+        if ($token === '') {
+            continue;
+        }
+        $key = \strtolower($token);
+        if ($expectSource && !\str_contains('(),;', $token)) {
+            $sources[$key] ??= $token;
+            $expectSource = false;
+            continue;
+        }
+        switch ($key) {
+            case 'from':
+            case 'join':
+                $from[$depth] = true;
+                $expectSource = true;
+                continue 2;
+            case ',':
+                $expectSource = isset($from[$depth]);
+                continue 2;
+            case '(':
+                ++$depth;
+                break;
+            case ')':
+                unset($from[$depth]);
+                --$depth;
+                break;
+            case 'select':
+            case 'where':
+            case 'group':
+            case 'having':
+            case 'order':
+            case 'limit':
+            case 'union':
+            case 'intersect':
+            case 'except':
+            case ';':
+                unset($from[$depth]);
+                break;
+        }
+        $expectSource = false;
+    }
+    return \array_values($sources);
+}
+
 function qoq($sqlJoined, $binds, $maxRows = -1, array $locals = []) {
     $t0 = \microtime(true);
     $parts = \preg_split('/(__CF_PARAM__)/', (string)$sqlJoined, -1, PREG_SPLIT_DELIM_CAPTURE);
@@ -927,9 +1023,7 @@ function qoq($sqlJoined, $binds, $maxRows = -1, array $locals = []) {
     $params = \array_map(static function ($v) { return qoq_sql_value($v); }, $params);
     $pdo = new \PDO('sqlite::memory:');
     $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
-    // Match dotted CF names (variables.rsScripts) as well as bare identifiers.
-    if (preg_match_all('/\b(?:from|join)\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/i', $sql, $m)) {
-        $names = \array_values(\array_unique($m[1]));
+    if ($names = qoq_source_names($sql)) {
         \usort($names, static function ($a, $b) { return \strlen($b) - \strlen($a); });
         $rewrites = [];
         foreach ($names as $name) {

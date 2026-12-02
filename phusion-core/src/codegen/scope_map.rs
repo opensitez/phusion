@@ -119,9 +119,13 @@ fn map_access(
         "" if !write && emit_ctx::in_class() && name.eq_ignore_ascii_case("variables") => {
             "get_object_vars($this)".to_string()
         }
+        "" if !write && !emit_ctx::in_function() && name.eq_ignore_ascii_case("variables") => {
+            "\\Cf\\template_variable_slots(get_defined_vars())".to_string()
+        }
         // Bare CF scope root (`structKeyExists(url, …)`, `isDefined("form")`, scan(url)) —
         // never `$this->url` / `$this->form`.
         "" if bare_scope_root(name).is_some() => bare_scope_root(name).unwrap().to_string(),
+        "" if emit_ctx::static_initializer_slot(name) => format!("self::${}", emit_ctx::php_ident(name)),
         // CFC methods: formals / `var` locals → `$name`; else `$this->name`.
         "" if emit_ctx::in_class() && emit_ctx::in_function() => {
             if let Some(sp) = emit_ctx::formal_spelling(name) {

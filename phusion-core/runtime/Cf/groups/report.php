@@ -101,7 +101,7 @@ final class Report
         if (\is_string($spec)) {
             $loaded = self::loadSpecFile($spec);
             $attrs = self::mergeSpec($loaded, $attrs);
-        } elseif (\is_array($spec) || $spec instanceof \ArrayObject) {
+        } elseif (\is_array($spec) || $spec instanceof ArrayValue) {
             $attrs = self::mergeSpec(as_array($spec), $attrs);
         } else {
             throw new ExpressionException('cfreport: fromSpec expects array or JSON path');
@@ -563,7 +563,7 @@ final class Report
         if (\is_bool($v)) {
             return $v ? 'true' : 'false';
         }
-        if (\is_array($v) || $v instanceof \ArrayObject) {
+        if (\is_array($v) || $v instanceof ArrayValue) {
             return \htmlspecialchars(\json_encode(as_array($v), JSON_UNESCAPED_UNICODE) ?: '', ENT_QUOTES, 'UTF-8');
         }
         return \htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
@@ -1637,7 +1637,7 @@ final class Report
         if ($raw === null || $raw === '' || $raw === false) {
             return $out;
         }
-        if (\is_array($raw) || $raw instanceof \ArrayObject) {
+        if (\is_array($raw) || $raw instanceof ArrayValue) {
             foreach (as_array($raw) as $k => $v) {
                 if (\is_int($k) && \is_string($v) && \str_contains($v, '=')) {
                     [$n, $e] = \explode('=', $v, 2);
@@ -1802,7 +1802,7 @@ final class Report
             return $rows;
         }
         $rules = [];
-        if (\is_array($raw) || $raw instanceof \ArrayObject) {
+        if (\is_array($raw) || $raw instanceof ArrayValue) {
             foreach (as_array($raw) as $item) {
                 $s = \trim((string) $item);
                 if ($s !== '') {
@@ -1988,7 +1988,7 @@ final class Report
         if ($raw === null || $raw === '' || $raw === false) {
             return [];
         }
-        if (\is_array($raw) || $raw instanceof \ArrayObject) {
+        if (\is_array($raw) || $raw instanceof ArrayValue) {
             $out = [];
             foreach (as_array($raw) as $v) {
                 $s = \trim((string) $v);
@@ -2257,7 +2257,7 @@ final class Report
         if ($val === null) {
             return '';
         }
-        if (\is_array($val) || $val instanceof \ArrayObject) {
+        if (\is_array($val) || $val instanceof ArrayValue) {
             return \json_encode(as_array($val), JSON_UNESCAPED_UNICODE) ?: '';
         }
         if ($val instanceof \DateTimeInterface) {
@@ -2952,7 +2952,7 @@ final class Report
             return [];
         }
         $out = [];
-        if (\is_array($raw) || $raw instanceof \ArrayObject) {
+        if (\is_array($raw) || $raw instanceof ArrayValue) {
             foreach (as_array($raw) as $item) {
                 if (\is_string($item) && \str_contains($item, ':')) {
                     [$when, $css] = \explode(':', $item, 2);

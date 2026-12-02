@@ -10,6 +10,8 @@ pub struct SourceLocation {
     pub start_col: u32,
     pub end_line: u32,
     pub end_col: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_key_case: bool,
 }
 
 impl SourceLocation {
@@ -20,6 +22,7 @@ impl SourceLocation {
             start_col,
             end_line,
             end_col,
+            preserve_key_case: false,
         }
     }
 
@@ -30,6 +33,15 @@ impl SourceLocation {
             start_col: 0,
             end_line: 0,
             end_col: 0,
+            preserve_key_case: false,
+        }
+    }
+
+    pub(crate) fn identifier_key(&self, name: &str) -> String {
+        if self.preserve_key_case {
+            name.to_owned()
+        } else {
+            name.to_ascii_uppercase()
         }
     }
 }
@@ -38,6 +50,7 @@ impl SourceLocation {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BinaryOperator {
+    Assign,
     Add,
     Sub,
     Mul,
@@ -138,6 +151,17 @@ pub enum Expression {
         args: Vec<Argument>,
         loc: SourceLocation,
     },
+    StaticMethodCall {
+        class_name: String,
+        method: String,
+        args: Vec<Argument>,
+        loc: SourceLocation,
+    },
+    StaticFieldAccess {
+        class_name: String,
+        field: String,
+        loc: SourceLocation,
+    },
     MethodCall {
         object: Box<Expression>,
         method: String,
@@ -229,6 +253,8 @@ impl Expression {
             Expression::BinaryOp { loc, .. } => loc,
             Expression::UnaryOp { loc, .. } => loc,
             Expression::FunctionCall { loc, .. } => loc,
+            Expression::StaticMethodCall { loc, .. } => loc,
+            Expression::StaticFieldAccess { loc, .. } => loc,
             Expression::MethodCall { loc, .. } => loc,
             Expression::Invoke { loc, .. } => loc,
             Expression::FieldAccess { loc, .. } => loc,
@@ -263,6 +289,8 @@ pub enum LoopKind {
     },
     List {
         var: String,
+        #[serde(default)]
+        index_var: Option<String>,
         list: Expression,
         delim: Option<Expression>,
     },
@@ -276,12 +304,30 @@ pub enum LoopKind {
     /// `<cfloop collection="#s#" item="key">` — iterates struct/collection keys.
     Collection {
         item: String,
+        #[serde(default)]
+        value: Option<String>,
         collection: Expression,
+    },
+    Times { count: Expression },
+    File {
+        var: String,
+        index_var: Option<String>,
+        path: Expression,
+        start_line: Option<Expression>,
+        end_line: Option<Expression>,
+        characters: Option<Expression>,
+        charset: Option<Expression>,
     },
     Query {
         source: QueryLoopSource,
         start_row: Option<Expression>,
         end_row: Option<Expression>,
+        #[serde(default)]
+        max_rows: Option<Expression>,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        group_case_sensitive: Option<Expression>,
     },
     Condition {
         cond: Expression,
@@ -290,14 +336,15 @@ pub enum LoopKind {
     DoWhile {
         cond: Expression,
     },
-    /// General script `for (var = init; cond; var = step_value)` where the step/condition
-    /// cannot be expressed as an `Index` loop (e.g. `i *= 2`, `i > 0; i--`).
+    /// CFScript `for` with a predicate and update evaluated separately.
     ScriptFor {
-        var: String,
-        init: Expression,
-        cond: Expression,
-        /// New value of `var` after each iteration (e.g. `i * 2`).
-        step_value: Expression,
+        var: Option<String>,
+        init: Option<Expression>,
+        cond: Option<Expression>,
+        /// Update expression or the right side of an update assignment.
+        step_value: Option<Expression>,
+        #[serde(default)]
+        step_target: Option<Expression>,
         #[serde(default)]
         direct_step: bool,
     },
@@ -486,6 +533,11 @@ pub enum Statement {
         value: Expression,
         loc: SourceLocation,
     },
+    SetChain {
+        targets: Vec<Expression>,
+        value: Expression,
+        loc: SourceLocation,
+    },
     Param {
         name: String,
         /// When the name attribute is dynamic (e.g. `name="#targetName#"`).
@@ -515,6 +567,8 @@ pub enum Statement {
         #[serde(default)]
         group: Option<String>,
         #[serde(default)]
+        group_case_sensitive: Option<Expression>,
+        #[serde(default)]
         start_row: Option<Expression>,
         #[serde(default)]
         max_rows: Option<Expression>,
@@ -537,12 +591,21 @@ pub enum Statement {
     Loop {
         kind: LoopKind,
         body: Vec<Statement>,
+        #[serde(default)]
+        label: Option<String>,
         loc: SourceLocation,
     },
     Break {
+        #[serde(default)]
+        label: Option<String>,
         loc: SourceLocation,
     },
     Continue {
+        #[serde(default)]
+        label: Option<String>,
+        loc: SourceLocation,
+    },
+    Retry {
         loc: SourceLocation,
     },
     Return {
@@ -720,6 +783,8 @@ pub enum Statement {
     },
     Include {
         template: Expression,
+        #[serde(default)]
+        run_once: Option<Expression>,
         loc: SourceLocation,
     },
     Invoke {
@@ -763,6 +828,8 @@ pub enum Statement {
     Location {
         url: Expression,
         add_token: bool,
+        #[serde(default)]
+        status_code: Option<Expression>,
         loc: SourceLocation,
     },
     Lock {
@@ -780,10 +847,7 @@ pub enum Statement {
         loc: SourceLocation,
     },
     Application {
-        name: String,
-        session_management: bool,
-        session_timeout: Option<Expression>,
-        application_timeout: Option<Expression>,
+        attributes: Vec<(String, Expression)>,
         loc: SourceLocation,
     },
     Http {
@@ -794,6 +858,8 @@ pub enum Statement {
         timeout: Option<Expression>,
         result: Option<String>,
         params: Vec<HttpParamNode>,
+        #[serde(default)]
+        options: Vec<(String, Expression)>,
         loc: SourceLocation,
     },
     File {
@@ -836,6 +902,13 @@ pub enum Statement {
         params: Vec<MailParamNode>,
         loc: SourceLocation,
     },
+    MailPart {
+        media_type: Expression,
+        charset: Option<Expression>,
+        wrap_text: Option<Expression>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
     Header {
         name: Option<String>,
         #[serde(default)]
@@ -858,9 +931,9 @@ pub enum Statement {
     /// `<cfcontent type= … file= … reset= … deletefile= … filename=/variable=>`
     Content {
         content_type: Option<Expression>,
-        reset: bool,
+        reset: Option<Expression>,
         file: Option<Expression>,
-        delete_file: bool,
+        delete_file: Option<Expression>,
         /// Download name for Content-Disposition (migration-friendly; also Lucee-ish).
         filename: Option<Expression>,
         /// Serve string contents instead of a file (common with RTF templates).
@@ -895,6 +968,10 @@ pub enum Statement {
     SaveContent {
         variable: Expression,
         body: Vec<TemplateNode>,
+        #[serde(default)]
+        append: Option<Expression>,
+        #[serde(default)]
+        trim: Option<Expression>,
         loc: SourceLocation,
     },
     /// `<cfsilent>…</cfsilent>`
@@ -992,6 +1069,13 @@ pub enum Statement {
         action: Option<String>,
         duration: Option<Expression>,
         timeout: Option<Expression>,
+        body: Vec<TemplateNode>,
+        loc: SourceLocation,
+    },
+    Timeout {
+        timespan: Option<Expression>,
+        on_timeout: Option<Expression>,
+        on_error: Option<Expression>,
         body: Vec<TemplateNode>,
         loc: SourceLocation,
     },
@@ -1103,13 +1187,15 @@ impl Statement {
     pub fn loc(&self) -> &SourceLocation {
         match self {
             Statement::Set { loc, .. } => loc,
+            Statement::SetChain { loc, .. } => loc,
             Statement::Param { loc, .. } => loc,
             Statement::Output { loc, .. } => loc,
             Statement::If { loc, .. } => loc,
             Statement::Switch { loc, .. } => loc,
             Statement::Loop { loc, .. } => loc,
-            Statement::Break { loc } => loc,
-            Statement::Continue { loc } => loc,
+            Statement::Break { loc, .. } => loc,
+            Statement::Continue { loc, .. } => loc,
+            Statement::Retry { loc } => loc,
             Statement::Return { loc, .. } => loc,
             Statement::Return_ { loc, .. } => loc,
             Statement::FunctionDecl { loc, .. } => loc,
@@ -1139,6 +1225,7 @@ impl Statement {
             Statement::File { loc, .. } => loc,
             Statement::Directory { loc, .. } => loc,
             Statement::Mail { loc, .. } => loc,
+            Statement::MailPart { loc, .. } => loc,
             Statement::Header { loc, .. } => loc,
             Statement::Cookie { loc, .. } => loc,
             Statement::Content { loc, .. } => loc,
@@ -1161,6 +1248,7 @@ impl Statement {
             Statement::ProcessingDirective { loc, .. } => loc,
             Statement::Wddx { loc, .. } => loc,
             Statement::Thread { loc, .. } => loc,
+            Statement::Timeout { loc, .. } => loc,
             Statement::Zip { loc, .. } => loc,
             Statement::Ftp { loc, .. } => loc,
             Statement::Ldap { loc, .. } => loc,

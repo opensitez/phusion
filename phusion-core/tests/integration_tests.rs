@@ -1,6 +1,83 @@
 use phusion_core::{cli::Options, diagnostics::DiagnosticCollector, transpile_str};
 
 #[test]
+fn coldfusion_portability_preserves_regex_captures_and_local_slots() {
+    let php = transpile_fixture(r#"<cfscript>
+        i = 7;
+        match = reFindNoCase("^(api)/(x)?(item)$", "API/item", 1, true);
+        missing = reFind("unused", "item", 1, true);
+        index = arrayFindNoCase(["Alpha", "Beta"], "BETA");
+        localPath = "views/Main.cfm";
+        name = reReplace(localPath, "\.cfm$", "");
+        writeOutput(match.pos[4] & "|" & match.match[4] & "|" & missing.len[1]
+            & "|" & index & "|" & i & "|" & name);
+    </cfscript>"#);
+    let mut php_process = std::process::Command::new("php")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut php_process.stdin.take().unwrap(), php.as_bytes()).unwrap();
+    let result = php_process.wait_with_output().unwrap();
+    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "5|item|0|2|7|views/Main");
+}
+
+#[test]
+fn coldfusion_portability_keeps_lifecycle_arguments_and_module_scope() {
+    let root = std::env::temp_dir().join(format!("phusion_script_module_{}", std::process::id()));
+    let source = root.join("source");
+    let output = root.join("output");
+    std::fs::create_dir_all(source.join("render")).unwrap();
+    std::fs::write(source.join("index.cfm"), "ignored").unwrap();
+    std::fs::write(source.join("server.json"), r#"{"web":{"rewrites":{"enable":true}}}"#).unwrap();
+    std::fs::write(source.join("Application.cfc"), r#"component {
+        function onRequestStart(targetPage) {
+            writeOutput(targetPage & "|");
+            (new render.Page()).render();
+            return false;
+        }
+    }"#).unwrap();
+    std::fs::write(source.join("render/Page.cfc"), r#"component {
+        /** @title.inject provider:title */
+        function render(required title="none") {
+            param arguments.title = "none";
+            cfmodule(template="panel.cfm", owner=variables, slots={label:"ready"});
+        }
+        function titleText() {
+            lock name="phusion-test:module-title" type="exclusive" timeout=1 {
+                return "panel";
+            }
+        }
+    }"#).unwrap();
+    std::fs::write(source.join("render/panel.cfm"), r#"<cfscript>
+        variables.append(attributes.owner);
+        variables.append(attributes.slots);
+        writeOutput(titleText() & "|" & label);
+    </cfscript>"#).unwrap();
+    let options = Options {
+        recursive: true,
+        copy_assets: true,
+        app_root: Some(output.clone()),
+        runtime_mode: phusion_core::runtime::RuntimeMode::Shared,
+        ..Options::default()
+    };
+    let mut diagnostics = DiagnosticCollector::new();
+    phusion_core::transpile_dir(&source, &output, &options, &mut diagnostics).unwrap();
+    let generated = std::fs::read_to_string(output.join("render/Page.php")).unwrap();
+    let rewrites = std::fs::read_to_string(output.join(".htaccess")).unwrap();
+    let result = std::process::Command::new("php").arg(output.join("index.php")).output();
+    std::fs::remove_dir_all(root).unwrap();
+    let result = result.expect("run PHP");
+    assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
+    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(generated.contains("'inject' => 'provider:title'"), "{generated}");
+    assert!(rewrites.contains("index.php/$1"), "{rewrites}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "index.cfm|panel|ready");
+}
+
+#[test]
 fn included_view_uses_its_directory_for_recursive_custom_tags() {
     let root = std::env::temp_dir().join(format!("phusion_sibling_tag_{}", std::process::id()));
     let source = root.join("source");
@@ -138,6 +215,14 @@ fn private_override_keeps_inherited_dispatch_and_cf_visibility() {
             private function label() { return "leaf"; }
         }
     "#).unwrap();
+    fs::write(source.join("Peer.cfc"), r#"
+        component extends="models.ParentComponent" {
+            private function label() { return "peer"; }
+            public function onMissingMethod(required string missingMethodName, required struct missingMethodArguments) {
+                return arguments.missingMethodName & ":" & arguments.missingMethodArguments.suffix;
+            }
+        }
+    "#).unwrap();
     let options = Options { recursive: true, app_root: Some(output.clone()), ..Options::default() };
     let mut diagnostics = DiagnosticCollector::new();
     phusion_core::transpile_dir(&source, &output, &options, &mut diagnostics).unwrap();
@@ -150,6 +235,7 @@ fn private_override_keeps_inherited_dispatch_and_cf_visibility() {
         $child = new \App\Child();
         $leaf = new \App\Leaf();
         $parent = new \App\library\models\ParentComponent();
+        $peer = new \App\Peer();
         echo $child->render(), '|', $child->renderDynamic(), '|', $child->renderParent(), '|', $leaf->render();
         foreach ([fn() => $child->label(), fn() => $parent->renderOther($child),
                   fn() => \Cf\Member::call($child, 'label')] as $call) {
@@ -159,6 +245,12 @@ fn private_override_keeps_inherited_dispatch_and_cf_visibility() {
         foreach (\Cf\get_metadata($child)['functions'] as $method) {
             if ($method['name'] === 'label') { echo '|', $method['access']; }
         }
+        echo '|', $peer->renderOther(new \App\Peer()), '|', $peer->label(suffix: 'missing');
+        foreach (\Cf\get_metadata($parent)['functions'] as $method) {
+            if ($method['name'] === 'renderOther') {
+                echo $method['parameters'][0]['required'] ? '|required' : '|optional';
+            }
+        }
     "#).unwrap();
     let result = Command::new("php").arg(output.join("run.php")).output();
     fs::remove_dir_all(root).unwrap();
@@ -166,7 +258,151 @@ fn private_override_keeps_inherited_dispatch_and_cf_visibility() {
     assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
     assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(child.contains(r"\Cf\MetaAttr(access: 'private')"), "{child}");
-    assert_eq!(String::from_utf8_lossy(&result.stdout), "child|child|parent|leaf|private|private|private|private");
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "child|child|parent|leaf|private|private|private|private|peer|label:missing|required");
+}
+
+#[test]
+fn reserved_component_names_link_load_and_keep_their_cf_identity() {
+    use std::{fs, process::Command};
+    let root = std::env::temp_dir().join(format!("phusion_reserved_names_{}", std::process::id()));
+    let source = root.join("source");
+    let output = root.join("output");
+    fs::create_dir_all(source.join("model/Print")).unwrap();
+    for (path, cfml) in [
+        ("model/Print.cfc", "component persistent=true table='Printed' { public function identify() { return 'print'; } }"),
+        ("model/Cf_Print.cfc", "component { public function identify() { return 'prefixed'; } }"),
+        ("model/Receipt.cfc", "component extends='Print' { public function inherited() { return super.identify(); } }"),
+        ("model/Print/Item.cfc", "component { public function identify() { return 'package'; } }"),
+        ("model/Break.cfc", "interface { public function identify(); }"),
+        ("model/Contract.cfc", "component implements='Break' { public function identify() { return 'interface'; } }"),
+        ("index.cfm", r#"<cfscript>
+            name = "model.Print";
+            reserved = createObject("component", name);
+            name = "model.Cf_Print";
+            prefixed = createObject("component", name);
+            meta = getMetadata(reserved);
+            writeOutput(reserved.identify() & "|" & prefixed.identify() & "|");
+            writeOutput(new model.Print().identify() & "|" & new model.Receipt().inherited() & "|");
+            writeOutput(new model.Print.Item().identify() & "|" & new model.Contract().identify() & "|");
+            writeOutput(meta.name & "|" & getMetadata(prefixed).name & "|" & entityName(reserved));
+        </cfscript>"#),
+    ] {
+        fs::write(source.join(path), cfml).unwrap();
+    }
+    let options = Options { recursive: true, app_root: Some(output.clone()), ..Options::default() };
+    let mut diagnostics = DiagnosticCollector::new();
+    phusion_core::transpile_dir(&source, &output, &options, &mut diagnostics).unwrap();
+    let declarations = [
+        fs::read_to_string(output.join("model/Print.php")).unwrap(),
+        fs::read_to_string(output.join("model/Cf_Print.php")).unwrap(),
+        fs::read_to_string(output.join("model/Break.php")).unwrap(),
+        fs::read_to_string(output.join("model/Print/Item.php")).unwrap(),
+    ];
+    let result = Command::new("php").arg(output.join("index.php")).output();
+    fs::remove_dir_all(root).unwrap();
+    let result = result.unwrap();
+    assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
+    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(declarations[0].contains("class Cf_Print"));
+    assert!(declarations[1].contains("class Cf_Cf_Print"));
+    assert!(declarations[2].contains("interface Cf_Break"));
+    assert!(declarations[3].contains(r"namespace App\model\Print;"));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(),
+        "print|prefixed|print|print|package|interface|model.Print|model.Cf_Print|Print");
+}
+
+#[test]
+fn namespaced_markup_and_taglibs_keep_their_distinct_output() {
+    use std::{fs, process::Command};
+    let root = std::env::temp_dir().join(format!("phusion_namespaced_markup_{}", std::process::id()));
+    let source = root.join("source");
+    let output = root.join("output");
+    fs::create_dir_all(source.join("tags")).unwrap();
+    fs::write(source.join("tags/label.cfm"), r#"<cfoutput>#attributes.value#</cfoutput>"#).unwrap();
+    fs::write(source.join("index.cfm"), concat!(
+        r##"<cfimport prefix="ui" taglib="./tags"><doc:raw ref="urn:#fragment"/>"##,
+        r##"<cfset payload = "label"><cfoutput><box xmlns:doc="urn:doc">"##,
+        r##"<doc:Element doc:id = '##literal#1+2#'><cfif true><ui:Label value="#payload#"/></cfif></doc:Element>"##,
+        r##"</box></cfoutput>"##,
+    )).unwrap();
+    let options = Options { recursive: true, app_root: Some(output.clone()), ..Options::default() };
+    let mut diagnostics = DiagnosticCollector::new();
+    phusion_core::transpile_dir(&source, &output, &options, &mut diagnostics).unwrap();
+    let result = Command::new("php").arg(output.join("index.php")).output().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
+    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), concat!(
+        r##"<doc:raw ref="urn:#fragment"/><box xmlns:doc="urn:doc">"##,
+        r##"<doc:Element doc:id = '#literal3'>label</doc:Element></box>"##,
+    ));
+}
+
+#[test]
+fn cfml_dialect_constructs_keep_their_values_after_conversion() {
+    use std::{fs, process::Command};
+    let root = std::env::temp_dir().join(format!("phusion_dialect_constructs_{}", std::process::id()));
+    let source = root.join("source");
+    let output = root.join("output");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("Probe.cfc"), r##"<cfcomponent>
+        <cffunction name="compute" returntype="string" output="false" api:format="application/json">
+            <cfset variables.count = 40>
+            <cfset var count = 2>
+            <cfset var count += 3>
+            <cfscript>
+                var count += 4;
+                var values = {nested:{1:"one", "01":"leading"}};
+                if (true || // the right operand must remain short-circuited
+                    neverCalled()) {
+                    if (true && // the result still depends on the right operand
+                        local.count == 9) {
+                        return "#values.nested.1#|#values.nested.01#|#count#|#variables.count#";
+                    }
+                }
+                return "wrong";
+            </cfscript>
+        </cffunction>
+    </cfcomponent>"##).unwrap();
+    fs::write(source.join("Flow.cfc"), r#"final component {
+        public string function earlyExit(required boolean stop) {
+            if (stop) { break; }
+            return "after";
+        }
+        public string function loopAndSwitch() {
+            var result = "";
+            for (var i=1; i<=3; i++) {
+                if (i>1) { break; }
+                result = "loop";
+            }
+            switch (result) {
+                case "loop": result &= "|switch"; break;
+                default: result = "wrong";
+            }
+            return result;
+        }
+    }"#).unwrap();
+    fs::write(source.join("index.cfm"), r##"<cfobject type="java" class="java.text.DateFormat" action="create" name="df">
+        <cfscript>
+            probe = new Probe();
+            flow = new Flow();
+            meta = getMetadata(probe).functions;
+            writeOutput(probe.compute() & "|" & meta[1]["api:format"] & "|");
+            writeOutput(serializeJSON(isObject(df.getDateInstance(3))) & "|");
+            writeOutput(serializeJSON([flow.earlyExit(false), flow.earlyExit(true)]) & "|");
+            writeOutput(flow.loopAndSwitch());
+        </cfscript>"##).unwrap();
+    let options = Options { recursive: true, app_root: Some(output.clone()), ..Options::default() };
+    let mut diagnostics = DiagnosticCollector::new();
+    phusion_core::transpile_dir(&source, &output, &options, &mut diagnostics).unwrap();
+    let flow = fs::read_to_string(output.join("Flow.php")).unwrap();
+    let result = Command::new("php").arg(output.join("index.php")).output().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
+    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(flow.lines().any(|line| line.contains("function loopAndSwitch(") && line.contains("): string")), "{flow}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(),
+        r#"one|leading|9|40|application/json|true|["after",null]|loop|switch"#);
 }
 
 #[test]
@@ -197,7 +433,7 @@ fn directory_list_discovers_converted_components_without_treating_pages_as_compo
         output.join("run.php"),
         r#"<?php
         require __DIR__ . '/Cf/bootstrap.php';
-        echo implode('|', (array) \Cf\directory_list(__DIR__, false, 'name', '*.cfc'));
+        echo implode('|', \Cf\Value::toArray(\Cf\directory_list(__DIR__, false, 'name', '*.cfc')));
         echo \Cf\load_component('Shared') && class_exists(\App\Shared::class, false) ? '|component' : '|missing';
         echo '|';
         include __DIR__ . '/filter.php';
@@ -358,6 +594,43 @@ fn interpolated_output_keeps_all_converted_template_urls() {
         String::from_utf8_lossy(&result.stdout).trim(),
         "<script>const path = \"/first.php?next=/second.php&id=7\";</script>\n\n/third.php?next=/fourth.php&id=7"
     );
+}
+
+#[test]
+fn generated_templates_keep_cf_values_and_comma_joined_query_sources() {
+    let php = transpile_fixture(r#"
+        <cfset stamp = createDateTime(2024, 6, 12, 10, 30, 0)>
+        <cfif NOT isSimpleValue(value=stamp) OR isObject(stamp) OR isSimpleValue({}) OR isObject([])>
+            <cfthrow message="Expected CFML date and collection types">
+        </cfif>
+        <cfif listDeleteAt("status.label", 1, "._") NEQ "label" OR listDeleteAt("a.b_c", 1, "._") NEQ "b_c">
+            <cfthrow message="Expected ListDeleteAt to honor each separator and preserve the remaining list">
+        </cfif>
+        <cfset prices = queryNew("itemID,amount", "integer,integer", [{itemID:1,amount:24},{itemID:2,amount:39}])>
+        <cfset allowed = queryNew("allowedID", "integer", [{allowedID:2}])>
+        <cfquery name="matched" dbtype="query">
+            SELECT prices.itemID, prices.amount FROM prices, Allowed WHERE prices.itemID = allowed.allowedID
+        </cfquery>
+        <cfif matched.recordCount NEQ 1 OR matched.amount[1] NEQ 39>
+            <cfthrow message="Expected both input queries to participate in the join">
+        </cfif>
+        <cfset allowed = queryNew("allowedID", "integer")>
+        <cfquery name="emptyResult" dbtype="query">
+            SELECT prices.itemID FROM prices, Allowed WHERE prices.itemID = allowed.allowedID
+        </cfquery>
+        <cfif emptyResult.recordCount NEQ 0 OR NOT listFindNoCase(queryColumnList(emptyResult), "itemID")>
+            <cfthrow message="Expected the empty input query to retain its columns">
+        </cfif>
+    "#);
+    let mut process = std::process::Command::new("php")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut process.stdin.take().unwrap(), php.as_bytes()).unwrap();
+    let result = process.wait_with_output().unwrap();
+    assert!(result.status.success() && result.stderr.is_empty(), "{}", String::from_utf8_lossy(&result.stderr));
 }
 
 #[test]
@@ -578,7 +851,7 @@ fn component_emits_custom_metadata_on_native_declarations() {
     .unwrap();
     assert!(php.contains("#[\\Cf\\MetaAttr(declaredProperties: true, attrs: ['table' => 'titems'])]"), "{php}");
     assert!(php.contains("#[\\Cf\\MetaAttr(attrs: ['fieldtype' => 'id'])]"), "{php}");
-    assert!(php.contains("public $enabled = false;"), "{php}");
+    assert!(php.contains("public mixed $enabled = false;"), "{php}");
     assert!(php.to_ascii_lowercase().contains("function isenabled("), "{php}");
 }
 
@@ -628,6 +901,70 @@ fn persistent_cfc_emits_doctrine_attrs() {
     assert!(
         php.contains("Mapping\\Column") || php.contains("Mapping\\Id"),
         "missing column/id:\n{php}"
+    );
+}
+
+#[test]
+fn lazy_orm_associations_expose_the_mapped_component_metadata() {
+    use std::{fs, process::Command};
+
+    let root = std::env::temp_dir().join(format!("phusion_orm_proxy_metadata_{}", std::process::id()));
+    let source = root.join("source");
+    let output = root.join("output");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("Warehouse.cfc"),
+        r#"component persistent="true" entityName="InventoryWarehouse" table="warehouses" {
+            property name="warehouseID" fieldtype="id";
+            public function describe() { return "warehouse"; }
+        }"#,
+    )
+    .unwrap();
+    let options = Options {
+        app_root: Some(output.clone()),
+        runtime_mode: phusion_core::runtime::RuntimeMode::Shared,
+        ..Options::default()
+    };
+    let mut diagnostics = DiagnosticCollector::new();
+    phusion_core::transpile_dir(&source, &output, &options, &mut diagnostics).unwrap();
+    assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
+
+    let probe = output.join("verify.php");
+    fs::write(
+        &probe,
+        r#"<?php
+        namespace Doctrine\Persistence {
+            interface Proxy {
+                public function __load(): void;
+                public function __isInitialized(): bool;
+            }
+        }
+        namespace {
+            require __DIR__ . '/Warehouse.php';
+            class LazyWarehouse extends \App\Warehouse implements \Doctrine\Persistence\Proxy {
+                public function __load(): void { throw new \LogicException('Metadata must not hydrate the proxy'); }
+                public function __isInitialized(): bool { return false; }
+            }
+            $proxy = new LazyWarehouse();
+            $meta = \Cf\get_metadata($proxy);
+            echo $meta['name'], '|', $meta['entityName'], '|', $meta['table'], '|', $meta['properties'][0]['name'];
+            foreach ($meta['functions'] as $method) {
+                if ($method['name'] === 'describe') echo '|', $method['name'];
+            }
+        }"#,
+    )
+    .unwrap();
+    let result = Command::new("php").arg(probe).output();
+    fs::remove_dir_all(root).unwrap();
+    let result = result.expect("run PHP");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "Warehouse|InventoryWarehouse|warehouses|warehouseID|describe"
     );
 }
 
@@ -703,6 +1040,39 @@ file action="uploadAll" destination=dest accept=mime
     assert!(php.contains(r"$singleresult = \Cf\file_upload(destination: $dest, filefield: $field"), "{php}");
     assert!(php.contains("nameconflict: $policy, accept: $mime, allowedextensions: $extensions, strict: $detect"), "{php}");
     assert!(php.contains(r"$batchresult = \Cf\file_upload_all(destination: $dest, accept: $mime, allowedextensions: $extensions"), "{php}");
+}
+
+#[test]
+fn function_style_savecontent_captures_nested_output() {
+    let php = transpile_fixture(r#"<cfscript>
+        writeOutput("before|");
+        target = "variables.inner";
+        cfsavecontent(variable="variables.outer") {
+            writeOutput("[");
+            CFSaveContent(VARIABLE=target) {
+                writeOutput("inner");
+            }
+            writeOutput(inner & "]");
+        }
+        savecontent variable="control" {
+            writeOutput("control");
+        }
+        writeOutput(outer & "|" & inner & "|" & control & "|");
+    </cfscript><cfsavecontent variable="markup">tag</cfsavecontent><cfoutput>#markup#</cfoutput>"#);
+    let mut process = std::process::Command::new("php")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut process.stdin.take().unwrap(), php.as_bytes()).unwrap();
+    let output = process.wait_with_output().unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "before|[inner]|inner|control|tag");
 }
 
 #[test]
@@ -824,4 +1194,353 @@ writeOutput(serializeJSON([
         r#"["/native?key=value","PATCH","/","C:\\dir\\","/","a//",3,3,3,true,true,2,4,"1234",["a","","b"],["a","","b"],["a","b",""],[""],[],1,true,true]"#
     ).unwrap();
     assert_eq!(actual, expected);
+}
+
+
+mod grammar_compatibility {
+    use std::fs;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use phusion_core::cli::Options;
+    use phusion_core::diagnostics::DiagnosticCollector;
+    use phusion_core::runtime::RuntimeMode;
+    use phusion_core::{transpile_dir, transpile_str};
+
+    fn transpile(source: &str, file: &str, options: &Options) -> String {
+        let mut diagnostics = DiagnosticCollector::new();
+        let (php, _) = transpile_str(source, file, options, &mut diagnostics)
+            .unwrap_or_else(|error| panic!("{error}\n{}", diagnostics.render_text()));
+        assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
+        php
+    }
+
+    fn run_inline(source: &str) -> String {
+        let php = transpile(source, "index.cfm", &Options::default());
+        let mut process = Command::new("php")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(php.as_bytes())
+            .unwrap();
+        checked_stdout(process.wait_with_output().unwrap())
+    }
+
+    fn checked_stdout(output: std::process::Output) -> String {
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn collection_lowering_uses_native_storage_and_preserves_aliases() {
+        let source = r#"<cfscript>
+            cfsetting(showdebugoutput=false);
+            list = [1];
+            alias = list;
+            arrayAppend(alias, 2);
+            fields = {"DisplayName": "first"};
+            fields["displayNAME"] = "second";
+            writeOutput(serializeJSON([list[1], list[2], fields["DISPLAYNAME"], structCount(fields)]));
+        </cfscript>"#;
+        let php = transpile(source, "index.cfm", &Options::default());
+        assert!(!php.contains("ArrayObject"));
+        assert!(php.contains("serialize_json(["));
+        assert_eq!(run_inline(source), r#"[1,2,"second",1]"#);
+    }
+
+    #[test]
+    fn quoted_struct_keys_keep_their_spelling_when_serialized() {
+        let source = r#"<cfscript>
+            fields = {"DisplayName": "first", "API.Token": "external"};
+            fields["displayNAME"] = "updated";
+            fields["NewKey"] = 4;
+            key = "RequestID";
+            fields[key] = 3;
+            strict = structNew("casesensitive");
+            strict["Code"] = 1;
+            strict["code"] = 2;
+            writeOutput(serializeJSON([
+                fields, fields["DISPLAYNAME"], fields.displayname,
+                strict["Code"], strict["code"], structKeyExists(strict, "CODE")
+            ]));
+        </cfscript>"#;
+        assert_eq!(
+            run_inline(source),
+            r#"[{"DisplayName":"updated","API.Token":"external","NewKey":4,"RequestID":3},"updated","updated",1,2,false]"#
+        );
+    }
+
+    #[test]
+    fn bare_and_dot_keys_follow_the_templates_case_directive() {
+        let source = r#"<cfscript>
+            person = {UserName: "Ada"};
+            person.Address.Line1 = "Main";
+            person.DisplayName = "First";
+            person["displayname"] = "Updated";
+            strict = structNew("casesensitive");
+            strict.Name = 1;
+            strict.name = 2;
+            strict.Rows = [0];
+            strict.Rows[1] = 3;
+            writeOutput(serializeJSON([person, strict.Name, strict.name, strict.Rows[1]]));
+        </cfscript>"#;
+        assert_eq!(
+            run_inline(source),
+            r#"[{"USERNAME":"Ada","ADDRESS":{"LINE1":"Main"},"DISPLAYNAME":"Updated"},2,2,3]"#
+        );
+        let preserved = format!(r#"<cfprocessingdirective preserveCase="true">{source}"#);
+        assert_eq!(
+            run_inline(&preserved),
+            r#"[{"UserName":"Ada","Address":{"Line1":"Main"},"DisplayName":"Updated"},1,2,3]"#
+        );
+    }
+
+    #[test]
+    fn http_urls_keep_remote_cfml_extensions() {
+        let options = Options { omit_runtime: true, ..Options::default() };
+        let php = transpile(
+            r##"<cfhttp url="https://api.example.test/search.cfm?q=1"><cfscript>
+                endpoint = "https://api.example.test/query.cfm?callback=remote.cfm";
+                cfhttp(url=endpoint);
+                origin = "https://api.example.test";
+                cfhttp(url="#origin#/data.cfm?format=json");
+                dynamicEndpoint = "#origin#/external.cfm?format=json";
+                cfhttp(url=dynamicEndpoint);
+            </cfscript>"##,
+            "index.cfm",
+            &options,
+        );
+        assert!(php.contains(r#""https://api.example.test/search.cfm?q=1""#), "{php}");
+        assert!(php.contains(r#""https://api.example.test/query.cfm?callback=remote.cfm""#), "{php}");
+        assert!(php.contains(r#""/data.cfm?format=json""#), "{php}");
+        assert!(php.contains(r#""/external.cfm?format=json""#), "{php}");
+        assert!(!php.contains("search.php"), "{php}");
+    }
+
+    #[test]
+    fn script_tags_use_existing_tag_lowering() {
+        let source = r#"<cfscript>
+            cfloop(from=1, to=2, index="i") { writeOutput(i); }
+            loop from=3 to=4 item="i" { writeOutput(i); }
+            cflock(name="grammar-probe", type="exclusive", timeout=1) { writeOutput("|lock|"); }
+            cfsilent() { writeOutput("hidden"); }
+            cfsavecontent(variable="captured") { writeOutput("saved"); }
+            writeOutput(captured);
+        </cfscript>"#;
+        assert_eq!(run_inline(source), "1234|lock|saved");
+
+        let options = Options {
+            omit_runtime: true,
+            ..Options::default()
+        };
+        let php = transpile(
+            r#"<cfscript>
+            cfhttp(url="http://localhost", method="get", result="response", throwOnError=true);
+            cfhttp(url="http://localhost") { cfhttpparam(type="url", name="k", value=1); }
+            cfcookie(name="probe", value="one", httpOnly=false);
+            </cfscript>"#,
+            "index.cfm",
+            &options,
+        );
+        assert!(php.contains(r"$response = \Cf\Http::run('get',"), "{php}");
+        assert!(php.contains("'name' => 'k'"), "{php}");
+        assert!(php.contains("'throwonerror' => true"), "{php}");
+        assert!(php.contains("setcookie("), "{php}");
+
+        let mut diagnostics = DiagnosticCollector::new();
+        transpile_str(
+            r#"<cfscript>cferror(template="error.cfm");</cfscript>"#,
+            "index.cfm",
+            &options,
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert!(diagnostics
+            .render_text()
+            .contains("Unsupported tag: <cferror>"));
+    }
+
+    #[test]
+    fn tag_options_preserve_capture_and_query_loop_behavior() {
+        let source = r##"<cfset captured="start|"><cfsavecontent variable="captured" append="true" trim="true">  end  </cfsavecontent><cfscript>
+            target = "captured";
+            trimIt = true;
+            cfsavecontent(variable=target, append=true, trim=trimIt) { writeOutput("  ! "); }
+            cfloop(times=2) { writeOutput("x"); }
+            cfflush();
+        </cfscript><cfloop list="red,blue" index="i" item="color"><cfoutput>#i#:#color#|</cfoutput></cfloop><cfset s={"key":"value"}><cfloop struct="#s#" index="keyName" item="entry"><cfoutput>#keyName#=#entry#|</cfoutput></cfloop><cfset rows=queryNew("team,person","varchar,varchar",[["A","Ada"],["A","Bea"],["B","Cam"]])><cfloop query="rows" group="team"><cfoutput>#team#|</cfoutput></cfloop><cfloop query="rows" maxrows="1"><cfoutput>#person#|</cfoutput></cfloop><cfoutput query="rows" group="team">#team#: <cfoutput>#person# </cfoutput>|</cfoutput><cfoutput>#captured#</cfoutput>"##;
+        assert_eq!(
+            run_inline(source),
+            "xx1:red|2:blue|key=value|A|B|Ada|A: Ada Bea |B: Cam |start|end!"
+        );
+    }
+
+    #[test]
+    fn timeout_checks_body_deadlines_without_changing_variable_scope() {
+        let source = r#"<cfscript>
+            value = "before";
+            cftimeout(timespan=1) { value = "inside"; }
+            cftimeout(timespan=0.005, onTimeout=function(duration) { writeOutput("timeout|"); }) {
+                sleep(30);
+                writeOutput("late");
+            }
+            cftimeout(onError=function(error) { writeOutput(error.message & "|"); }) {
+                throw(message="caught");
+            }
+            writeOutput(value);
+        </cfscript>"#;
+        assert_eq!(run_inline(source), "timeout|caught|inside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multipart_mail_renders_separate_mime_alternatives() {
+        let source = r#"<cfmail to="to@example.test" from="from@example.test" subject="fixture"><cfmailpart type="text/plain">Plain fixture</cfmailpart><cfif true><cfmailpart type="text/html"><b>HTML fixture</b></cfmailpart></cfif></cfmail>"#;
+        let php = transpile(source, "index.cfm", &Options::default());
+        let path = std::env::temp_dir().join(format!("phusion_mail_{}.txt", std::process::id()));
+        let quoted_path = path.to_string_lossy().replace('\'', "'\\''");
+        let mut process = Command::new("php")
+            .arg("-d")
+            .arg(format!("sendmail_path=cat > '{quoted_path}'"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        process.stdin.take().unwrap().write_all(php.as_bytes()).unwrap();
+        checked_stdout(process.wait_with_output().unwrap());
+        let message = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(message.contains("Content-Type: multipart/alternative;"), "{message}");
+        assert!(message.contains("Content-Type: text/plain; charset=UTF-8"), "{message}");
+        assert!(message.contains("Content-Type: text/html; charset=UTF-8"), "{message}");
+        assert!(message.contains("Plain fixture") && message.contains("<b>HTML fixture</b>"), "{message}");
+        assert!(!message.contains("<cfmailpart"), "{message}");
+    }
+
+    #[test]
+    fn omitted_loop_clauses_and_labels_preserve_control_flow() {
+        let source = r#"<cfscript>
+            ; ; i=1;
+            for (; i<=2; i++) writeOutput(i);
+            for (i=3; ; i++) { writeOutput(i); if (i==4) break; }
+            for (i=5; i<=6; ) { writeOutput(i); i++; }
+            do i--; while (i > 5);
+            writeOutput(i);
+            while ( // comment before the condition
+                false) { writeOutput("hidden"); }
+            outer: for (i=7; i<=9; i++) {
+                for (j=1; j<=2; j++) {
+                    switch (i) {
+                        case 7: writeOutput(i); continue outer;
+                        case 8: writeOutput(i); break outer;
+                    }
+                }
+            }
+        </cfscript><cfloop from="1" to="2" index="i" label="tagLoop"><cfloop from="1" to="2" index="j"><cfoutput>#i#</cfoutput><cfcontinue "tagLoop"></cfloop></cfloop>"#;
+        assert_eq!(run_inline(source), "12345657812");
+    }
+
+    #[test]
+    fn local_declarations_assignment_chains_retry_and_islands_execute() {
+        let source = r#"<cfscript>
+            function capture(value,) {
+                var fresh;
+                var outer = local.inner = value;
+                return serializeJSON([structKeyExists(local, "fresh"), local.fresh, outer, inner]);
+            }
+            writeOutput(capture(1 + // comment after the operator
+                2));
+            i=0;
+            history="";
+            try {
+                i++;
+                history &= "t";
+                if (i==1) throw(message="again");
+            } catch (any e) {
+                history &= "c";
+                retry;
+            } finally {
+                history &= "f";
+            }
+            if (true) {
+                ```<strong><cfoutput>#history#</cfoutput></strong>```
+            }
+        </cfscript><cfif true>ok</cfif >"#;
+        assert_eq!(
+            run_inline(source),
+            r#"[true,"",3,3]<strong>tctf</strong>ok"#
+        );
+    }
+
+    #[test]
+    fn directory_conversion_links_script_templates_and_static_fields() {
+        let root = std::env::temp_dir().join(format!("phusion_grammar_{}", std::process::id()));
+        let input = root.join("input");
+        let output = root.join("output");
+        fs::create_dir_all(input.join("views")).unwrap();
+        fs::write(input.join("views/shared.cfm"), "markup|").unwrap();
+        fs::write(input.join("views/shared.cfs"), r#"writeOutput("script|");"#).unwrap();
+        fs::write(input.join("views/header.cfm"), "header|").unwrap();
+        fs::write(input.join("views/lines.txt"), "first\nsecond\n").unwrap();
+        fs::write(
+            input.join("marker.cfm"),
+            "<cfoutput>#attributes.value#</cfoutput>",
+        )
+        .unwrap();
+        fs::write(
+            input.join("Base.cfc"),
+            r#"<cfcomponent><cfstatic><cfset static.label="static"></cfstatic><cffunction name="displayLabel"><cfreturn "method"></cffunction></cfcomponent>"#,
+        )
+        .unwrap();
+        fs::write(
+            input.join("Child.cfc"),
+            r#"component extends="Base" { static { static.other="child"; } }"#,
+        )
+        .unwrap();
+        fs::write(
+            input.join("index.cfm"),
+            r##"<cfinclude template=views/header.cfm /><cfinclude template=views/header.cfm runOnce="true"><cf_marker value="self|" /><cfscript>
+                cfinclude(template="views/header.cfm",runOnce=true);
+                cf_marker(value="tag|");
+                cf_marker(value="pair|") { writeOutput("body|"); }
+                cfinclude(template="views/shared.cfm");
+                cfinclude(template="views/shared.cfs");
+                ext = "cfs";
+                cfinclude(template="/views/shared." & ext);
+                method = (new Child()).displayLabel;
+                writeOutput(Child::label & "|" & Child::other & "|" & method());
+                cfdirectory(action="list",directory=getDirectoryFromPath(getCurrentTemplatePath()) & "views",name="files",filter="lines.txt");
+                writeOutput("|" & files.recordCount & "|");
+            </cfscript><cfloop file="#expandPath("views/lines.txt")#" index="line" startLine="2"><cfoutput>#line#</cfoutput></cfloop>"##,
+        )
+        .unwrap();
+
+        let options = Options {
+            recursive: true,
+            copy_all: true,
+            runtime_mode: RuntimeMode::Shared,
+            ..Options::default()
+        };
+        let mut diagnostics = DiagnosticCollector::new();
+        let conversion = transpile_dir(&input, &output, &options, &mut diagnostics);
+        let result = Command::new("php").arg(output.join("index.php")).output();
+        fs::remove_dir_all(root).unwrap();
+        conversion.unwrap();
+        assert!(!diagnostics.has_errors(), "{}", diagnostics.render_text());
+        assert_eq!(
+            checked_stdout(result.unwrap()),
+            "header|self|self|tag|pair|body|pair|markup|script|script|static|child|method|1|second"
+        );
+    }
 }

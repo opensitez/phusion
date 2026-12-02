@@ -33,7 +33,13 @@ fn lower_script_statement(
     let l = loc_of(&inner, file);
 
     Some(match inner.as_rule() {
-        Rule::line_comment => return None,
+        Rule::line_comment | Rule::empty_statement => return None,
+        Rule::tag_island => Statement::Try {
+            body: super::tag_parser::lower_body(inner, file, diag),
+            catches: Vec::new(),
+            finally: None,
+            loc: l,
+        },
         Rule::stmt_var => lower_stmt_var(inner, file, l),
         Rule::stmt_compound_set => lower_stmt_compound_set(inner, file, l),
         Rule::stmt_inc_dec => lower_stmt_inc_dec(inner, file, l),
@@ -44,10 +50,31 @@ fn lower_script_statement(
         Rule::stmt_for_in => lower_stmt_for_in(inner, file, diag, l),
         Rule::stmt_while => lower_stmt_while(inner, file, diag, l),
         Rule::stmt_do_while => lower_stmt_do_while(inner, file, diag, l),
+        Rule::stmt_labeled_loop => {
+            let mut parts = inner.into_inner().filter(|p| p.as_rule() != Rule::line_comment);
+            let label = parts.next().unwrap().as_str().to_owned();
+            let loop_pair = parts.next().unwrap();
+            let mut stmt = match loop_pair.as_rule() {
+                Rule::stmt_for_in => lower_stmt_for_in(loop_pair, file, diag, l),
+                Rule::stmt_for_index => lower_stmt_for_index(loop_pair, file, diag, l),
+                Rule::stmt_while => lower_stmt_while(loop_pair, file, diag, l),
+                Rule::stmt_do_while => lower_stmt_do_while(loop_pair, file, diag, l),
+                _ => unreachable!("expected a labeled loop"),
+            };
+            if let Statement::Loop { label: slot, .. } = &mut stmt {
+                *slot = Some(label);
+            }
+            stmt
+        }
         Rule::stmt_switch => lower_stmt_switch(inner, file, diag, l),
         Rule::stmt_return => lower_stmt_return(inner, file, l),
-        Rule::stmt_break => Statement::Break { loc: l },
-        Rule::stmt_continue => Statement::Continue { loc: l },
+        Rule::stmt_break | Rule::stmt_continue => {
+            let is_break = inner.as_rule() == Rule::stmt_break;
+            let label = inner.into_inner().find(|p| p.as_rule() == Rule::script_jump_label)
+                .map(|p| p.as_str().trim().to_owned());
+            if is_break { Statement::Break { label, loc: l } }
+            else { Statement::Continue { label, loc: l } }
+        }
         Rule::stmt_try => lower_stmt_try(inner, file, diag, l),
         Rule::stmt_throw => lower_stmt_throw(inner, file, l),
         Rule::stmt_function_decl => lower_stmt_function_decl(inner, file, diag, l),
@@ -60,6 +87,7 @@ fn lower_script_statement(
         Rule::stmt_include => lower_stmt_include(inner, file, l),
         Rule::stmt_abort => Statement::Abort { status_code: None, message: None, loc: l },
         Rule::stmt_rethrow => Statement::Rethrow { loc: l },
+        Rule::stmt_retry => Statement::Retry { loc: l },
         Rule::stmt_exit => {
             // exit; / exit "loop"; / exit(method=...)
             let method = inner.into_inner().nth(1).map(|p| {
@@ -162,7 +190,7 @@ fn lower_procresult_from_script_attrs(
 fn lower_storedproc_script_body(
     block: Pair<Rule>,
     file: &str,
-    _diag: &mut DiagnosticCollector,
+    diag: &mut DiagnosticCollector,
 ) -> (Vec<ProcParamNode>, Vec<ProcResultNode>) {
     let mut params = Vec::new();
     let mut results = Vec::new();
@@ -184,21 +212,24 @@ fn lower_storedproc_script_body(
         let mut children: Vec<_> = inner.into_inner().collect();
         if matches!(
             children.first().map(|c| c.as_rule()),
-            Some(Rule::stmt_script_tag_query | Rule::stmt_script_tag_other)
+            Some(Rule::stmt_script_tag_call | Rule::stmt_script_tag_query | Rule::stmt_script_tag_other)
         ) {
             children = children.remove(0).into_inner().collect();
         }
         if children.is_empty() {
             continue;
         }
-        let tag_kw = children.remove(0).as_str().to_lowercase();
+        let tag = children.remove(0).as_str().to_ascii_lowercase();
+        let tag_kw = tag.strip_prefix("cf").unwrap_or(&tag);
         let mut attrs = Vec::new();
         for child in children {
-            if child.as_rule() == Rule::script_tag_attr {
-                attrs.push(parse_script_tag_attr(child, file, &l));
+            match child.as_rule() {
+                Rule::script_tag_attr => attrs.push(parse_script_tag_attr(child, file, &l)),
+                Rule::arg_list => attrs.extend(named_script_attributes(lower_arg_list(child, file), tag_kw, &l, diag)),
+                _ => {}
             }
         }
-        match tag_kw.as_str() {
+        match tag_kw {
             "procparam" => params.push(lower_procparam_from_script_attrs(&attrs, l)),
             "procresult" => results.push(lower_procresult_from_script_attrs(&attrs, l)),
             _ => {}
@@ -258,7 +289,7 @@ fn lower_script_query_body(body: Vec<Statement>, diag: &mut DiagnosticCollector)
                 let otherwise = lower_script_query_body(else_body.unwrap_or_default(), diag);
                 Some(QueryBodyNode::Conditional { branches, otherwise })
             }
-            Statement::Loop { kind, body, loc } => {
+            Statement::Loop { kind, body, label, loc } => {
                 let body = lower_script_query_body(body, diag)
                     .into_iter()
                     .map(|fragment| Statement::AppendQuerySql {
@@ -266,7 +297,7 @@ fn lower_script_query_body(body: Vec<Statement>, diag: &mut DiagnosticCollector)
                         loc: loc.clone(),
                     })
                     .collect();
-                Some(QueryBodyNode::Control(Statement::Loop { kind, body, loc }))
+                Some(QueryBodyNode::Control(Statement::Loop { kind, body, label, loc }))
             }
             stmt => Some(QueryBodyNode::Control(stmt)),
         })
@@ -311,6 +342,7 @@ fn lower_stmt_script_tag(
         };
     }
     // The specific script tag form wraps the name, attributes, and body.
+    let function_style = children.first().is_some_and(|p| p.as_rule() == Rule::stmt_script_tag_call);
     if matches!(
         children.first().map(|c| c.as_rule()),
         Some(Rule::stmt_script_tag_call | Rule::stmt_script_tag_query | Rule::stmt_script_tag_other)
@@ -325,12 +357,14 @@ fn lower_stmt_script_tag(
         };
     }
     let raw_kw = children.remove(0).as_str().to_ascii_lowercase();
-    let kw = raw_kw.strip_prefix("cf").unwrap_or(&raw_kw).to_string();
+    let custom = raw_kw.starts_with("cf_");
+    let kw = if custom { "module" } else { raw_kw.strip_prefix("cf").unwrap_or(&raw_kw) };
     let mut attrs: Vec<(String, Option<Expression>)> = Vec::new();
     let mut body_stmts: Vec<Statement> = Vec::new();
     let mut body_nodes: Vec<TemplateNode> = Vec::new();
     let mut stored_params: Vec<ProcParamNode> = Vec::new();
     let mut stored_results: Vec<ProcResultNode> = Vec::new();
+    let mut has_body = false;
 
     for child in children {
         match child.as_rule() {
@@ -338,17 +372,20 @@ fn lower_stmt_script_tag(
                 attrs.push(parse_script_tag_attr(child, file, &l));
             }
             Rule::arg_list => {
-                attrs.extend(named_script_attributes(lower_arg_list(child, file), &kw, &l, diag));
+                attrs.extend(named_script_attributes(lower_arg_list(child, file), kw, &l, diag));
             }
             Rule::script_block if kw == "storedproc" => {
+                has_body = true;
                 let (p, r) = lower_storedproc_script_body(child, file, diag);
                 stored_params = p;
                 stored_results = r;
             }
             Rule::script_block => {
+                has_body = true;
                 body_stmts = lower_script_block(child, file, diag);
             }
             Rule::script_raw_block => {
+                has_body = true;
                 let fallback = child.as_str().to_string();
                 let text = child
                     .into_inner()
@@ -364,8 +401,62 @@ fn lower_stmt_script_tag(
         }
     }
 
-    match kw.as_str() {
+    if function_style {
+        let problem = match kw {
+            "query" | "mail" | "savecontent" | "lock" | "silent" | "loop" if !has_body => {
+                Some("requires a body")
+            }
+            "include" | "log" | "header" | "setting" | "param" | "application" | "content" | "cookie" if has_body => {
+                Some("does not take a body")
+            }
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            diag.error(codes::E001, file, l.start_line, l.start_col, &format!("{raw_kw} {problem}"));
+        }
+    }
+
+    match kw {
+        "module" => {
+            let template = if custom { None } else { get_attr_expr(&attrs, "template") };
+            let template = template.unwrap_or_else(|| Expression::StringLiteral {
+                value: String::new(),
+                loc: l.clone(),
+            });
+            let name = if custom { Some(raw_kw.clone()) } else { get_attr(&attrs, "name") };
+            if has_body {
+                body_nodes.push(TemplateNode::ScriptBlock { stmts: body_stmts, loc: l.clone() });
+            }
+            super::tag_parser::module_from_attrs(&attrs, name, template, body_nodes, has_body, l, !custom)
+        }
+        "include" => super::tag_parser::include_from_attributes(&attrs, l),
+        "directory" => super::tag_parser::directory_from_attributes(&attrs, l),
+        "location" => super::tag_parser::location_from_attributes(&attrs, l),
+        "flush" => Statement::Flush { interval: get_attr_expr(&attrs, "interval"), loc: l },
+        "timeout" => {
+            if has_body && body_nodes.is_empty() {
+                body_nodes.push(TemplateNode::ScriptBlock { stmts: body_stmts, loc: l.clone() });
+            }
+            super::tag_parser::timeout_from_attributes(&attrs, body_nodes, l)
+        }
+        "log" => super::tag_parser::log_from_attributes(&attrs, l),
+        "cookie" => super::tag_parser::cookie_from_attributes(&attrs, l),
+        "loop" => Statement::Loop {
+            kind: super::tag_parser::lower_loop_kind(&attrs, file, diag, &l),
+            body: body_stmts,
+            label: get_attr(&attrs, "label"),
+            loc: l,
+        },
+        "break" => Statement::Break { label: get_attr(&attrs, "label"), loc: l },
+        "continue" => Statement::Continue { label: get_attr(&attrs, "label"), loc: l },
+        "rethrow" => Statement::Rethrow { loc: l },
+        "retry" => Statement::Retry { loc: l },
+        "static" => Statement::StaticBlock { body: body_stmts, loc: l },
         "header" => super::tag_parser::header_from_attributes(&attrs, l),
+        "setting" => super::tag_parser::setting_from_attributes(&attrs, l),
+        "content" => super::tag_parser::content_from_attributes(&attrs, l),
+        "param" => super::tag_parser::param_from_attributes(&attrs, l),
+        "application" => super::tag_parser::application_from_attributes(&attrs, l),
         "savecontent" => {
             let variable = get_attr_expr(&attrs, "variable").unwrap_or_else(|| {
                 Expression::StringLiteral {
@@ -385,6 +476,8 @@ fn lower_stmt_script_tag(
             Statement::SaveContent {
                 variable,
                 body,
+                append: get_attr_expr(&attrs, "append"),
+                trim: get_attr_expr(&attrs, "trim"),
                 loc: l,
             }
         }
@@ -517,7 +610,7 @@ fn lower_stmt_script_tag(
         },
         // Nested only — absorbed by storedproc; ignore if seen alone.
         "procparam" | "procresult" => Statement::UnsupportedTag {
-            name: kw,
+            name: raw_kw,
             raw,
             loc: l,
         },
@@ -788,7 +881,7 @@ fn lower_stmt_script_tag(
             loc: l,
         },
         "login" | "loginuser" | "logout" => {
-            let action = kw.clone();
+            let action = kw.to_owned();
             let body = if !body_nodes.is_empty() {
                 body_nodes
             } else if !body_stmts.is_empty() {
@@ -816,19 +909,7 @@ fn lower_stmt_script_tag(
             body: body_stmts,
             loc: l,
         },
-        "http" => Statement::Http {
-            method: get_attr(&attrs, "method").unwrap_or_else(|| "GET".to_string()),
-            url: get_attr_expr(&attrs, "url").unwrap_or(Expression::StringLiteral {
-                value: String::new(),
-                loc: l.clone(),
-            }),
-            username: get_attr_expr(&attrs, "username"),
-            password: get_attr_expr(&attrs, "password"),
-            timeout: get_attr_expr(&attrs, "timeout"),
-            result: get_attr(&attrs, "result"),
-            params: lower_script_http_params(body_stmts, diag),
-            loc: l,
-        },
+        "http" => super::tag_parser::http_from_attributes(&attrs, lower_script_http_params(body_stmts, diag), l),
         "pdf" | "document" | "htmltopdf" => {
             let action = if kw == "pdf" {
                 get_attr(&attrs, "action").unwrap_or_else(|| "write".to_string())
@@ -896,6 +977,12 @@ fn lower_stmt_script_tag(
             body: vec![],
             loc: l,
         },
+        "mailpart" => {
+            if has_body && body_nodes.is_empty() {
+                body_nodes.push(TemplateNode::ScriptBlock { stmts: body_stmts, loc: l.clone() });
+            }
+            super::tag_parser::mail_part_from_attributes(&attrs, body_nodes, l)
+        }
         "mail" => Statement::Mail {
             to: get_attr_expr(&attrs, "to").unwrap_or(Expression::StringLiteral {
                 value: String::new(),
@@ -961,7 +1048,7 @@ fn lower_stmt_script_tag(
         },
         "file" => super::tag_parser::file_from_attributes(&attrs, l),
         _ => Statement::UnsupportedTag {
-            name: kw,
+            name: raw_kw,
             raw,
             loc: l,
         },
@@ -993,7 +1080,10 @@ fn loc_of(pair: &Pair<Rule>, file: &str) -> SourceLocation {
 pub(crate) fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector) -> Vec<Statement> {
     match pair.as_rule() {
         Rule::script_body => {
-            let inner = pair.into_inner().next().unwrap();
+            let inner = pair
+                .into_inner()
+                .find(|part| matches!(part.as_rule(), Rule::script_block | Rule::script_statement))
+                .unwrap();
             lower_script_block(inner, file, diag)
         }
         Rule::script_block => pair
@@ -1015,26 +1105,30 @@ pub(crate) fn lower_script_block(pair: Pair<Rule>, file: &str, diag: &mut Diagno
 
 pub(super) fn lower_stmt_var(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
     let children: Vec<_> = pair.into_inner().collect();
-    // stmt_var = kw_var ~ identifier ~ "=" ~ expression ~ ";"
     let name = children
         .iter()
         .find(|p| p.as_rule() == Rule::identifier)
         .map(|p| p.as_str().to_string())
         .unwrap_or_default();
-    let value = children
+    let rhs = children
         .iter()
-        .find(|p| is_expr_rule(p.as_rule()))
-        .map(|p| lower_expr(p.clone(), file))
-        .unwrap_or(Expression::NullLiteral { loc: l.clone() });
-    Statement::Set {
-        target: Expression::Variable {
-            scope: Some("local".to_string()),
-            name,
-            path: vec![],
-            loc: l.clone(),
-        },
-        value,
-        loc: l,
+        .find(|p| p.as_rule() == Rule::assignment_rhs);
+    let target = Expression::Variable {
+        scope: Some("local".to_string()),
+        name,
+        path: vec![],
+        loc: l.clone(),
+    };
+    if let Some(op) = children.iter().find(|p| p.as_rule() == Rule::compound_assign_op) {
+        let rhs = children.iter().find(|p| p.as_rule() == Rule::expression).unwrap();
+        lower_compound_assignment(target, op.as_str(), lower_expr(rhs.clone(), file), l)
+    } else if let Some(rhs) = rhs {
+        let mut values = lower_assignment_rhs(rhs.clone(), file);
+        let value = values.pop().unwrap();
+        assignment_statement(target, values, value, l)
+    } else {
+        let value = Expression::StringLiteral { value: String::new(), loc: l.clone() };
+        Statement::Set { target, value, loc: l }
     }
 }
 
@@ -1045,22 +1139,7 @@ pub(super) fn lower_stmt_compound_set(pair: Pair<Rule>, file: &str, l: SourceLoc
         let target = lower_expr(children.remove(0), file);
         let op_pair = children.remove(0);
         let rhs = lower_expr(children.remove(0), file);
-        let op = match op_pair.as_str().trim() {
-            "-=" => BinaryOperator::Sub,
-            "*=" => BinaryOperator::Mul,
-            "/=" => BinaryOperator::Div,
-            "\\=" => BinaryOperator::IntDiv,
-            "%=" => BinaryOperator::Mod,
-            "&=" => BinaryOperator::Concat,
-            _ => BinaryOperator::Add,
-        };
-        let value = Expression::BinaryOp {
-            op,
-            lhs: Box::new(target.clone()),
-            rhs: Box::new(rhs),
-            loc: l.clone(),
-        };
-        Statement::Set { target, value, loc: l }
+        lower_compound_assignment(target, op_pair.as_str(), rhs, l)
     } else {
         Statement::ErrorNode {
             message: "stmt_compound_set: malformed".to_string(),
@@ -1068,6 +1147,25 @@ pub(super) fn lower_stmt_compound_set(pair: Pair<Rule>, file: &str, l: SourceLoc
             loc: l,
         }
     }
+}
+
+fn lower_compound_assignment(target: Expression, operator: &str, rhs: Expression, loc: SourceLocation) -> Statement {
+    let op = match operator.trim() {
+        "-=" => BinaryOperator::Sub,
+        "*=" => BinaryOperator::Mul,
+        "/=" => BinaryOperator::Div,
+        "\\=" => BinaryOperator::IntDiv,
+        "%=" => BinaryOperator::Mod,
+        "&=" => BinaryOperator::Concat,
+        _ => BinaryOperator::Add,
+    };
+    let value = Expression::BinaryOp {
+        op,
+        lhs: Box::new(target.clone()),
+        rhs: Box::new(rhs),
+        loc: loc.clone(),
+    };
+    Statement::Set { target, value, loc }
 }
 
 fn lower_stmt_inc_dec(pair: Pair<Rule>, _file: &str, l: SourceLocation) -> Statement {
@@ -1093,19 +1191,24 @@ fn lower_stmt_inc_dec(pair: Pair<Rule>, _file: &str, l: SourceLocation) -> State
 }
 
 pub(super) fn lower_stmt_set(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    let mut children: Vec<_> = pair.into_inner().collect();
-    // stmt_set = expression ~ "=" ~ expression ~ ";"
-    // Both sides are expression pairs — the first is the LHS
-    if children.len() >= 2 {
-        let target = lower_expr(children.remove(0), file);
-        let value = lower_expr(children.remove(0), file);
-        Statement::Set { target, value, loc: l }
+    let mut children = pair.into_inner();
+    let target = lower_expr(children.next().unwrap(), file);
+    let mut values = lower_assignment_rhs(children.next().unwrap(), file);
+    let value = values.pop().unwrap();
+    assignment_statement(target, values, value, l)
+}
+
+fn lower_assignment_rhs(pair: Pair<Rule>, file: &str) -> Vec<Expression> {
+    pair.into_inner().filter(|part| part.as_rule() == Rule::expression)
+        .map(|part| lower_expr(part, file)).collect()
+}
+
+fn assignment_statement(target: Expression, mut others: Vec<Expression>, value: Expression, loc: SourceLocation) -> Statement {
+    if others.is_empty() {
+        Statement::Set { target, value, loc }
     } else {
-        Statement::ErrorNode {
-            message: "stmt_set: expected two expressions".to_string(),
-            raw: String::new(),
-            loc: l,
-        }
+        others.insert(0, target);
+        Statement::SetChain { targets: others, value, loc }
     }
 }
 
@@ -1117,7 +1220,7 @@ pub(super) fn lower_stmt_expr(pair: Pair<Rule>, file: &str, l: SourceLocation) -
 // ─── if / else if / else ─────────────────────────────────────────────────────
 
 fn lower_stmt_if(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    let mut children: Vec<_> = pair.into_inner().collect();
+    let mut children: Vec<_> = pair.into_inner().filter(|part| part.as_rule() != Rule::line_comment).collect();
     // stmt_if = "if" "(" expression ")" script_body ~ script_gap
     //           (kw_else ~ "if" ~ "(" ~ expression ~ ")" ~ script_body ~ script_gap)*
     //           (kw_else ~ script_gap ~ script_body)?
@@ -1175,161 +1278,48 @@ fn is_expr_rule(r: Rule) -> bool {
 // ─── for loops ───────────────────────────────────────────────────────────────
 
 fn lower_stmt_for_index(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
-    // stmt_for_index = "for" "(" kw_var? identifier ("=" expression)? ";"
-    //                            expression ";"
-    //                            for_step ")" script_block
-    // When `=` init is omitted (`for (md; cond; step)`), keep the existing value.
-    let children: Vec<_> = pair
-        .into_inner()
-        .filter(|p| !matches!(p.as_rule(), Rule::kw_var_a | Rule::stmt_semi))
-        .collect();
-    let var = children[0].as_str().to_string();
-    let (from, cond_i) = if children.len() >= 5 {
-        (lower_expr(children[1].clone(), file), 2)
-    } else {
-        (
-            Expression::Variable {
-                scope: None,
-                name: var.clone(),
-                path: vec![],
-                loc: l.clone(),
-            },
-            1,
-        )
-    };
-    let cond_expr = lower_expr(children[cond_i].clone(), file);
-    let step_pair = children[cond_i + 1].clone();
-    let body = lower_script_block(children[cond_i + 2].clone(), file, diag);
-
-    if var.contains('.') {
-        if let Some(step) = step_pair.clone().into_inner().find(|part| part.as_rule() == Rule::expression) {
-            return Statement::Loop {
-                kind: LoopKind::ScriptFor {
-                    var, init: from, cond: cond_expr, step_value: lower_expr(step, file), direct_step: true,
-                },
-                body,
-                loc: l,
-            };
+    let mut var = None;
+    let mut init = None;
+    let mut cond = None;
+    let mut step_value = None;
+    let mut step_target = None;
+    let mut body = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::for_init => {
+                let mut parts = child.into_inner()
+                    .filter(|p| !matches!(p.as_rule(), Rule::kw_var_a | Rule::line_comment));
+                var = parts.next().map(|p| p.as_str().to_owned());
+                init = parts.next().map(|p| lower_expr(p, file));
+            }
+            Rule::expression => cond = Some(lower_expr(child, file)),
+            Rule::for_step => {
+                let step = child.into_inner().next().unwrap();
+                let (target, value) = match step.as_rule() {
+                    Rule::stmt_compound_set => {
+                        let Statement::Set { target, value, .. } =
+                            lower_stmt_compound_set(step, file, l.clone()) else { unreachable!() };
+                        (Some(target), value)
+                    }
+                    Rule::for_assignment => {
+                        let mut parts = step.into_inner();
+                        (Some(lower_expr(parts.next().unwrap(), file)), lower_expr(parts.next().unwrap(), file))
+                    }
+                    _ => (None, lower_expr(step, file)),
+                };
+                step_target = target;
+                step_value = Some(value);
+            }
+            Rule::script_body => body = lower_script_block(child, file, diag),
+            _ => {}
         }
     }
-
-    // Steps / conditions that don't fit Index semantics (`i *= 2`, `i > 0; i--`, …)
-    // lower to a general script `for`.
-    let cond_simple = matches!(
-        cond_expr,
-        Expression::BinaryOp { op: BinaryOperator::Lt | BinaryOperator::Lte, .. }
-    );
-    let bare_var = !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if bare_var {
-        let step_value = for_step_general(&step_pair, file, &var, &l);
-        if !cond_simple || step_value.is_some() {
-            let step_value = step_value.unwrap_or_else(|| {
-                // Simple step but non-`<`/`<=` condition: rebuild `var = var ± step`.
-                let step = parse_for_step(step_pair.clone(), file, &l);
-                Expression::BinaryOp {
-                    op: BinaryOperator::Add,
-                    lhs: Box::new(Expression::Variable { scope: None, name: var.clone(), path: vec![], loc: l.clone() }),
-                    rhs: Box::new(step),
-                    loc: l.clone(),
-                }
-            });
-            return Statement::Loop {
-                kind: LoopKind::ScriptFor { var, init: from, cond: cond_expr, step_value, direct_step: false },
-                body,
-                loc: l,
-            };
-        }
-    }
-
-    // Derive upper bound `to` from standard `i <= N` or `i < N` condition
-    let to = match cond_expr {
-        Expression::BinaryOp { op: BinaryOperator::Lte, rhs, .. } => *rhs,
-        Expression::BinaryOp { op: BinaryOperator::Lt, rhs, .. } => Expression::BinaryOp {
-            op: BinaryOperator::Sub,
-            lhs: rhs,
-            rhs: Box::new(Expression::NumberLiteral { value: 1.0, loc: l.clone() }),
-            loc: l.clone(),
-        },
-        other => other,
-    };
-
-    // Derive step expression from `for_step`
-    let step = parse_for_step(step_pair, file, &l);
-
     Statement::Loop {
-        kind: LoopKind::Index {
-            var,
-            from,
-            to,
-            step: Some(step),
-        },
+        kind: LoopKind::ScriptFor { var, init, cond, direct_step: step_target.is_none(), step_target, step_value },
         body,
+        label: None,
         loc: l,
     }
-}
-
-/// For steps that can't be modelled as a numeric Index increment, return the
-/// new value of `var` (e.g. `i *= 2` → `i * 2`, `i = i - 1` → `i - 1`).
-fn for_step_general(pair: &Pair<Rule>, file: &str, var: &str, l: &SourceLocation) -> Option<Expression> {
-    let inner: Vec<_> = pair.clone().into_inner().collect();
-    if inner.iter().any(|p| p.as_rule() == Rule::inc_dec_op) {
-        return None;
-    }
-    let var_expr = || Expression::Variable { scope: None, name: var.to_string(), path: vec![], loc: l.clone() };
-    if let Some(op) = inner.iter().find(|p| p.as_rule() == Rule::compound_assign_op) {
-        let expr_p = inner.iter().find(|p| is_expr_rule(p.as_rule()))?;
-        let op = match op.as_str().trim() {
-            "+=" | "-=" => return None,
-            "*=" => BinaryOperator::Mul,
-            "/=" => BinaryOperator::Div,
-            "\\=" => BinaryOperator::IntDiv,
-            "%=" => BinaryOperator::Mod,
-            "&=" => BinaryOperator::Concat,
-            _ => return None,
-        };
-        return Some(Expression::BinaryOp {
-            op,
-            lhs: Box::new(var_expr()),
-            rhs: Box::new(lower_expr(expr_p.clone(), file)),
-            loc: l.clone(),
-        });
-    }
-    // `identifier = expression` form (first child is the identifier).
-    if inner.len() == 2 && inner[0].as_rule() == Rule::identifier && is_expr_rule(inner[1].as_rule()) {
-        let e = lower_expr(inner[1].clone(), file);
-        if let Expression::BinaryOp { op: BinaryOperator::Add, .. } = &e {
-            return None;
-        }
-        return Some(e);
-    }
-    None
-}
-
-fn parse_for_step(pair: Pair<Rule>, file: &str, l: &SourceLocation) -> Expression {
-    let inner: Vec<_> = pair.into_inner().collect();
-    if let Some(op) = inner.iter().find(|p| p.as_rule() == Rule::inc_dec_op) {
-        let v = if op.as_str().trim() == "--" { -1.0 } else { 1.0 };
-        return Expression::NumberLiteral { value: v, loc: l.clone() };
-    }
-    if let Some(op) = inner.iter().find(|p| p.as_rule() == Rule::compound_assign_op) {
-        if let Some(expr_p) = inner.iter().find(|p| is_expr_rule(p.as_rule())) {
-            let e = lower_expr(expr_p.clone(), file);
-            return if op.as_str().trim() == "-=" {
-                Expression::UnaryOp { op: UnaryOperator::Neg, expr: Box::new(e), loc: l.clone() }
-            } else {
-                e
-            };
-        }
-    }
-    if let Some(expr_p) = inner.iter().find(|p| is_expr_rule(p.as_rule())) {
-        let e = lower_expr(expr_p.clone(), file);
-        // e.g. `i = i + 2` -> extract `2` if BinaryOp(Add/Sub, _, rhs)
-        if let Expression::BinaryOp { op: BinaryOperator::Add, rhs, .. } = &e {
-            return (**rhs).clone();
-        }
-        return e;
-    }
-    Expression::NumberLiteral { value: 1.0, loc: l.clone() }
 }
 
 fn lower_stmt_for_in(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
@@ -1345,9 +1335,11 @@ fn lower_stmt_for_in(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollecto
     Statement::Loop {
         kind: LoopKind::Collection {
             item: var,
+            value: None,
             collection,
         },
         body,
+        label: None,
         loc: l,
     }
 }
@@ -1356,13 +1348,14 @@ fn lower_stmt_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector
     // Filter silent/trailing tokens so stmt_semi cannot shift body indexing.
     let children: Vec<_> = pair
         .into_inner()
-        .filter(|p| !matches!(p.as_rule(), Rule::stmt_semi))
+        .filter(|p| !matches!(p.as_rule(), Rule::stmt_semi | Rule::line_comment | Rule::kw_do))
         .collect();
     let cond = lower_expr(children[0].clone(), file);
     let body = lower_script_block(children[1].clone(), file, diag);
     Statement::Loop {
         kind: LoopKind::Condition { cond },
         body,
+        label: None,
         loc: l,
     }
 }
@@ -1370,13 +1363,14 @@ fn lower_stmt_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector
 fn lower_stmt_do_while(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
     let children: Vec<_> = pair
         .into_inner()
-        .filter(|p| !matches!(p.as_rule(), Rule::stmt_semi))
+        .filter(|p| !matches!(p.as_rule(), Rule::stmt_semi | Rule::line_comment | Rule::kw_do))
         .collect();
     let body = lower_script_block(children[0].clone(), file, diag);
     let cond = lower_expr(children[1].clone(), file);
     Statement::Loop {
         kind: LoopKind::DoWhile { cond },
         body,
+        label: None,
         loc: l,
     }
 }
@@ -1458,6 +1452,17 @@ fn lower_stmt_return(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Stateme
     // `kw_return_a` (atomic) may surface as a child even though `kw_return` is silent.
     let value = pair.into_inner().find_map(|p| match p.as_rule() {
         Rule::kw_return_a | Rule::stmt_semi => None,
+        Rule::return_assignment => {
+            let mut parts = p.into_inner();
+            let lhs = lower_expr(parts.next().unwrap(), file);
+            let rhs = lower_expr(parts.next().unwrap(), file);
+            Some(Expression::BinaryOp {
+                op: BinaryOperator::Assign,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                loc: l.clone(),
+            })
+        }
         _ => Some(lower_expr(p, file)),
     });
     Statement::Return { value, loc: l }
@@ -1498,7 +1503,7 @@ fn lower_stmt_try(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, 
                 }
             }
             Rule::catch_type_script => {
-                let cf_type = children[i].as_str().trim().to_string();
+                let cf_type = children[i].as_str().trim().trim_matches(['"', '\'']).to_string();
                 let var_name = if i + 1 < children.len() && children[i + 1].as_rule() == Rule::identifier {
                     i += 1;
                     children[i].as_str().to_string()
@@ -1606,6 +1611,12 @@ fn lower_stmt_throw(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statemen
 // ─── function / component declarations ───────────────────────────────────────
 
 fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector, l: SourceLocation) -> Statement {
+    let span = pair.as_span();
+    let prefix = span.get_input()[..span.start()].trim_end();
+    let annotations = prefix.strip_suffix("*/").and_then(|before_end| {
+        let start = before_end.rfind("/*")?;
+        before_end[start..].strip_prefix("/**")
+    });
     // fn_access_mod* ~ fn_return_type? ~ kw_function ~ identifier
     // ~ "(" ~ fn_param_list ~ ")" ~ (":" ~ identifier)? ~ fn_script_attr* ~ script_block
     let children: Vec<_> = pair
@@ -1654,7 +1665,7 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
         .unwrap_or_else(|| "anonymous".to_string());
     idx += 1;
 
-    let args = if idx < children.len() && children[idx].as_rule() == Rule::fn_param_list {
+    let mut args = if idx < children.len() && children[idx].as_rule() == Rule::fn_param_list {
         let params = lower_fn_param_list(children[idx].clone(), file);
         idx += 1;
         params
@@ -1690,6 +1701,30 @@ fn lower_stmt_function_decl(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticC
     let mut fn_display_name: Option<String> = None;
     let mut roles: Option<String> = None;
     let mut extra = std::collections::BTreeMap::new();
+    for line in annotations.into_iter().flat_map(str::lines) {
+        let Some(annotation) = line.trim().trim_start_matches('*').trim_start().strip_prefix('@') else {
+            continue;
+        };
+        let (key, value) = annotation.split_once(char::is_whitespace).unwrap_or((annotation, ""));
+        if key.is_empty() {
+            continue;
+        }
+        let value = value.trim().to_owned();
+        let (argument, label) = key.split_once('.').unwrap_or((key, "hint"));
+        if let Some(arg) = args.iter_mut().find(|arg| arg.name.eq_ignore_ascii_case(argument)) {
+            if label.eq_ignore_ascii_case("hint") {
+                if arg.hint.is_none() {
+                    arg.hint = Some(value);
+                }
+            } else {
+                arg.extra.entry(label.to_ascii_lowercase()).or_insert(value);
+            }
+        } else if key.eq_ignore_ascii_case("hint") {
+            fn_hint = Some(value);
+        } else {
+            extra.insert(key.to_ascii_lowercase(), value);
+        }
+    }
     while idx < children.len() && children[idx].as_rule() == Rule::fn_script_attr {
         let mut parts = children[idx].clone().into_inner();
         let key = parts
@@ -1927,7 +1962,7 @@ pub(crate) fn lower_component_parts(
     let mut implements = Vec::new();
     let mut hint = None;
     let mut display_name = None;
-    let mut accessors = false;
+    let mut accessors = None;
     let mut output = None;
     let mut extra = std::collections::BTreeMap::new();
     let mut body_block = None;
@@ -1940,9 +1975,10 @@ pub(crate) fn lower_component_parts(
                     .next()
                     .map(|p| p.as_str().to_lowercase())
                     .unwrap_or_default();
-                let val = inner
+                let val = Some(inner
                     .next()
-                    .map(|p| p.as_str().trim_matches('"').trim_matches('\'').to_string());
+                    .map(|p| p.as_str().trim_matches('"').trim_matches('\'').to_string())
+                    .unwrap_or_default());
                 match key.as_str() {
                     "extends" => extends = val,
                     "implements" => {
@@ -1953,10 +1989,10 @@ pub(crate) fn lower_component_parts(
                     "hint" => hint = val,
                     "displayname" | "name" => display_name = val,
                     "accessors" => {
-                        accessors = matches!(
+                        accessors = Some(matches!(
                             val.as_deref().map(|v| v.trim().to_lowercase()).as_deref(),
                             Some("true" | "yes" | "1")
-                        );
+                        ));
                     }
                     "output" => {
                         output = val.as_deref().map(|v| {
@@ -2006,26 +2042,6 @@ pub(crate) fn lower_component_parts(
                     setter,
                     required,
                     extra: prop_extra,
-                    loc: pl,
-                });
-            }
-            Statement::Param {
-                name: n,
-                type_hint,
-                default,
-                extra: param_extra,
-                loc: pl,
-                ..
-            } => {
-                properties.push(PropertyDecl {
-                    name: n,
-                    type_hint,
-                    default,
-                    hint: None,
-                    getter: None,
-                    setter: None,
-                    required: false,
-                    extra: param_extra,
                     loc: pl,
                 });
             }
@@ -2086,6 +2102,11 @@ pub(crate) fn lower_component_parts(
         }
     }
 
+    let accessors = accessors.unwrap_or_else(|| {
+        extra.get("persistent").is_some_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
+        })
+    });
     ComponentParts {
         extends,
         implements,
@@ -2107,6 +2128,25 @@ fn lower_stmt_param(pair: Pair<Rule>, file: &str, diag: &mut DiagnosticCollector
     let raw = pair.as_str();
     let mut attrs: Vec<(String, Option<Expression>)> = Vec::new();
     for child in pair.into_inner() {
+        if matches!(child.as_rule(), Rule::param_typed | Rule::param_untyped) {
+            let typed = child.as_rule() == Rule::param_typed;
+            let mut fields = child.into_inner();
+            let type_hint = typed.then(|| fields.next().unwrap().as_str().to_owned());
+            let name = fields.next().unwrap().as_str().to_owned();
+            let default = fields.next().map(|value| lower_expr(value, file));
+            return Statement::Param {
+                name,
+                name_expr: None,
+                type_hint,
+                default,
+                required: false,
+                min: None,
+                max: None,
+                hint: None,
+                extra: Default::default(),
+                loc: l,
+            };
+        }
         if child.as_rule() != Rule::param_script_attr {
             continue;
         }
@@ -2231,11 +2271,10 @@ fn lower_stmt_property(pair: Pair<Rule>, file: &str, l: SourceLocation) -> State
 }
 
 fn lower_stmt_include(pair: Pair<Rule>, file: &str, l: SourceLocation) -> Statement {
-    // stmt_include = "include" (string_literal | expression) ";"
-    // string_literal goes through lower_expr so include "#p#" interpolates.
+    // Both `include path` and `include template=path` keep the path expression.
     let path_pair = pair.into_inner().nth(1).unwrap();
     let template = lower_expr(path_pair, file);
-    Statement::Include { template, loc: l }
+    Statement::Include { template, run_once: None, loc: l }
 }
 
 /// `import foo.bar;` / `import "pkg.*";` / `import foo.bar.*;`

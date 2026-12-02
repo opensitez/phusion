@@ -101,6 +101,8 @@ final class Config
                 self::$data['ormSettings'] = $v;
             } elseif ($lk === 'serialization') {
                 self::$data['serialization'] = $v;
+            } elseif ($lk === 'enablenullsupport' || $lk === 'nullsupport') {
+                self::$data['enableNullSupport'] = to_bool($v);
             } else {
                 self::$data[(string) $k] = $v;
             }
@@ -164,10 +166,7 @@ final class Config
                 $n = map_get($cfg, ['name', 'datasource'], null);
                 if ($n !== null) {
                     Datasources::setDefault((string) $n);
-                    Datasources::register((string) $n, \array_merge(
-                        Datasources::config((string) $n) ?? [],
-                        normalize_app_dsn($cfg)
-                    ));
+                    Datasources::register((string) $n, resolve_app_dsn($cfg));
                 }
             }
         }
@@ -200,6 +199,8 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
     private static $current = 'default';
     /** @var self|null */
     private static $instance = null;
+    /** @var array<string,bool> */
+    private static array $incompleteSnapshots = [];
 
     public static function bind(string $appName): void
     {
@@ -270,13 +271,26 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
             }
         }
         $path = self::storagePath($appName);
-        if (\is_file($path)) {
-            $raw = @\file_get_contents($path);
+        $file = @\fopen($path, 'rb');
+        if ($file !== false) {
+            try {
+                $raw = \flock($file, LOCK_SH) ? \stream_get_contents($file) : false;
+            } finally {
+                \fclose($file);
+            }
             $data = $raw !== false ? \json_decode($raw, true) : null;
             if (\is_array($data)) {
+                if (($data['__phusion_appscope'] ?? null) === 1 && \is_array($data['values'] ?? null)) {
+                    self::$incompleteSnapshots[$appName] = !($data['complete'] ?? false);
+                    return $data['values'];
+                }
+                // Snapshots written before the completeness marker may have dropped application objects.
+                self::$incompleteSnapshots[$appName] = !empty($data['onApplicationStart']);
                 return $data;
             }
         }
+        // A start flag alone cannot restore the application values it promised.
+        self::$incompleteSnapshots[$appName] = true;
         return [];
     }
 
@@ -285,9 +299,51 @@ final class ApplicationScope implements \ArrayAccess, \IteratorAggregate, \Count
         $appName = self::$current;
         $data = self::$scopes[$appName] ?? [];
         if (\function_exists('apcu_store')) {
-            \apcu_store('cf_appscope_' . $appName, $data);
+            try {
+                \apcu_store('cf_appscope_' . $appName, $data);
+            } catch (\Throwable $e) {
+                // PHP closures and other request-bound values cannot be serialized.
+            }
         }
-        @\file_put_contents(self::storagePath($appName), \json_encode($data));
+        // The JSON fallback must not turn a controller or bean factory into an array.
+        $snapshot = \array_filter($data, self::canPersistJson(...));
+        $encoded = \json_encode([
+            '__phusion_appscope' => 1,
+            'complete' => \count($snapshot) === \count($data),
+            'values' => $snapshot,
+        ]);
+        if ($encoded !== false) {
+            @\file_put_contents(self::storagePath($appName), $encoded, LOCK_EX);
+        }
+    }
+
+    public static function requiresStartup(): bool
+    {
+        return self::$incompleteSnapshots[self::$current] ?? false;
+    }
+
+    public static function markStartupRestored(): void
+    {
+        unset(self::$incompleteSnapshots[self::$current]);
+    }
+
+    private static function canPersistJson(mixed $value, int $depth = 0): bool
+    {
+        if ($depth >= 128) {
+            return false;
+        }
+        if ($value instanceof Struct || $value instanceof ArrayValue) {
+            $value = $value->getArrayCopy();
+        }
+        if (!\is_array($value)) {
+            return $value === null || \is_scalar($value);
+        }
+        foreach ($value as $entry) {
+            if (!self::canPersistJson($entry, $depth + 1)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public function offsetExists($offset): bool
@@ -676,6 +732,7 @@ final class Kernel
     private static $booting = false;
     /** Per-request CF lifecycle (onApplicationStart / onRequestStart) already fired. */
     private static $lifecycleDone = false;
+    private static bool $requestAllowed = true;
     private static $appRoot = null;
     private static $webRoot = null;
     private static $appName = 'default';
@@ -687,8 +744,33 @@ final class Kernel
         return self::$booted;
     }
 
+    /** Let an onRequest hook handle a directly requested template. */
+    public static function enterTemplate(string $template, ?string $sourceName = null): bool
+    {
+        if (self::$lifecycleDone || self::$booting || !empty($GLOBALS['PHUSION_SKIP_KERNEL_ENSURE'])) {
+            return true;
+        }
+
+        $startDir = \dirname($template);
+        $root = self::$appRoot ?? (\defined('PHUSION_APP') ? PHUSION_APP : $startDir);
+        $prefix = \rtrim(\realpath($root) ?: $root, '/\\') . DIRECTORY_SEPARATOR;
+        $relative = \str_starts_with($template, $prefix) ? \substr($template, \strlen($prefix)) : \basename($template);
+        $dir = \dirname($relative);
+        $logicalName = ($dir === '.' ? '' : $dir . '/') . ($sourceName ?: \basename($relative));
+        if (\realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === $template) {
+            $app = self::boot($root, $startDir);
+            if ($app && \method_exists($app, 'onRequest')) {
+                self::run($root, $relative, $logicalName);
+                return false;
+            }
+        }
+
+        self::ensure($startDir, $logicalName);
+        return self::$requestAllowed;
+    }
+
     /** Idempotent boot from a page/script — generated files call this once after bootstrap. */
-    public static function ensure($startDir = null)
+    public static function ensure($startDir = null, string $target = 'index.php')
     {
         // dbUpdates/*.php call ensure() after require bootstrap — no-op while applying schema.
         if (!empty($GLOBALS['PHUSION_SKIP_KERNEL_ENSURE'])) {
@@ -704,13 +786,13 @@ final class Kernel
         // CF runs Application.cfc hooks on every request; pages only call ensure().
         if (self::$booted && !self::$lifecycleDone) {
             self::$lifecycleDone = true;
-            self::fireRequestLifecycle('index.php');
+            self::$requestAllowed = self::fireRequestLifecycle($target);
         }
         return self::$hooks;
     }
 
     /** onApplicationStart / onSessionStart / onRequestStart (shared by ensure + run). */
-    private static function fireRequestLifecycle(string $target): void
+    private static function fireRequestLifecycle(string $target): bool
     {
         $app = self::$hooks;
         $appRoot = (string) (self::$appRoot ?: ($GLOBALS['app_root'] ?? ''));
@@ -725,7 +807,7 @@ final class Kernel
         if ($app && \method_exists($app, 'onApplicationStart') && !app_has_started($appRoot, $appName)) {
             $ok = $app->onApplicationStart();
             if (app_is_falsey($ok)) {
-                return;
+                return false;
             }
             app_mark_started($appRoot, $appName);
         }
@@ -752,8 +834,9 @@ final class Kernel
             }
         }
         if ($app && \method_exists($app, 'onRequestStart')) {
-            $app->onRequestStart($target);
+            return !app_is_falsey($app->onRequestStart($target));
         }
+        return true;
     }
 
     public static function appRoot(): ?string
@@ -831,9 +914,10 @@ final class Kernel
         }
     }
 
-    public static function run($appRoot, $target): void
+    public static function run($appRoot, $target, ?string $logicalTarget = null): void
     {
         $target = \ltrim(\str_replace('\\', '/', (string) $target), '/');
+        $logicalTarget ??= $target;
         $targetPath = \rtrim($appRoot, "/\\") . DIRECTORY_SEPARATOR . \str_replace('/', DIRECTORY_SEPARATOR, $target);
         $startDir = \is_file($targetPath) ? \dirname($targetPath) : (\is_dir(\dirname($targetPath)) ? \dirname($targetPath) : $appRoot);
         $GLOBALS['web_root'] = $GLOBALS['web_root'] ?? $appRoot;
@@ -877,7 +961,7 @@ final class Kernel
                 }
             }
             if ($app && \method_exists($app, 'onRequestStart')) {
-                $r = $app->onRequestStart($target);
+                $r = $app->onRequestStart($logicalTarget);
                 if (app_is_falsey($r)) {
                     return;
                 }
@@ -891,7 +975,7 @@ final class Kernel
                     Rest::dispatch($appRoot, $restPath === '/' ? '/' : $restPath, $method);
                 }
                 if ($app && \method_exists($app, 'onRequestEnd')) {
-                    $app->onRequestEnd($target);
+                    $app->onRequestEnd($logicalTarget);
                 }
                 return;
             }
@@ -901,22 +985,22 @@ final class Kernel
             if ($methodName && \preg_match('/\.(php|cfc)$/i', $target)) {
                 self::invokeCfcRequest($app, $appRoot, $target, $targetPath, (string) $methodName);
                 if ($app && \method_exists($app, 'onRequestEnd')) {
-                    $app->onRequestEnd($target);
+                    $app->onRequestEnd($logicalTarget);
                 }
                 return;
             }
 
             if ($app && \method_exists($app, 'onRequest')) {
-                $app->onRequest($target);
+                $app->onRequest($logicalTarget);
             } else {
                 app_include_target($app, $appRoot, $target, $targetPath);
             }
             if ($app && \method_exists($app, 'onRequestEnd')) {
-                $app->onRequestEnd($target);
+                $app->onRequestEnd($logicalTarget);
             }
         } catch (\Throwable $e) {
             if ($app && \method_exists($app, 'onError')) {
-                $app->onError(catch_wrap($e), $target);
+                $app->onError(catch_wrap($e), $logicalTarget);
                 return;
             }
             throw $e;
@@ -1009,11 +1093,31 @@ function component_roots()
     return \array_values(\array_unique(\array_filter($roots)));
 }
 
+/** Remove the deployed application's prefix from a web-root-relative CFC name. */
+function app_relative_component_name(string $name): string
+{
+    $dotted = \trim(\str_replace(['\\', '/'], '.', $name), '.');
+    $documentRoot = $_SERVER['DOCUMENT_ROOT'] ?? '';
+    if ($documentRoot === '') {
+        return $dotted;
+    }
+    $root = Config::appRoot();
+    $documentRoot = \rtrim(\realpath($documentRoot) ?: $documentRoot, '/\\') . '/';
+    $root = \realpath($root) ?: $root;
+    if (\str_starts_with($root, $documentRoot)) {
+        $prefix = \str_replace('/', '.', \substr($root, \strlen($documentRoot))) . '.';
+        if (\strncasecmp($dotted, $prefix, \strlen($prefix)) === 0) {
+            return \substr($dotted, \strlen($prefix));
+        }
+    }
+    return $dotted;
+}
+
 function resolve_component_path($name)
 {
     static $filesByRoot = [];
 
-    $name = \str_replace(['\\', '/'], '.', (string) $name);
+    $name = app_relative_component_name((string) $name);
     $parts = \array_values(\array_filter(\explode('.', $name), function ($p) {
         return $p !== '';
     }));
@@ -1118,14 +1222,12 @@ function ensure_component_autoload(): void
         if (\class_exists($class, false) || \interface_exists($class, false)) {
             return;
         }
-        $dotted = \str_replace('\\', '.', $class);
-        // App.components.Greeter → try components.Greeter and Greeter
-        $candidates = [$dotted];
-        if (\stripos($dotted, 'App.') === 0) {
-            $candidates[] = \substr($dotted, 4);
-        }
+        $logicalClass = logical_component_class($class);
+        $dotted = \str_replace('\\', '.', $logicalClass);
+        // Resolve the app-relative package before any legacy basename search.
+        $candidates = [\substr($dotted, 4), $dotted];
         // Mapping-style: App\mura\IniFile → also try under core\mura (physical mapping).
-        if (\preg_match('/^App\\\\([^\\\\]+)\\\\(.+)$/', $class, $m)) {
+        if (\preg_match('/^App\\\\([^\\\\]+)\\\\(.+)$/', $logicalClass, $m)) {
             $candidates[] = $m[1] . '.' . \str_replace('\\', '.', $m[2]);
             $candidates[] = 'core.' . $m[1] . '.' . \str_replace('\\', '.', $m[2]);
             $candidates[] = 'core.setup.inc.' . $m[1] . '.' . \str_replace('\\', '.', $m[2]);
@@ -1163,7 +1265,6 @@ function ensure_component_autoload(): void
                     }
                 }
             }
-            return;
         }
     });
 }
@@ -1252,6 +1353,27 @@ function resolve_import_alias(string $name): string
     return $name;
 }
 
+/** Read a CF static slot after its declaring component has initialized it. */
+function read_component_static(string $class, string $field)
+{
+    try {
+        $property = new \ReflectionProperty($class, $field);
+    } catch (\ReflectionException $error) {
+        throw new ExpressionException("Unknown static field: {$class}::{$field}");
+    }
+    if (!$property->isStatic()) {
+        throw new ExpressionException("Unknown static field: {$class}::{$field}");
+    }
+    $owner = $property->getDeclaringClass();
+    if ($owner->hasMethod('__cfEnsureStatic')) {
+        $initializer = $owner->getMethod('__cfEnsureStatic');
+        if ($initializer->getDeclaringClass()->getName() === $owner->getName()) {
+            $initializer->invoke(null);
+        }
+    }
+    return $property->getValue();
+}
+
 /**
  * Locate phusion for on-the-fly .cfm → .php (dynamic cfmodule templates).
  */
@@ -1296,7 +1418,7 @@ function mapped_include($template, string $fromDir): string
     }
 
     $toPhp = static function (string $p): string {
-        return (string) \preg_replace('/\.(cfm|cfc)$/i', '.php', $p);
+        return (string) \preg_replace('/\.(cfm|cfc|cfs)$/i', '.php', $p);
     };
 
     $stripRootAlias = static function (string $p): string {
@@ -1310,6 +1432,15 @@ function mapped_include($template, string $fromDir): string
     };
 
     $tryFile = static function (string $cand) use ($toPhp): ?string {
+        if (\preg_match('/\.cfs$/i', $cand)) {
+            foreach ([\substr($cand, 0, -4) . '.cfs.php', $toPhp($cand)] as $compiled) {
+                $real = \realpath($compiled);
+                if ($real !== false && \is_file($real)) {
+                    return $real;
+                }
+            }
+            return \is_file($cand) ? transpile_template($cand) : null;
+        }
         foreach ([$cand, $toPhp($cand)] as $p) {
             if ($p === '') {
                 continue;
@@ -1350,14 +1481,22 @@ function mapped_include($template, string $fromDir): string
             return $hit;
         }
     } else {
-        $rel = $toPhp($stripRootAlias($t));
+        $rel = $stripRootAlias($t);
+        $appPath = $t;
+        if (!\preg_match('/\.cfs$/i', $t)) {
+            $rel = $toPhp($rel);
+            $appPath = $toPhp($appPath);
+        }
         if ($hit = $tryFile(\rtrim($root, '/\\') . '/' . $rel)) {
             return $hit;
         }
-        if ($hit = $tryFile(\rtrim($root, '/\\') . '/' . \ltrim($toPhp($t), '/'))) {
+        if ($hit = $tryFile(\rtrim($root, '/\\') . '/' . \ltrim($appPath, '/'))) {
             return $hit;
         }
         if ($hit = $tryFile($t)) {
+            return $hit;
+        }
+        if ($hit = $tryFile(expand_path($t))) {
             return $hit;
         }
     }
@@ -1732,7 +1871,7 @@ function resolve_custom_tag($name): string
     if (\is_string($paths)) {
         $paths = \preg_split('/\s*,\s*/', \trim($paths), -1, PREG_SPLIT_NO_EMPTY);
     }
-    foreach ((array) ($paths ?: []) as $p) {
+    foreach ((array) Value::toArray($paths ?: []) as $p) {
         $p = (string) $p;
         if ($p === '') {
             continue;
@@ -1782,7 +1921,7 @@ function module_tag_name($name): string
  * @param array<string,mixed> $attrs
  * @return array<string,mixed>
  */
-function module_begin($template, $attrs = [], $name = null, $hasEndTag = false): array
+function module_begin($template, $attrs = [], $name = null, $hasEndTag = false, ?string $callerDir = null): array
 {
     $path = (string) $template;
     if ($path === '' && $name !== null && $name !== '') {
@@ -1790,7 +1929,7 @@ function module_begin($template, $attrs = [], $name = null, $hasEndTag = false):
     }
     if ($path !== '' && $path[0] !== '/' && !(\strlen($path) > 2 && $path[1] === ':')) {
         // Relative template: calling template's directory first (like CF), then cwd, then app root.
-        foreach ([module_current_dir() . DIRECTORY_SEPARATOR . $path, $path, expand_path($path)] as $cand) {
+        foreach ([($callerDir ?? module_current_dir()) . DIRECTORY_SEPARATOR . $path, $path, expand_path($path)] as $cand) {
             $hit = module_existing_template($cand);
             if ($hit !== null) {
                 $path = $hit;
@@ -1806,7 +1945,7 @@ function module_begin($template, $attrs = [], $name = null, $hasEndTag = false):
         $GLOBALS['variables'] = [];
     }
     $attrMap = [];
-    foreach ((array) $attrs as $k => $v) {
+    foreach ((array) Value::toArray($attrs) as $k => $v) {
         $attrMap[\strtolower((string) $k)] = $v;
     }
     $attributes = new Struct($attrMap);
@@ -1842,7 +1981,6 @@ function module_begin($template, $attrs = [], $name = null, $hasEndTag = false):
         'holder' => $holder,
         'tagvars' => [],
         'hasEndTag' => (bool) $hasEndTag,
-        'usesThisTag' => module_uses_thistag($php),
         'skipEnd' => false,
         'acc' => '',
         'depth' => $depth,
@@ -1897,17 +2035,6 @@ function module_exec($__cf_php, $attributes, $caller, $thisTag): void
     include $__cf_php;
 }
 
-/** True when the transpiled template references thisTag (so the end pass is meaningful). */
-function module_uses_thistag($php): bool
-{
-    static $memo = [];
-    if (!isset($memo[$php])) {
-        $src = (string) @\file_get_contents((string) $php);
-        $memo[$php] = \stripos($src, 'thistag') !== false;
-    }
-    return $memo[$php];
-}
-
 /**
  * Finish a custom tag: run the end pass (when paired), echo generated content, pop the stack.
  *
@@ -1930,23 +2057,23 @@ function module_end(array &$ctx, $generatedContent = ''): bool
     try {
         if (!$ctx['skipEnd'] && $ctx['hasEndTag']) {
             $content = (string) ($ctx['acc'] ?? '') . (string) $generatedContent;
-            if ($ctx['usesThisTag']) {
-                $thisTag['executionmode'] = 'end';
-                $thisTag['generatedcontent'] = $content;
-                $GLOBALS['__cf_exit_module'] = null;
+            $thisTag['executionmode'] = 'end';
+            $thisTag['generatedcontent'] = $content;
+            $GLOBALS['__cf_exit_module'] = null;
+            \ob_start();
+            try {
                 module_run($ctx);
+            } finally {
+                $endOutput = \ob_get_clean();
                 $exit = $GLOBALS['__cf_exit_module'] ?? null;
                 $GLOBALS['__cf_exit_module'] = null;
-                if ($exit === 'loop') {
-                    // Re-run the body: its output is appended to what generatedContent holds now.
-                    $loop = true;
-                    $ctx['acc'] = (string) $thisTag['generatedcontent'];
-                } else {
-                    echo $thisTag['generatedcontent'];
-                }
+            }
+            if ($exit === 'loop') {
+                $loop = true;
+                $ctx['acc'] = (string) $thisTag['generatedcontent'];
+                echo $endOutput;
             } else {
-                // Template never reads thisTag: run once (start) and pass the body through.
-                echo $content;
+                echo $thisTag['generatedcontent'], $endOutput;
             }
         }
     } finally {
@@ -1969,9 +2096,9 @@ function module_abort($ctx): void
  *
  * @param array<string,mixed> $attrs
  */
-function run_module($template, $attrs = [], $name = null, $hasEndTag = false, $generatedContent = ''): void
+function run_module($template, $attrs = [], $name = null, $hasEndTag = false, $generatedContent = '', ?string $callerDir = null): void
 {
-    $ctx = module_begin($template, $attrs, $name, $hasEndTag);
+    $ctx = module_begin($template, $attrs, $name, $hasEndTag, $callerDir);
     module_end($ctx, $generatedContent);
 }
 
@@ -2052,10 +2179,10 @@ function associate($baseTag, $dataCollection = null): void
     }
     $parent = $stack[$parentIdx]['thistag'];
     $current = $stack[$n - 1]['attributes'];
-    $copy = new Struct($current instanceof \ArrayObject ? $current->getArrayCopy() : (array) $current);
+    $copy = new Struct(as_array($current));
 
     $list = $parent['assocattribs'] ?? [];
-    $list = \is_array($list) ? $list : (array) $list;
+    $list = (array) Value::toArray($list);
     $list[] = $copy;
     $parent['assocattribs'] = $list;
 
@@ -2063,11 +2190,25 @@ function associate($baseTag, $dataCollection = null): void
         $key = \strtolower((string) $dataCollection);
         if ($key !== 'assocattribs') {
             $dc = $parent[$key] ?? [];
-            $dc = \is_array($dc) ? $dc : (array) $dc;
+            $dc = (array) Value::toArray($dc);
             $dc[] = $copy;
             $parent[$key] = $dc;
         }
     }
+}
+
+/** A leading Cf_ is escaped too, so two CF names never share a PHP class. */
+function php_component_identifier(string $name): string
+{
+    static $reserved = null;
+    if ($reserved === null) {
+        $words = \defined('PHUSION_PHP_RESERVED_CLASS_NAMES')
+            ? \PHUSION_PHP_RESERVED_CLASS_NAMES
+            : \file_get_contents(\dirname(__DIR__) . '/php-reserved-class-names.txt');
+        $reserved = \array_fill_keys(\preg_split('/\s+/', \trim((string) $words)), true);
+    }
+    $key = \strtolower($name);
+    return \str_starts_with($key, 'cf_') || isset($reserved[$key]) ? 'Cf_' . $name : $name;
 }
 
 /** Map CF dotted name / path to PHP FQCN under App\. */
@@ -2080,6 +2221,8 @@ function cf_name_to_fqcn($name): string
     if (!$parts) {
         return 'App\\Application';
     }
+    $last = \array_key_last($parts);
+    $parts[$last] = php_component_identifier($parts[$last]);
     return 'App\\' . \implode('\\', $parts);
 }
 
@@ -2096,6 +2239,7 @@ function is_php_builtin_class(string $class): bool
 
 function find_class($name)
 {
+    $name = app_relative_component_name(resolve_import_alias((string) $name));
     $fqcn = cf_name_to_fqcn($name);
     if ((\class_exists($fqcn, false) || \interface_exists($fqcn, false)) && !is_php_builtin_class($fqcn)) {
         return $fqcn;
@@ -2110,7 +2254,9 @@ function find_class($name)
     // Never pick PHP builtins (ResourceBundle, Query, DateTime, …) — CF components
     // live under App\ and collide case-insensitively with extension classes.
     $parts = \explode('.', \str_replace(['\\', '/'], '.', (string) $name));
-    $want = \end($parts);
+    $logical = (string) \end($parts);
+    $mapped = php_component_identifier($logical);
+    $path = \count($parts) > 1 ? resolve_component_path($name) : null;
     $appPref = [];
     $other = [];
     foreach ($declared as $c) {
@@ -2119,10 +2265,15 @@ function find_class($name)
         }
         $leaf = \strrchr($c, '\\');
         $leaf = $leaf === false ? $c : \substr($leaf, 1);
+        $appComponent = \stripos($c, 'App\\') === 0;
+        $want = $appComponent ? $mapped : $logical;
         if (\strcasecmp($leaf, $want) !== 0 && \strcasecmp($c, $want) !== 0 && \strcasecmp($c, 'App\\' . $want) !== 0) {
             continue;
         }
-        if (\stripos($c, 'App\\') === 0) {
+        if ($path !== null && (new \ReflectionClass($c))->getFileName() === (\realpath($path) ?: $path)) {
+            return $c;
+        }
+        if ($appComponent) {
             $appPref[] = $c;
         } else {
             $other[] = $c;
@@ -2285,7 +2436,8 @@ function app_apply_settings($app)
     if ($ds !== null) {
         $opts['datasource'] = $ds;
     }
-    foreach (['clientManagement', 'setClientCookies', 'setDomainCookies', 'scriptProtect', 'loginStorage', 'mappings', 'customTagPaths'] as $k) {
+    foreach (['clientManagement', 'setClientCookies', 'setDomainCookies', 'scriptProtect', 'loginStorage',
+        'mappings', 'customTagPaths', 'ormEnabled', 'ormSettings', 'enableNullSupport', 'nullSupport'] as $k) {
         $v = prop_get($app, $k);
         if ($v !== null) {
             $opts[$k] = $v;
@@ -2322,6 +2474,9 @@ function app_start_flag_path($appRoot, $appName)
 
 function app_has_started($appRoot, $appName)
 {
+    if (ApplicationScope::requiresStartup()) {
+        return false;
+    }
     if (ApplicationScope::get('onApplicationStart')) {
         return true;
     }
@@ -2330,6 +2485,7 @@ function app_has_started($appRoot, $appName)
 
 function app_mark_started($appRoot, $appName)
 {
+    ApplicationScope::markStartupRestored();
     ApplicationScope::set('onApplicationStart', true);
     @\file_put_contents(app_start_flag_path($appRoot, $appName), (string) \time());
 }
@@ -2439,6 +2595,27 @@ function normalize_app_dsn($cfg)
     return \is_array($cfg) ? $cfg : [];
 }
 
+/** A named application datasource can override fields of its registered connection. */
+function resolve_app_dsn($cfg)
+{
+    $options = normalize_app_dsn($cfg);
+    $name = map_get($options, ['name', 'datasource'], null);
+    $registered = $name === null ? null : Datasources::config((string) $name);
+    if (!\is_array($registered)) {
+        return $registered ?? $options;
+    }
+    // Empty authentication settings select the registered credentials.
+    if ((string) map_get($options, ['username', 'user'], '') === ''
+        && (string) map_get($options, ['password', 'pass'], '') === '') {
+        foreach (\array_keys($options) as $key) {
+            if (\in_array(\strtolower((string) $key), ['username', 'user', 'password', 'pass'], true)) {
+                unset($options[$key]);
+            }
+        }
+    }
+    return \array_merge($registered, $options);
+}
+
 
 final class ErrorPage
 {
@@ -2504,7 +2681,7 @@ final class ErrorPage
             return false;
         }
         $isCf = $e instanceof Exception;
-        $error = new \ArrayObject([
+        $error = new ArrayValue([
             'message' => $isCf ? $e->cfMessage : $e->getMessage(),
             'type' => $isCf ? $e->cfType : \get_class($e),
             'detail' => $detail !== '' ? $detail : ($isCf ? (string) $e->cfDetail : ''),
@@ -2515,14 +2692,14 @@ final class ErrorPage
             'stacktrace' => $e->getTraceAsString(),
             'file' => $e->getFile(),
             'line' => $e->getLine(),
-        ], \ArrayObject::ARRAY_AS_PROPS);
+        ], true);
         while (\ob_get_level() > 0) {
             @\ob_end_clean();
         }
         if (PHP_SAPI !== 'cli' && !\headers_sent()) {
             \http_response_code($type === 'validation' ? 400 : 500);
         }
-        (static function (string $__file, \ArrayObject $error): void {
+        (static function (string $__file, ArrayValue $error): void {
             include $__file;
         })($file, $error);
         return true;
@@ -2574,6 +2751,16 @@ final class PageContext
     public function getCFOutput(): PageResponse
     {
         return $this->getResponse();
+    }
+
+    public function getApplicationContext(): Struct
+    {
+        return new Struct(Config::all());
+    }
+
+    public function setApplicationContext(Struct $context): void
+    {
+        Config::apply($context);
     }
 
     public function getServletContext(): Struct
@@ -2656,6 +2843,20 @@ final class PageRequest
     public function getRequestURI(): string
     {
         return (string) ($_SERVER['REQUEST_URI'] ?? '');
+    }
+
+    public function getRequestURL(): string
+    {
+        $scheme = $this->getScheme();
+        $host = (string) ($_SERVER['SERVER_NAME'] ?? 'localhost');
+        if (\filter_var($host, \FILTER_VALIDATE_IP, \FILTER_FLAG_IPV6) !== false) {
+            $host = '[' . $host . ']';
+        }
+        $port = (int) ($_SERVER['SERVER_PORT'] ?? 0);
+        $defaultPort = $scheme === 'https' ? 443 : 80;
+        $authority = $host . ($port > 0 && $port !== $defaultPort ? ':' . $port : '');
+        $path = \explode('?', $this->getRequestURI(), 2)[0];
+        return $scheme . '://' . $authority . $path;
     }
 
     public function getAttribute(string $name, $default = null)

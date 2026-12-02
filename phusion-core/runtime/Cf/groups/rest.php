@@ -162,7 +162,7 @@ final class Rest
     /** @param mixed $v @return mixed */
     private static function jsonize($v)
     {
-        if ($v instanceof Struct || $v instanceof \ArrayObject) {
+        if ($v instanceof Struct || $v instanceof ArrayValue) {
             $out = [];
             foreach ($v as $k => $x) {
                 $out[$k] = self::jsonize($x);

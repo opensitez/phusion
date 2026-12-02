@@ -194,13 +194,16 @@ fn emit_formal(
         None => format!("${}", pname),
     };
 
-    // Keep attributes rare — only CF hints / extras the signature cannot express.
+    // Preserve CF requirements when PHP makes a virtual method parameter optional.
     let cf_only_type = a
         .type_hint
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("any") && native.is_none());
-    let meta = meta_attr(a.hint.as_deref(), cf_only_type, false, &a.extra, false)
+    let meta = meta_attr(
+        a.hint.as_deref(), cf_only_type, a.required && optional && relaxed_class_signature,
+        &a.extra, false, None,
+    )
         .map(|s| format!("{} ", s))
         .unwrap_or_default();
 
@@ -308,22 +311,33 @@ pub fn body_conflicts_with_return_type(body: &[Statement], php_type: &str) -> bo
     struct ReturnShape {
         is_void: bool,
         conflict: bool,
+        has_break_target: bool,
     }
     impl Visitor for ReturnShape {
         fn visit_statement(&mut self, stmt: &Statement) {
+            if self.conflict {
+                return;
+            }
             match stmt {
                 Statement::Return { value, .. } | Statement::Return_ { value, .. } => {
                     self.conflict |= value.is_some() == self.is_void;
                 }
-                Statement::FunctionDecl { .. } | Statement::ComponentDecl { .. } => {}
-                _ if !self.conflict => walk_statement(self, stmt),
-                _ => {}
+                Statement::Break { .. } if !self.has_break_target => self.conflict |= !self.is_void,
+                Statement::FunctionDecl { .. } | Statement::ComponentDecl { .. }
+                | Statement::Lock { .. } | Statement::Thread { .. } => {}
+                Statement::Loop { .. } | Statement::Switch { .. }
+                | Statement::Output { query: Some(_), .. } | Statement::Output { query_expr: Some(_), .. } => {
+                    let previous = std::mem::replace(&mut self.has_break_target, true);
+                    walk_statement(self, stmt);
+                    self.has_break_target = previous;
+                }
+                _ => walk_statement(self, stmt),
             }
         }
 
         fn visit_expression(&mut self, _expr: &Expression) {}
     }
-    let mut shape = ReturnShape { is_void: php_type == "void", conflict: false };
+    let mut shape = ReturnShape { is_void: php_type == "void", conflict: false, has_break_target: false };
     for stmt in body {
         shape.visit_statement(stmt);
     }
@@ -608,6 +622,20 @@ impl Visitor for NamedScopeFinder {
                 return;
             }
         }
+        if let Expression::FunctionCall { name, args, .. } = expr {
+            if name.eq_ignore_ascii_case("Evaluate") {
+                if let Some((method, receiver, arguments)) = super::expr_gen::interpolated_evaluate_method(args) {
+                    self.visit_expression(&method);
+                    self.visit_expression(&receiver);
+                    for arg in &arguments {
+                        let value = match arg {
+                            Argument::Positional(value) | Argument::Named { value, .. } => value,
+                        };
+                        self.visit_expression(value);
+                    }
+                }
+            }
+        }
         walk_expression(self, expr);
     }
 
@@ -850,8 +878,12 @@ pub(super) fn meta_attr(
     required: bool,
     extra: &BTreeMap<String, String>,
     declared_properties: bool,
+    access: Option<&str>,
 ) -> Option<String> {
     let mut parts = Vec::new();
+    if let Some(access) = access {
+        parts.push(format!("access: {}", php_single_quoted(access)));
+    }
     if declared_properties {
         parts.push("declaredProperties: true".into());
     }

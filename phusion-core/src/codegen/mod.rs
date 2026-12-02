@@ -49,7 +49,14 @@ pub fn generate(
                 w.writeln("namespace {", None);
             }
             if !opts.omit_runtime {
-                w.writeln("\\Cf\\Kernel::ensure(__DIR__);", None);
+                let source_name = std::path::Path::new(file_name).file_name()
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default()
+                    .replace('\\', "\\\\")
+                    .replace('\'', "\\'");
+                w.writeln(&format!(
+                    "if (!\\Cf\\Kernel::enterTemplate(__FILE__, '{source_name}')) {{ return; }}"
+                ), None);
                 // Only bind scope locals the page actually reads.
                 if udf_emit::template_uses_named_scope(nodes, "application") {
                     w.writeln("$application = \\Cf\\ApplicationScope::bag();", None);
@@ -329,8 +336,8 @@ echo "ok\n";
     fn template_calls_app_boot() {
         let php = gen("<cfset x = 1>");
         assert!(
-            php.contains("\\Cf\\Kernel::ensure("),
-            "templates should Kernel::ensure:\n{php}"
+            php.contains("\\Cf\\Kernel::enterTemplate("),
+            "templates should enter the request lifecycle:\n{php}"
         );
     }
 

@@ -319,7 +319,7 @@ final class Pdf
     {
         $src = self::atr($attrs, 'source', self::atr($attrs, 'files', ''));
         $paths = [];
-        if (\is_array($src) || $src instanceof \ArrayObject) {
+        if (\is_array($src) || $src instanceof ArrayValue) {
             foreach (as_array($src) as $p) {
                 $paths[] = (string) $p;
             }

@@ -856,11 +856,47 @@ function java_proxy(string $className)
     if (\strcasecmp($cn, 'java.lang.System') === 0) {
         return new JavaSystem();
     }
+    if (\strcasecmp($cn, 'java.lang.Thread') === 0
+        || \strcasecmp($cn, 'java.util.concurrent.Executors') === 0) {
+        require_once __DIR__ . '/async.php';
+        return \strcasecmp($cn, 'java.lang.Thread') === 0 ? new JavaThread() : new JavaExecutors();
+    }
+    if (\strcasecmp($cn, 'java.time.ZoneId') === 0) {
+        return new JavaZoneId();
+    }
+    if (\strcasecmp($cn, 'java.time.ZoneOffset') === 0) {
+        return new Struct(['UTC' => new JavaZoneId('UTC')]);
+    }
+    if (\strcasecmp($cn, 'java.time.LocalDateTime') === 0) {
+        return new JavaLocalDateTime();
+    }
+    if (\strcasecmp($cn, 'java.util.Optional') === 0) {
+        return new JavaOptional();
+    }
+    $enum = match (\strtolower($cn)) {
+        'java.time.temporal.chronounit' => 'NANOS MICROS MILLIS SECONDS MINUTES HOURS HALF_DAYS DAYS WEEKS MONTHS YEARS DECADES CENTURIES MILLENNIA ERAS FOREVER',
+        'java.time.temporal.chronofield' => 'DAY_OF_MONTH',
+        'java.util.concurrent.timeunit' => 'NANOSECONDS MICROSECONDS MILLISECONDS SECONDS MINUTES HOURS DAYS',
+        default => null,
+    };
+    if ($enum !== null) {
+        $keys = \explode(' ', $enum);
+        return new Struct(\array_combine($keys, $keys));
+    }
     if (\strcasecmp($cn, 'java.io.File') === 0) {
         return new JavaFile();
     }
+    if (\strcasecmp($cn, 'java.io.FileInputStream') === 0) {
+        return new JavaFileInputStream();
+    }
+    if (\strcasecmp($cn, 'java.util.PropertyResourceBundle') === 0) {
+        return new JavaPropertyResourceBundle();
+    }
     if (\strcasecmp($cn, 'java.util.Locale') === 0) {
         return new JavaLocale();
+    }
+    if (\strcasecmp($cn, 'java.util.TimeZone') === 0) {
+        return new JavaTimeZone();
     }
     if (\strcasecmp($cn, 'java.text.DateFormat') === 0) {
         return new JavaDateFormat();
@@ -876,6 +912,7 @@ function java_proxy(string $className)
         return new JavaGregorianCalendar();
     }
     if (\strcasecmp($cn, 'java.util.HashMap') === 0
+        || \strcasecmp($cn, 'java.util.LinkedHashMap') === 0
         || \strcasecmp($cn, 'java.util.concurrent.ConcurrentHashMap') === 0) {
         return new JavaHashMap();
     }
@@ -889,6 +926,174 @@ function java_proxy(string $className)
         return new JavaProxy($cn, 'java');
     }
     return new JavaProxy($cn, 'java');
+}
+
+final class JavaOptional
+{
+    public function __construct(private mixed $value = null)
+    {
+    }
+
+    public function empty(): self
+    {
+        return new self();
+    }
+
+    public function of(mixed $value): self
+    {
+        if ($value === null) {
+            throw new Exception('java.lang.NullPointerException', 'Optional.of requires a value');
+        }
+        return new self($value);
+    }
+
+    public function ofNullable(mixed $value): self
+    {
+        return new self($value);
+    }
+
+    public function isPresent(): bool
+    {
+        return $this->value !== null;
+    }
+
+    public function get(): mixed
+    {
+        if ($this->value === null) {
+            throw new Exception('java.util.NoSuchElementException', 'No value present');
+        }
+        return $this->value;
+    }
+}
+
+final class JavaClassName
+{
+    public function __construct(private string $name)
+    {
+    }
+
+    public function getName(): string
+    {
+        return $this->name;
+    }
+}
+
+final class JavaZoneId extends \DateTimeZone
+{
+    public function __construct(string $zone = 'UTC')
+    {
+        parent::__construct($zone);
+    }
+
+    public function getId(): string
+    {
+        return $this->getName();
+    }
+
+    public function of(string $zone): self
+    {
+        return new self($zone === 'Z' ? 'UTC' : $zone);
+    }
+
+    public function systemDefault(): self
+    {
+        return new self(\date_default_timezone_get());
+    }
+}
+
+final class JavaLocalDateTime extends \DateTimeImmutable
+{
+    public static function now(?\DateTimeZone $zone = null): self
+    {
+        return new self('now', $zone);
+    }
+
+    public static function parse(string $date): self
+    {
+        return new self($date);
+    }
+
+    public function atZone(\DateTimeZone $zone): self
+    {
+        return $this->setTimezone($zone);
+    }
+
+    public function toLocalDateTime(): self
+    {
+        return $this;
+    }
+
+    public function toString(): string
+    {
+        $fraction = \rtrim($this->format('u'), '0');
+        return $this->format('Y-m-d\TH:i:s') . ($fraction === '' ? '' : '.' . $fraction);
+    }
+
+    public function plusDays(int $days): self
+    {
+        return $this->modify("$days days");
+    }
+
+    public function plusHours(int $hours): self
+    {
+        return $this->modify("$hours hours");
+    }
+
+    public function plusMinutes(int $minutes): self
+    {
+        return $this->modify("$minutes minutes");
+    }
+
+    public function plusSeconds(float $seconds): self
+    {
+        $micros = (int) \round($seconds * 1000000);
+        return $this->modify("$micros microseconds");
+    }
+
+    public function plusNanos(int $nanos): self
+    {
+        return $this->plusSeconds($nanos / 1000000000);
+    }
+}
+
+final class JavaTimeZone
+{
+    private \DateTimeZone $zone;
+
+    public function __construct(?\DateTimeZone $zone = null)
+    {
+        $this->zone = $zone ?? new \DateTimeZone(tz_get());
+    }
+
+    public static function getDefault(): self
+    {
+        return new self();
+    }
+
+    public static function getTimeZone(string $id): self
+    {
+        try {
+            return new self(new \DateTimeZone($id));
+        } catch (\Exception) {
+            return new self(new \DateTimeZone('GMT'));
+        }
+    }
+
+    public static function getAvailableIDs(): ArrayValue
+    {
+        return new ArrayValue(\DateTimeZone::listIdentifiers(\DateTimeZone::ALL_WITH_BC));
+    }
+
+    public function getID(): string
+    {
+        return $this->zone->getName();
+    }
+
+    public function getOffset($epochMillis): int
+    {
+        $seconds = (int) \floor($epochMillis / 1000);
+        return $this->zone->getOffset(new \DateTimeImmutable('@' . $seconds)) * 1000;
+    }
 }
 
 final class JavaFile
@@ -917,6 +1122,127 @@ final class JavaFile
     }
 }
 
+final class JavaFileInputStream
+{
+    private $handle = null;
+
+    public function init(string $path): self
+    {
+        $this->close();
+        $this->handle = @\fopen($path, 'rb');
+        if ($this->handle === false) {
+            throw new ExpressionException('Unable to open file: ' . $path);
+        }
+        return $this;
+    }
+
+    public function readContents(): string
+    {
+        $contents = \is_resource($this->handle) ? \stream_get_contents($this->handle) : false;
+        if ($contents === false) {
+            throw new ExpressionException('Unable to read from the file stream');
+        }
+        return $contents;
+    }
+
+    public function close(): void
+    {
+        if (\is_resource($this->handle)) {
+            \fclose($this->handle);
+        }
+        $this->handle = null;
+    }
+}
+
+final class JavaPropertyResourceBundle
+{
+    private array $properties = [];
+
+    public function init(JavaFileInputStream $stream): self
+    {
+        $data = $stream->readContents();
+        if (!\mb_check_encoding($data, 'UTF-8')) {
+            $data = \mb_convert_encoding($data, 'UTF-8', 'ISO-8859-1');
+        }
+        $this->properties = [];
+        $logical = '';
+        foreach (\preg_split('/\r\n|\n|\r/', $data) as $line) {
+            $line = \ltrim($line, " \t\f");
+            if ($logical === '' && ($line === '' || $line[0] === '#' || $line[0] === '!')) {
+                continue;
+            }
+            $logical .= $line;
+            if ((\strlen($logical) - \strlen(\rtrim($logical, '\\'))) % 2 === 1) {
+                $logical = \substr($logical, 0, -1);
+                continue;
+            }
+            $this->readProperty($logical);
+            $logical = '';
+        }
+        if ($logical !== '') {
+            $this->readProperty($logical);
+        }
+        return $this;
+    }
+
+    public function getKeys(): JavaEnumeration
+    {
+        return new JavaEnumeration(\array_map('strval', \array_keys($this->properties)));
+    }
+
+    public function handleGetObject(string $key): ?string
+    {
+        return $this->properties[$key] ?? null;
+    }
+
+    private function readProperty(string $line): void
+    {
+        if (\preg_match('~^((?:\\\\.|[^\\\\=: \t\f])*)[ \t\f]*[=:]?[ \t\f]*(.*)$~s', $line, $parts)) {
+            $this->properties[self::decode($parts[1])] = self::decode($parts[2]);
+        }
+    }
+
+    private static function decode(string $value): string
+    {
+        return \preg_replace_callback('~(?:\\\\u[0-9a-fA-F]{4})+|\\\\.~s', static function (array $match): string {
+            $escape = $match[0];
+            if (\strlen($escape) > 2) {
+                $bytes = \hex2bin(\str_replace('\\u', '', $escape));
+                return \mb_convert_encoding($bytes, 'UTF-8', 'UTF-16BE');
+            }
+            return match ($escape[1]) {
+                'n' => "\n",
+                'r' => "\r",
+                't' => "\t",
+                'f' => "\f",
+                default => $escape[1],
+            };
+        }, $value);
+    }
+}
+
+final class JavaEnumeration
+{
+    private int $position = 0;
+
+    public function __construct(private array $values)
+    {
+    }
+
+    public function hasMoreElements(): bool
+    {
+        return $this->position < \count($this->values);
+    }
+
+    public function nextElement(): mixed
+    {
+        if (!$this->hasMoreElements()) {
+            throw new ExpressionException('No more elements in enumeration');
+        }
+        return $this->values[$this->position++];
+    }
+}
+
 /** jBCrypt methods backed by PHP's native bcrypt implementation. */
 final class JavaBCrypt
 {
@@ -941,7 +1267,7 @@ final class JavaBCrypt
 }
 
 /** java.util.HashMap — enough for Masa cache factories (put/get/size/containsKey). */
-class JavaHashMap extends \ArrayObject
+class JavaHashMap extends ArrayValue
 {
     public function init(...$rest)
     {
@@ -970,6 +1296,25 @@ class JavaHashMap extends \ArrayObject
         return $this->offsetExists((string) $key);
     }
 
+    public function getOrDefault($key, $default): mixed
+    {
+        return $this->containsKey($key) ? $this->get($key) : $default;
+    }
+
+    public function entrySet(): JavaCollection
+    {
+        $entries = [];
+        foreach ($this as $key => $value) {
+            $entries[] = new JavaMapEntry($key, $value);
+        }
+        return new JavaCollection($entries);
+    }
+
+    public function keys(): JavaEnumeration
+    {
+        return new JavaEnumeration(\array_keys($this->getArrayCopy()));
+    }
+
     public function remove($key)
     {
         $k = (string) $key;
@@ -984,9 +1329,59 @@ class JavaHashMap extends \ArrayObject
     }
 }
 
+final class JavaMapEntry
+{
+    public function __construct(private string|int $key, private mixed $value)
+    {
+    }
+
+    public function getKey(): string|int { return $this->key; }
+    public function getValue(): mixed { return $this->value; }
+}
+
+final class JavaCollection extends ArrayValue
+{
+    public function iterator(): JavaCollectionIterator
+    {
+        return new JavaCollectionIterator($this->getIterator());
+    }
+}
+
+final class JavaCollectionIterator
+{
+    public function __construct(private \Iterator $iterator)
+    {
+        $this->iterator->rewind();
+    }
+
+    public function hasNext(): bool
+    {
+        return $this->iterator->valid();
+    }
+
+    public function next(): mixed
+    {
+        if (!$this->hasNext()) {
+            throw new Exception('java.util.NoSuchElementException', 'No more elements in iterator');
+        }
+        $value = $this->iterator->current();
+        $this->iterator->next();
+        return $value;
+    }
+}
+
 /** java.util.Collections — synchronizedMap/reverse stubs used by Masa. */
 class JavaCollections
 {
+    public function list(JavaEnumeration $enumeration): ArrayValue
+    {
+        $items = [];
+        while ($enumeration->hasMoreElements()) {
+            $items[] = $enumeration->nextElement();
+        }
+        return new ArrayValue($items);
+    }
+
     public function synchronizedmap($map)
     {
         return $map;
@@ -994,7 +1389,7 @@ class JavaCollections
 
     public function reverse($list)
     {
-        if ($list instanceof \ArrayObject) {
+        if ($list instanceof ArrayValue) {
             $a = \array_values($list->getArrayCopy());
             $list->exchangeArray(\array_reverse($a));
             return $list;
@@ -1023,8 +1418,41 @@ class JavaSoftReference
     }
 }
 
-class JavaSystem
+class JavaSystem implements \ArrayAccess
 {
+    public readonly JavaPrintStream $out;
+    public readonly JavaPrintStream $err;
+
+    public function __construct()
+    {
+        $this->out = new JavaPrintStream(false);
+        $this->err = new JavaPrintStream(true);
+    }
+
+    public function offsetExists(mixed $offset): bool
+    {
+        return \in_array(\strtolower((string) $offset), ['out', 'err'], true);
+    }
+
+    public function offsetGet(mixed $offset): mixed
+    {
+        return match (\strtolower((string) $offset)) {
+            'out' => $this->out,
+            'err' => $this->err,
+            default => null,
+        };
+    }
+
+    public function offsetSet(mixed $offset, mixed $value): void
+    {
+        throw new ExpressionException('Java System fields are read-only');
+    }
+
+    public function offsetUnset(mixed $offset): void
+    {
+        throw new ExpressionException('Java System fields are read-only');
+    }
+
     public function getenv($name = null)
     {
         if ($name === null || $name === '') {
@@ -1060,6 +1488,28 @@ class JavaSystem
     public function __call($name, $args)
     {
         return null;
+    }
+}
+
+class JavaPrintStream
+{
+    public function __construct(private bool $stderr)
+    {
+    }
+
+    public function println(mixed $value = ''): void
+    {
+        $this->print($value === null ? 'null' . \PHP_EOL : (string) $value . \PHP_EOL);
+    }
+
+    public function print(mixed $value): void
+    {
+        $text = $value === null ? 'null' : (string) $value;
+        if (\PHP_SAPI === 'cli') {
+            \fwrite($this->stderr ? \STDERR : \STDOUT, $text);
+        } else {
+            \error_log(\rtrim($text, "\r\n"));
+        }
     }
 }
 

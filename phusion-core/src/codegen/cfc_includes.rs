@@ -48,14 +48,18 @@ pub fn expand_component_static_includes(
     } else {
         visited.insert(cfc_path.to_path_buf());
     }
-    let (new_init, mut from_init) =
+    let (new_init, from_init) =
         expand_stmt_list(std::mem::take(init_body), base, diag, &mut visited, 0);
     *init_body = new_init;
-    let (fn_bodies, mut from_fns) =
+    let (fn_bodies, from_fns) =
         expand_stmt_list(std::mem::take(functions), base, diag, &mut visited, 0);
     *functions = fn_bodies;
-    functions.append(&mut from_init);
-    functions.append(&mut from_fns);
+    // Repeated includes execute their statements each time, but a method is declared once.
+    let mut declared = HashSet::new();
+    functions.extend(from_init.into_iter().chain(from_fns).filter(|function| {
+        let loc = function.loc();
+        declared.insert((loc.file.clone(), loc.start_line, loc.start_col))
+    }));
 }
 
 fn collect_fold_nums(stmts: &[Statement]) -> HashMap<String, i64> {
@@ -91,7 +95,7 @@ fn strip_leading_dotdot(path: &str) -> String {
 
 fn rewrite_include_paths(stmt: &mut Statement, nums: &HashMap<String, i64>) {
     match stmt {
-        Statement::Include { template, loc } => {
+        Statement::Include { template, run_once: None, loc } => {
             if let Some(path) = fold_path_expr(template, nums) {
                 // Masa depth includes are app-root paths — drop the `../` climb
                 // and keep a leading `/` so emit uses PHUSION_APP, not __DIR__.
@@ -237,6 +241,7 @@ fn expand_stmt_list(
         match stmt {
             Statement::Include {
                 template: Expression::StringLiteral { value, .. },
+                run_once: None,
                 loc,
             } if !value.is_empty() && !value.contains('#') => {
                 if depth >= MAX_DEPTH {
@@ -245,6 +250,7 @@ fn expand_stmt_list(
                             value: value.clone(),
                             loc: loc.clone(),
                         },
+                        run_once: None,
                         loc,
                     });
                     continue;
@@ -255,12 +261,13 @@ fn expand_stmt_list(
                             value,
                             loc: loc.clone(),
                         },
+                        run_once: None,
                         loc,
                     });
                     continue;
                 };
                 let key = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-                if !visited.insert(key) {
+                if visited.contains(&key) {
                     continue;
                 }
                 let Ok(src) = std::fs::read_to_string(&resolved) else {
@@ -269,6 +276,7 @@ fn expand_stmt_list(
                             value,
                             loc: loc.clone(),
                         },
+                        run_once: None,
                         loc,
                     });
                     continue;
@@ -280,20 +288,36 @@ fn expand_stmt_list(
                             value,
                             loc: loc.clone(),
                         },
+                        run_once: None,
                         loc,
                     });
                     continue;
                 };
                 let (init_part, fn_part) = split_included_doc(included);
                 let include_base = resolved.parent().unwrap_or(base);
+                visited.insert(key.clone());
                 let (exp_init, more_a) =
                     expand_stmt_list(init_part, include_base, diag, visited, depth + 1);
                 let (exp_fns, more_b) =
                     expand_stmt_list(fn_part, include_base, diag, visited, depth + 1);
+                visited.remove(&key);
                 out.extend(exp_init);
                 hoisted_fns.extend(more_a);
                 hoisted_fns.extend(exp_fns);
                 hoisted_fns.extend(more_b);
+            }
+            Statement::Try { body, mut catches, finally, loc } => {
+                let mut expand = |stmts| {
+                    let (body, functions) = expand_stmt_list(stmts, base, diag, visited, depth);
+                    hoisted_fns.extend(functions);
+                    body
+                };
+                let body = expand(body);
+                for catch in &mut catches {
+                    catch.body = expand(std::mem::take(&mut catch.body));
+                }
+                let finally = finally.map(expand);
+                out.push(Statement::Try { body, catches, finally, loc });
             }
             Statement::FunctionDecl {
                 body,

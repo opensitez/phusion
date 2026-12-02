@@ -5,6 +5,50 @@
  */
 namespace Cf;
 
+/** Iterate a CF file loop using physical line/chunk positions. */
+function file_loop($path, $start = 1, $end = null, $characters = null, $charset = null): \Generator
+{
+    $path = (string) $path;
+    $path = \is_file($path) ? $path : expand_path($path);
+    $first = \max(1, (int) $start) - 1;
+    $last = $end === null ? PHP_INT_MAX : (int) $end;
+    $encoding = $charset === null ? 'UTF-8' : (string) $charset;
+    $width = $characters === null ? 0 : (int) $characters;
+    if ($width > 0 && \function_exists('mb_substr')) {
+        $text = @\file_get_contents($path);
+        if ($text === false) {
+            throw new ExpressionException('cfloop: unable to read ' . $path);
+        }
+        $text = \mb_convert_encoding($text, 'UTF-8', $encoding);
+        $length = \mb_strlen($text, 'UTF-8');
+        for ($position = $first; $position < $last && $position * $width < $length; ++$position) {
+            yield $position => \mb_substr($text, $position * $width, $width, 'UTF-8');
+        }
+        return;
+    }
+    $stream = @\fopen($path, 'rb');
+    if ($stream === false) {
+        throw new ExpressionException('cfloop: unable to read ' . $path);
+    }
+    try {
+        if (\strcasecmp($encoding, 'UTF-8') !== 0
+            && @\stream_filter_append($stream, 'convert.iconv.' . $encoding . '/UTF-8', STREAM_FILTER_READ) === false) {
+            throw new ExpressionException('cfloop: unsupported charset ' . $encoding);
+        }
+        for ($position = 0; $position < $last; ++$position) {
+            $text = $width > 0 ? \fread($stream, $width) : \fgets($stream);
+            if ($text === false || $text === '') {
+                break;
+            }
+            if ($position >= $first) {
+                yield $position => $width > 0 ? $text : \rtrim($text, "\r\n");
+            }
+        }
+    } finally {
+        \fclose($stream);
+    }
+}
+
 /**
  * Multi-file upload widget — PHP stand-in for Adobe `<cffileupload>`.
  * Fluent, echoable; posts multipart when a URL is set.
@@ -164,12 +208,12 @@ function file_upload_all(
     $accept = null,
     $strict = false,
     $allowedextensions = null,
-): \ArrayObject {
+): ArrayValue {
     $out = [];
     foreach (uploaded_files() as $entry) {
         $out[] = save_upload($entry, $destination, $nameconflict, $accept, $strict, $allowedextensions);
     }
-    return new \ArrayObject($out);
+    return new ArrayValue($out);
 }
 
 function save_upload(
@@ -726,7 +770,7 @@ final class Content
                 $download = \basename($path);
             }
         } elseif ($variable !== null) {
-            if (\is_array($variable) || $variable instanceof \ArrayObject) {
+            if (\is_array($variable) || $variable instanceof ArrayValue) {
                 $body = \json_encode(as_array($variable), JSON_UNESCAPED_UNICODE) ?: '';
                 if ($type === '') {
                     $type = 'application/json';

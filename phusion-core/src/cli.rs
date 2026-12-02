@@ -21,7 +21,7 @@ pub struct Options {
     pub omit_runtime: bool,
     /// Copy common web assets (css/js/images/fonts/…) alongside converted PHP.
     pub copy_assets: bool,
-    /// Copy every non-`.cfm`/`.cfc` file (skips `.git`, `node_modules`, etc.).
+    /// Copy non-CFML files (skips `.git`, `node_modules`, etc.).
     pub copy_all: bool,
 }
 

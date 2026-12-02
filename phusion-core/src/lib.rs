@@ -28,7 +28,7 @@ pub fn transpile_str(
     Ok(codegen::generate(&doc, file_name, opts, diag))
 }
 
-/// Transpile a single `.cfm` or `.cfc` file, writing PHP to `output_path`.
+/// Transpile a single `.cfm`, `.cfc`, or `.cfs` file, writing PHP to `output_path`.
 pub fn transpile_file(
     input_path: &Path,
     output_path: &Path,
@@ -96,6 +96,16 @@ fn emit_source(
         }
         std::fs::write(output_path, &php)?;
 
+        if input_path.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".xml.cfm")) {
+            if let Some(root) = &opts.app_root {
+                let relative = codegen::emit_ctx::strip_prefix_flexible(output_path, root)
+                    .unwrap_or_else(|| output_path.file_name().unwrap_or_default().into());
+                let source_copy = root.join(".phusion/raw").join(relative);
+                std::fs::create_dir_all(source_copy.parent().unwrap())?;
+                std::fs::copy(input_path, source_copy)?;
+            }
+        }
+
         if let (true, Some(sm)) = (opts.source_map, source_map) {
             let map_path = output_path.with_extension("php.map");
             std::fs::write(map_path, sm.to_json())?;
@@ -105,7 +115,7 @@ fn emit_source(
     Ok(())
 }
 
-/// Transpile all `.cfm`/`.cfc` files under `input_dir` into `output_dir`.
+/// Transpile all CFML sources under `input_dir` into `output_dir`.
 pub fn transpile_dir(
     input_dir: &Path,
     output_dir: &Path,
@@ -300,12 +310,8 @@ fn build_walker(dir: &Path, recursive: bool) -> Vec<std::path::PathBuf> {
                     continue;
                 }
                 result.extend(build_walker(&path, recursive));
-            } else if path.is_file() {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if ext.eq_ignore_ascii_case("cfm") || ext.eq_ignore_ascii_case("cfc") {
-                        result.push(path);
-                    }
-                }
+            } else if path.is_file() && is_cf_source(&path) {
+                result.push(path);
             }
         }
     }
@@ -355,7 +361,7 @@ fn is_asset_file(path: &Path) -> bool {
 fn is_cf_source(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("cfm") || ext.eq_ignore_ascii_case("cfc"))
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "cfm" | "cfc" | "cfs"))
         .unwrap_or(false)
 }
 
@@ -472,7 +478,37 @@ fn copy_sidecar_files(
             std::fs::copy(&entry, &out)?;
         }
     }
+    copy_commandbox_default_rewrites(input_dir, output_dir)?;
     Ok(())
+}
+
+fn copy_commandbox_default_rewrites(input: &Path, output: &Path) -> std::io::Result<()> {
+    if same_path(input, output)
+        || !input.join("index.cfm").is_file()
+        || !output.join("index.php").is_file()
+        || input.join(".htaccess").exists()
+        || output.join(".htaccess").exists() {
+        return Ok(());
+    }
+    let config = match std::fs::read_to_string(input.join("server.json")) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&config) else { return Ok(()) };
+    let rewrites = &config["web"]["rewrites"];
+    if rewrites["enable"].as_bool() != Some(true)
+        || rewrites["config"].as_str().is_some_and(|path| !path.is_empty()) {
+        return Ok(());
+    }
+    std::fs::write(output.join(".htaccess"), r#"# Phusion generated these rules from CommandBox web.rewrites.enable.
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^(?!index\.php(?:/|$))(.+)$ index.php/$1 [END,B,BNP,BNE=/]
+</IfModule>
+"#)
 }
 
 /// Rewrite `index.cfm` front-controller references to `index.php` in web-server configs.
@@ -499,6 +535,7 @@ fn rewrite_front_controller_rules(content: &str) -> String {
 
 /// Decide output `.php` relative paths. Same-folder `Foo.cfm` + `Foo.cfc` →
 /// `Foo.php` + `Foo.class.php` (page keeps the URL stem).
+/// A same-stem script template uses `Foo.cfs.php`.
 fn plan_output_paths(
     input_dir: &Path,
     files: &[std::path::PathBuf],
@@ -555,7 +592,9 @@ fn plan_output_paths(
                 .and_then(|s| s.to_str())
                 .unwrap_or("file");
             // URLs stay stem.php for pages. On clash, CFC → stem.class.php.
-            let file_name = if clash && ext == "cfc" {
+            let file_name = if ext == "cfs" && (has_cfm || has_cfc) {
+                format!("{stem}.cfs.php")
+            } else if clash && ext == "cfc" {
                 format!("{stem}.class.php")
             } else {
                 format!("{stem}.php")

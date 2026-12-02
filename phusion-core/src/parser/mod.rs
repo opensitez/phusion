@@ -3,6 +3,7 @@ pub mod tag_parser;
 pub mod script_parser;
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 use pest::Parser;
 use pest_derive::Parser;
@@ -19,6 +20,8 @@ struct LineIndex {
     source_start: *const u8,
     source_len: usize,
     line_starts: Vec<usize>,
+    taglib_prefixes: BTreeSet<String>,
+    preserve_key_case: bool,
 }
 
 thread_local! {
@@ -28,16 +31,23 @@ thread_local! {
 struct LineIndexGuard(Option<LineIndex>);
 
 impl LineIndexGuard {
-    fn new(source: &str) -> Self {
+    fn new(source: &str, taglib_prefixes: BTreeSet<String>, preserve_key_case: bool) -> Self {
         let index = LineIndex {
             source_start: source.as_ptr(),
             source_len: source.len(),
             line_starts: std::iter::once(0)
                 .chain(source.match_indices('\n').map(|(i, _)| i + 1))
                 .collect(),
+            taglib_prefixes,
+            preserve_key_case,
         };
         Self(LINE_INDEX.with(|active| active.replace(Some(index))))
     }
+}
+
+fn is_imported_tag_prefix(prefix: &str) -> bool {
+    LINE_INDEX.with(|active| active.borrow().as_ref()
+        .is_some_and(|index| index.taglib_prefixes.contains(&prefix.to_ascii_lowercase())))
 }
 
 impl Drop for LineIndexGuard {
@@ -48,7 +58,7 @@ impl Drop for LineIndexGuard {
 
 fn source_location(span: pest::Span<'_>, file: &str) -> SourceLocation {
     let source = span.get_input();
-    let ((sl, sc), (el, ec)) = LINE_INDEX.with(|active| {
+    let ((sl, sc), (el, ec), preserve_key_case) = LINE_INDEX.with(|active| {
         let active = active.borrow();
         if let Some(index) = active.as_ref() {
             if source.as_ptr() == index.source_start && source.len() == index.source_len {
@@ -57,13 +67,16 @@ fn source_location(span: pest::Span<'_>, file: &str) -> SourceLocation {
                     let column = source[index.line_starts[line - 1]..offset].chars().count() + 1;
                     (line, column)
                 };
-                return (line_col(span.start()), line_col(span.end()));
+                return (line_col(span.start()), line_col(span.end()), index.preserve_key_case);
             }
         }
         // Expressions reparsed from tag bodies have their own input and coordinates.
-        (span.start_pos().line_col(), span.end_pos().line_col())
+        (span.start_pos().line_col(), span.end_pos().line_col(),
+            active.as_ref().is_some_and(|index| index.preserve_key_case))
     });
-    SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32)
+    let mut loc = SourceLocation::new(file, sl as u32, sc as u32, el as u32, ec as u32);
+    loc.preserve_key_case = preserve_key_case;
+    loc
 }
 
 /// Parse a standalone CFML expression string (e.g. a `condition` attribute body).
@@ -86,7 +99,10 @@ pub fn parse(
     // UTF-8 BOM (common on Masa Windows checkouts) is not WHITESPACE — strip it
     // so leading `/* … */` / `<!---` comments are recognized.
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let rule = if file_name.to_ascii_lowercase().ends_with(".cfc")
+    let file_lower = file_name.to_ascii_lowercase();
+    let rule = if file_lower.ends_with(".cfs") {
+        Rule::script_document
+    } else if file_lower.ends_with(".cfc")
         && CfmlParser::parse(Rule::script_component_header, source).is_ok()
     {
         Rule::script_component_document
@@ -107,8 +123,15 @@ pub fn parse(
 
     // Phase 2: lower the document pair
     // Pest counts from the start of its input on each line_col() call.
-    let _line_index = LineIndexGuard::new(source);
     let doc_pair = pairs.into_iter().next().unwrap();
+    let mut taglib_prefixes = BTreeSet::new();
+    if source.as_bytes().windows(b"<cfimport".len()).any(|part| part.eq_ignore_ascii_case(b"<cfimport")) {
+        tag_parser::collect_taglib_prefixes(doc_pair.clone(), file_name, &mut taglib_prefixes);
+    }
+    let preserve_key_case = source.as_bytes().windows(b"preservecase".len())
+        .any(|part| part.eq_ignore_ascii_case(b"preservecase"))
+        && tag_parser::processing_directive_key_case(doc_pair.clone(), file_name).unwrap_or(false);
+    let _line_index = LineIndexGuard::new(source, taglib_prefixes, preserve_key_case);
     let diagnostic_start = diag.items().len();
     let doc = lower_document(doc_pair, file_name, diag);
 
@@ -159,6 +182,11 @@ fn lower_document(
                 let nodes = lower_template_document(child, file, diag);
                 return Document::Template { nodes, loc };
             }
+            Rule::script_statement_list => {
+                let stmts = script_parser::lower_script_statement_list(child, file, diag);
+                let nodes = vec![TemplateNode::ScriptBlock { stmts, loc: loc.clone() }];
+                return Document::Template { nodes, loc };
+            }
             Rule::EOI => {}
             _ => {}
         }
@@ -186,35 +214,17 @@ fn lower_template_node(
     diag: &mut DiagnosticCollector,
 ) -> TemplateNode {
     let loc = source_location(pair.as_span(), file);
-
-    let inner = pair;
-    match inner.as_rule() {
-        Rule::html_literal | Rule::output_html_literal => tag_parser::lower_markup_text(inner, file, diag),
-        Rule::cf_tag => {
-            // cf_script inside cf_tag gets special treatment — unwrap to ScriptBlock
-            let cf_inner = inner.clone().into_inner().next();
-            if let Some(ref first) = cf_inner {
-                if first.as_rule() == Rule::cf_script {
-                    let stmts_pair = first.clone().into_inner()
-                        .find(|p| p.as_rule() == Rule::script_statement_list);
-                    let stmts = stmts_pair
-                        .map(|p| script_parser::lower_script_statement_list(p, file, diag))
-                        .unwrap_or_default();
-                    return TemplateNode::ScriptBlock { stmts, loc };
-                }
+    if pair.as_rule() == Rule::cf_tag {
+        if let Some(tag) = pair.clone().into_inner().next() {
+            if tag.as_rule() == Rule::cf_script {
+                let stmts = tag.into_inner().find(|part| part.as_rule() == Rule::script_statement_list)
+                    .map(|part| script_parser::lower_script_statement_list(part, file, diag))
+                    .unwrap_or_default();
+                return TemplateNode::ScriptBlock { stmts, loc };
             }
-            let stmt = tag_parser::lower_tag(inner, file, diag);
-            TemplateNode::CfTag { stmt: Box::new(stmt), loc }
         }
-        Rule::cf_custom_tag | Rule::cf_unknown_tag => {
-            let stmt = tag_parser::lower_custom_tag_stmt(inner, file, diag, loc.clone());
-            TemplateNode::CfTag { stmt: Box::new(stmt), loc }
-        }
-        _ => TemplateNode::HtmlLiteral {
-            text: inner.as_str().to_string(),
-            loc,
-        },
     }
+    tag_parser::lower_one_template_node(pair, file, diag)
 }
 
 
@@ -271,9 +281,9 @@ mod grammar_smoke {
 
     #[test]
     fn imported_custom_closers_preserve_html_and_ignore_strings() {
-        let source = r#"<ui:Panel><div><cfset marker = "</ui:Panel>"><ui:Leaf /></div></UI:panel>"#;
+        let source = r#"<cfimport prefix="ui" taglib="./tags"><ui:Panel><div><cfset marker = "</ui:Panel>"><ui:Leaf /></div></UI:panel>"#;
         let nodes = parse_template(source);
-        let TemplateNode::CfTag { stmt, .. } = &nodes[0] else {
+        let TemplateNode::CfTag { stmt, .. } = &nodes[1] else {
             panic!("expected imported custom tag");
         };
         let Statement::Module { name, body, has_end_tag: true, .. } = stmt.as_ref() else {

@@ -29,7 +29,7 @@ function component_cf_name($fqcn): string
 {
     $n = \ltrim((string) $fqcn, '\\');
     if (\stripos($n, 'App\\') === 0) {
-        $n = \substr($n, 4);
+        $n = logical_component_class(\substr($n, 4));
     }
     return \str_replace('\\', '.', $n);
 }
@@ -61,14 +61,14 @@ function component_meta_const(\ReflectionClass $rc): ?array
     return \is_array($d) ? $d : null;
 }
 
-/** Decoded JSON / array → CF Struct (assoc) / ArrayObject (list). */
+/** Decoded JSON / array → CF Struct (assoc) / ArrayValue (list). */
 function component_meta_value($v)
 {
     if (!\is_array($v)) {
         return $v;
     }
     if (\array_is_list($v)) {
-        return new \ArrayObject(\array_map(__NAMESPACE__ . '\\component_meta_value', $v));
+        return new ArrayValue(\array_map(__NAMESPACE__ . '\\component_meta_value', $v));
     }
     $out = new Struct();
     foreach ($v as $k => $x) {
@@ -118,9 +118,15 @@ final class ComponentMeta
 
 function component_metadata(\ReflectionClass $rc): Struct
 {
+    // Lazy ORM associations are generated subclasses. Their CF metadata belongs to the entity.
+    if (\is_subclass_of($rc->getName(), \Doctrine\Persistence\Proxy::class) && ($entity = $rc->getParentClass())) {
+        $rc = $entity;
+    }
+
     $name = component_cf_name($rc->getName());
     $legacy = component_meta_const($rc);
     $di = component_di_overlay($rc->getName());
+    $declaresMemberOffsets = \in_array(ComponentMembers::class, $rc->getTraitNames(), true);
 
     $functions = [];
     if ($legacy !== null && isset($legacy['functions'])) {
@@ -130,6 +136,9 @@ function component_metadata(\ReflectionClass $rc): Struct
     } else {
         foreach ($rc->getMethods(\ReflectionMethod::IS_PUBLIC | \ReflectionMethod::IS_PROTECTED | \ReflectionMethod::IS_PRIVATE) as $m) {
             if ($m->getDeclaringClass()->getName() !== $rc->getName() || \strpos($m->getName(), '__') === 0) {
+                continue;
+            }
+            if ($declaresMemberOffsets && \in_array($m->getName(), ['offsetExists', 'offsetGet', 'offsetSet', 'offsetUnset'], true)) {
                 continue;
             }
             $attr = meta_attr_of($m);
@@ -170,7 +179,7 @@ function component_metadata(\ReflectionClass $rc): Struct
                 if ($pa->hint !== null) {
                     $pm['hint'] = $pa->hint;
                 }
-                $params[] = new Struct($pm);
+                $params[] = new Struct($pm + ($pa->attrs ?? []));
             }
             $ret = $attr->returnType ?? 'any';
             $rt = $m->getReturnType();
@@ -189,7 +198,7 @@ function component_metadata(\ReflectionClass $rc): Struct
                 'name' => $m->getName(),
                 'access' => $access,
                 'returntype' => $ret,
-                'parameters' => new \ArrayObject($params),
+                'parameters' => new ArrayValue($params),
             ]);
             if ($attr->displayName !== null) {
                 $fn['displayname'] = $attr->displayName;
@@ -202,6 +211,11 @@ function component_metadata(\ReflectionClass $rc): Struct
             }
             if ($m->isStatic()) {
                 $fn['static'] = true;
+            }
+            foreach ($attr->attrs ?? [] as $key => $value) {
+                if (!isset($fn[$key])) {
+                    $fn[$key] = $value;
+                }
             }
             $functions[] = $fn;
         }
@@ -261,6 +275,7 @@ function component_metadata(\ReflectionClass $rc): Struct
                     $entry['type'] = match ($php) {
                         'int', 'float' => 'numeric',
                         'bool' => 'boolean',
+                        'mixed' => 'any',
                         default => $php,
                     };
                 } else {
@@ -285,6 +300,9 @@ function component_metadata(\ReflectionClass $rc): Struct
 
     $implements = [];
     foreach ($rc->getInterfaceNames() as $i) {
+        if ($i === \ArrayAccess::class && $rc->getAttributes(MetaAttr::class) !== []) {
+            continue;
+        }
         $implements[] = component_cf_name($i);
     }
 
@@ -294,9 +312,9 @@ function component_metadata(\ReflectionClass $rc): Struct
         'fullname' => $name,
         'path' => $path,
         'type' => $rc->isInterface() ? 'interface' : 'component',
-        'functions' => new \ArrayObject($functions),
-        'properties' => new \ArrayObject($properties),
-        'implements' => new \ArrayObject($implements),
+        'functions' => new ArrayValue($functions),
+        'properties' => new ArrayValue($properties),
+        'implements' => new ArrayValue($implements),
     ]);
     if ($classAttr->displayName !== null) {
         $md['displayname'] = $classAttr->displayName;
@@ -330,6 +348,16 @@ function component_metadata(\ReflectionClass $rc): Struct
     $parent = $rc->getParentClass();
     if ($parent) {
         $md['extends'] = component_metadata($parent);
+    } elseif (!$rc->isInterface() && $classAttr->declaredProperties && !isset($md['extends'])) {
+        // ColdFusion reports its implicit component base in the metadata chain.
+        $md['extends'] = new Struct([
+            'name' => 'WEB-INF.cftags.component',
+            'fullname' => 'WEB-INF.cftags.component',
+            'path' => '/WEB-INF/cftags/component.cfc',
+            'type' => 'component',
+            'functions' => new ArrayValue(),
+            'properties' => new ArrayValue(),
+        ]);
     }
     return $md;
 }
@@ -351,7 +379,33 @@ function get_metadata($objOrName)
         return $out;
     }
     if (\is_object($objOrName)) {
-        if ($objOrName instanceof \ArrayObject || $objOrName instanceof \Closure) {
+        if ($objOrName instanceof \Closure) {
+            $method = new \ReflectionFunction($objOrName);
+            $attr = meta_attr_of($method);
+            $params = [];
+            foreach ($method->getParameters() as $param) {
+                if ($param->isVariadic()) {
+                    continue;
+                }
+                $pa = meta_attr_of($param);
+                $entry = [
+                    'name' => $param->getName(),
+                    'required' => $pa->required ?? !$param->isOptional(),
+                    'type' => $pa->returnType ?? 'any',
+                ];
+                if ($pa->hint !== null) {
+                    $entry['hint'] = $pa->hint;
+                }
+                $params[] = new Struct($entry + ($pa->attrs ?? []));
+            }
+            return new Struct([
+                'name' => $method->getName(),
+                'access' => $attr->access ?? 'public',
+                'returntype' => $attr->returnType ?? 'any',
+                'parameters' => new ArrayValue($params),
+            ] + ($attr->attrs ?? []));
+        }
+        if ($objOrName instanceof ArrayValue) {
             return new Struct(['name' => \get_class($objOrName), 'type' => 'object']);
         }
         return component_metadata(new \ReflectionObject($objOrName));
